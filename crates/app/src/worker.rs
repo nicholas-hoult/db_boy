@@ -10,6 +10,7 @@ pub enum Cmd {
     Execute { tab: u64, sql: String, limit: usize },
     /// 依次执行多条语句（导入等），任何一条失败即停止
     Batch { tab: u64, statements: Vec<String> },
+    TableDefs { token: u64, schema: String },
     Close,
 }
 
@@ -24,6 +25,7 @@ pub enum Event {
     /// 表头点击排序：0 = 取消，1 = 升序，2 = 降序
     Sort { tab: u64, col: usize, dir: u8 },
     BatchDone { tab: u64, result: Result<usize, String> },
+    TableDefs { token: u64, result: Result<Vec<sqlkit::diff::TableDef>, String> },
 }
 
 pub struct Worker {
@@ -78,6 +80,10 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
             Cmd::Schema { path } => {
                 let result = driver.schema(&path);
                 let _ = events.send(Event::Schema { conn: cfg.id.clone(), path, result });
+            }
+            Cmd::TableDefs { token, schema } => {
+                let result = driver.table_defs(&schema);
+                let _ = events.send(Event::TableDefs { token, result });
             }
             Cmd::Batch { tab, statements } => {
                 let mut done = 0usize;

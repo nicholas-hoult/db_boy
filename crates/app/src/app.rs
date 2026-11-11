@@ -111,6 +111,28 @@ enum FilePurpose {
     Dbeaver,
 }
 
+#[derive(Clone)]
+enum DefsPurpose {
+    Ddl { conn: String, table: String },
+    Er { conn: String },
+    DiffA,
+    DiffB,
+}
+
+struct DiffState {
+    a: Option<String>,
+    b: Option<String>,
+    defs_a: Option<Vec<sqlkit::diff::TableDef>>,
+    defs_b: Option<Vec<sqlkit::diff::TableDef>>,
+    sql: Option<String>,
+    busy: bool,
+}
+
+struct ErState {
+    conn_name: String,
+    defs: Vec<sqlkit::diff::TableDef>,
+}
+
 struct CsvImport {
     conn: String,
     table: Entity<InputState>,
@@ -121,6 +143,8 @@ struct CsvImport {
 
 enum Modal {
     None,
+    Er(Box<ErState>),
+    Diff(Box<DiffState>),
     ImportCsv(Box<CsvImport>),
     Conn(Box<ConnForm>),
     Palette(Entity<InputState>),
@@ -171,6 +195,10 @@ pub struct Shell {
     pending_filter_clear: Option<usize>,
     refilter_after_clear: Option<usize>,
     update_origin: Option<usize>,
+    defs_wait: HashMap<u64, DefsPurpose>,
+    next_token: u64,
+    pending_tabs: Vec<(Option<String>, String, String)>,
+    explain_next: bool,
     picked: Option<(FilePurpose, std::path::PathBuf)>,
     import_rows: usize,
     import_conn: Option<String>,
@@ -244,6 +272,10 @@ impl Shell {
             pending_filter_clear: None,
             refilter_after_clear: None,
             update_origin: None,
+            defs_wait: HashMap::new(),
+            next_token: 1,
+            pending_tabs: vec![],
+            explain_next: false,
             picked: None,
             import_rows: 0,
             import_conn: None,
@@ -299,6 +331,7 @@ impl Shell {
                     Err(e) => { self.toast = Some(e); self.toast_ok = false; }
                 },
                 Event::Sort { tab, col, dir } => self.on_sort(tab, col, dir, cx),
+                Event::TableDefs { token, result } => self.on_defs(token, result, cx),
                 Event::BatchDone { tab: _, result } => match result {
                     Ok(_) => {
                         self.toast = Some(trf(self.lang, "import.done", &[&self.import_rows.to_string()]));
@@ -623,6 +656,16 @@ impl Shell {
         if stmts.is_empty() {
             return;
         }
+        let stmts: Vec<String> = if std::mem::take(&mut self.explain_next) {
+            let engine = self.tab_conn(ix).and_then(|c| self.connections.iter().find(|x| x.id == c)).map(|c| c.engine);
+            let prefix = match engine {
+                Some(Engine::Sqlite) => "EXPLAIN QUERY PLAN ",
+                _ => "EXPLAIN ",
+            };
+            stmts.into_iter().take(1).map(|s| format!("{prefix}{s}")).collect()
+        } else {
+            stmts
+        };
         let Some(conn) = self.tab_conn(ix) else {
             self.toast = Some(tr(self.lang, "sidebar.empty_hint").to_string());
             self.toast_ok = false;
@@ -1219,6 +1262,14 @@ impl Shell {
             .child(div().flex_1().truncate().text_sm().when(r.is_conn, |d| d.font_weight(FontWeight::MEDIUM)).child(r.label.clone()))
             .when(!r.is_conn && !r.detail.is_empty(), |d| d.child(div().text_xs().text_color(theme.muted_foreground).child(r.detail.clone())))
             .when(connecting, |d| d.child(Icon::new(IconName::LoaderCircle).size_3p5().text_color(theme.muted_foreground)))
+            .when(is_table && !r.is_conn, |d| {
+                let (conn, table) = (r.conn.clone(), r.label.clone());
+                let schema = r.path.first().cloned().unwrap_or_default();
+                d.child(h_flex().gap_0p5().invisible().group_hover(group.clone(), |s| s.visible()).child(Button::new(("ddl", i)).icon(IconName::FileCode).ghost().xsmall().tooltip(tr(self.lang, "tree.ddl")).on_click(cx.listener(move |this, _, _, cx| {
+                    this.request_defs(&conn, schema.clone(), DefsPurpose::Ddl { conn: conn.clone(), table: table.clone() });
+                    cx.notify();
+                }))))
+            })
             .when(r.is_conn, |d| {
                 let id = r.conn.clone();
                 let (id2, id3) = (id.clone(), id.clone());
@@ -1267,7 +1318,7 @@ impl Shell {
                     .when(active, |d| d.bg(theme.background).border_color(theme.primary).text_color(theme.foreground).font_weight(FontWeight::MEDIUM))
                     .when(!active, |d| d.text_color(theme.muted_foreground).hover(|s| s.bg(theme.sidebar_accent)))
                     .child(div().size(px(6.)).rounded_full().bg(color.map(|c| Hsla::from(rgb(c))).unwrap_or(theme.muted_foreground.opacity(0.3))))
-                    .child(format!("{} {}", self.t("editor.new_tab"), t.title))
+                    .child(if t.title.chars().all(|c| c.is_ascii_digit()) { format!("{} {}", self.t("editor.new_tab"), t.title) } else { t.title.clone() })
                     .when(t.running, |d| d.child(Icon::new(IconName::LoaderCircle).size_3p5()))
                     .child(Button::new(("tabx", i)).icon(IconName::X).ghost().xsmall().on_click(cx.listener(move |this, _, w, cx| this.close_tab(i, w, cx))))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1603,6 +1654,265 @@ impl Shell {
     }
 }
 
+// ---------- 表结构：DDL / ER / Schema 对比 ----------
+impl Shell {
+    fn default_schema(cfg: &ConnectionConfig) -> String {
+        match cfg.engine {
+            Engine::Sqlite => "main".into(),
+            Engine::Postgres => "public".into(),
+            Engine::Mysql => cfg.database.clone(),
+        }
+    }
+
+    fn request_defs(&mut self, conn: &str, schema: String, purpose: DefsPurpose) {
+        let token = self.next_token;
+        self.next_token += 1;
+        if let Some(s) = self.sessions.get(conn) {
+            self.defs_wait.insert(token, purpose);
+            let _ = s.worker.tx.send(Cmd::TableDefs { token, schema });
+        }
+    }
+
+    fn dialect_of(&self, conn: &str) -> sqlkit::Dialect {
+        self.connections.iter().find(|c| c.id == conn).map(|c| c.engine.dialect()).unwrap_or(sqlkit::Dialect::Postgres)
+    }
+
+    fn open_er(&mut self, cx: &mut Context<Self>) {
+        let Some(conn) = self.tab_conn(self.active) else {
+            self.toast = Some(self.t("import.pick_conn").to_string());
+            self.toast_ok = false;
+            cx.notify();
+            return;
+        };
+        let Some(cfg) = self.connections.iter().find(|c| c.id == conn) else { return };
+        let schema = Self::default_schema(cfg);
+        self.request_defs(&conn, schema, DefsPurpose::Er { conn: conn.clone() });
+        self.toast = Some(self.t("defs.loading").to_string());
+        self.toast_ok = true;
+        cx.notify();
+    }
+
+    fn open_diff(&mut self, cx: &mut Context<Self>) {
+        let a = self.tab_conn(self.active);
+        self.modal = Modal::Diff(Box::new(DiffState { a, b: None, defs_a: None, defs_b: None, sql: None, busy: false }));
+        cx.notify();
+    }
+
+    fn run_diff(&mut self, cx: &mut Context<Self>) {
+        let Modal::Diff(d) = &mut self.modal else { return };
+        let (Some(a), Some(b)) = (d.a.clone(), d.b.clone()) else { return };
+        d.busy = true;
+        d.defs_a = None;
+        d.defs_b = None;
+        d.sql = None;
+        let (sa, sb) = {
+            let f = |id: &str| self.connections.iter().find(|c| c.id == id).map(Self::default_schema).unwrap_or_default();
+            (f(&a), f(&b))
+        };
+        self.request_defs(&a, sa, DefsPurpose::DiffA);
+        self.request_defs(&b, sb, DefsPurpose::DiffB);
+        cx.notify();
+    }
+
+    fn on_defs(&mut self, token: u64, result: Result<Vec<sqlkit::diff::TableDef>, String>, cx: &mut Context<Self>) {
+        let Some(purpose) = self.defs_wait.remove(&token) else { return };
+        let defs = match result {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast = Some(e);
+                self.toast_ok = false;
+                if let Modal::Diff(d) = &mut self.modal {
+                    d.busy = false;
+                }
+                cx.notify();
+                return;
+            }
+        };
+        match purpose {
+            DefsPurpose::Ddl { conn, table } => {
+                let d = self.dialect_of(&conn);
+                if let Some(t) = defs.iter().find(|t| t.name == table) {
+                    self.pending_tabs.push((Some(conn), sqlkit::diff::ddl(d, t), format!("DDL {table}")));
+                }
+            }
+            DefsPurpose::Er { conn } => {
+                self.toast = None;
+                let conn_name = self.connections.iter().find(|c| c.id == conn).map(|c| c.name.clone()).unwrap_or_default();
+                self.modal = Modal::Er(Box::new(ErState { conn_name, defs }));
+            }
+            DefsPurpose::DiffA | DefsPurpose::DiffB => {
+                let target = self.diff_target_dialect();
+                if let Modal::Diff(d) = &mut self.modal {
+                    if matches!(purpose, DefsPurpose::DiffA) { d.defs_a = Some(defs) } else { d.defs_b = Some(defs) }
+                    if let (Some(a), Some(b)) = (&d.defs_a, &d.defs_b) {
+                        let changes = sqlkit::diff::diff(a, b);
+                        d.sql = Some(if changes.is_empty() { String::new() } else { changes.iter().map(|c| sqlkit::diff::to_sql(target, c)).collect::<Vec<_>>().join("\n") });
+                        d.busy = false;
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn diff_target_dialect(&self) -> sqlkit::Dialect {
+        match &self.modal {
+            Modal::Diff(d) => d.b.as_deref().map(|b| self.dialect_of(b)).unwrap_or(sqlkit::Dialect::Postgres),
+            _ => sqlkit::Dialect::Postgres,
+        }
+    }
+
+    fn render_er(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Modal::Er(er) = &self.modal else { return None };
+        let theme = cx.theme().clone();
+        let (nodes, edges, (w, h)) = sqlkit::er::layout(&er.defs);
+        let empty = er.defs.is_empty();
+        let line_color = theme.primary.opacity(0.75);
+        let paint_edges: Vec<((f32, f32), (f32, f32), bool)> = edges.iter().map(|e| sqlkit::er::anchors(&nodes, e)).collect();
+        let boxes: Vec<AnyElement> = nodes
+            .iter()
+            .map(|n| {
+                let t = &er.defs[n.table];
+                v_flex()
+                    .absolute()
+                    .left(px(n.x))
+                    .top(px(n.y))
+                    .w(px(n.w))
+                    .h(px(n.h))
+                    .rounded(px(6.))
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .overflow_hidden()
+                    .child(h_flex().h(px(sqlkit::er::HEADER_H)).px_3().items_center().bg(theme.accent).font_weight(FontWeight::SEMIBOLD).text_sm().child(t.name.clone()))
+                    .children(t.columns.iter().take(n.rows).map(|c| {
+                        h_flex()
+                            .h(px(sqlkit::er::ROW_H))
+                            .px_3()
+                            .gap_2()
+                            .items_center()
+                            .text_xs()
+                            .child(div().w(px(12.)).when(c.pk, |d| d.child(Icon::new(IconName::Key).size_3().text_color(theme.primary))))
+                            .child(div().flex_1().truncate().child(c.name.clone()))
+                            .child(div().font_family(crate::theme::MONO).text_color(theme.muted_foreground.opacity(0.8)).child(c.type_name.clone()))
+                    }))
+                    .when(n.hidden > 0, |d| d.child(h_flex().h(px(sqlkit::er::ROW_H)).px_3().items_center().text_xs().text_color(theme.muted_foreground).child(trf(self.lang, "er.more", &[&n.hidden.to_string()]))))
+                    .into_any_element()
+            })
+            .collect();
+        let canvas_el = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                for ((x1, y1), (x2, y2), right) in paint_edges {
+                    let o = bounds.origin;
+                    let p = |x: f32, y: f32| point(o.x + px(x), o.y + px(y));
+                    let off = if right { 22.0 } else { -22.0 };
+                    let end_off = if x1 < x2 || (x1 == x2) { -off } else { -off };
+                    let mut b = gpui_kit::PathBuilder::stroke(px(1.5));
+                    b.move_to(p(x1, y1));
+                    b.line_to(p(x1 + off, y1));
+                    if x1 == x2 {
+                        b.line_to(p(x1 + off, y2));
+                    } else {
+                        b.line_to(p(x2 + end_off, y2));
+                    }
+                    b.line_to(p(x2, y2));
+                    if let Ok(path) = b.build() {
+                        window.paint_path(path, line_color);
+                    }
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+        let title = format!("{} · {}", self.t("er.title"), er.conn_name);
+        let body = v_flex()
+            .child(h_flex().h(px(48.)).px_5().items_center().border_b_1().border_color(theme.border).child(div().flex_1().text_lg().font_weight(FontWeight::SEMIBOLD).child(title)).child(Button::new("er-close").ghost().small().icon(IconName::X).on_click(cx.listener(|this, _, _, cx| {
+                this.modal = Modal::None;
+                cx.notify();
+            }))))
+            .child(div().id("er-scroll").h(px(620.)).overflow_scroll().bg(theme.background).child(div().relative().w(px(w)).h(px(h)).child(canvas_el).children(boxes)))
+            .when(empty, |d| d.child(div().p_6().text_sm().text_color(theme.muted_foreground).child(self.t("er.empty"))));
+        Some(self.overlay(cx, 1180., body).into_any_element())
+    }
+
+    fn render_diff(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Modal::Diff(d) = &self.modal else { return None };
+        let theme = cx.theme().clone();
+        let ready: Vec<(String, String, u32)> = self.connections.iter().filter(|c| self.sessions.get(&c.id).is_some_and(|s| s.state == ConnState::Ready)).map(|c| (c.id.clone(), c.name.clone(), c.color)).collect();
+        let (a, b, busy, sql) = (d.a.clone(), d.b.clone(), d.busy, d.sql.clone());
+        let chips = |which: u8, cur: Option<String>, cx: &mut Context<Self>| {
+            h_flex().gap_1().flex_wrap().children(ready.iter().enumerate().map(|(i, (id, name, color))| {
+                let on = cur.as_deref() == Some(id.as_str());
+                let id2 = id.clone();
+                h_flex()
+                    .id(SharedString::from(format!("diff-chip-{which}-{i}")))
+                    .h(px(26.))
+                    .px_2()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_xs()
+                    .border_1()
+                    .border_color(if on { Hsla::from(rgb(*color)) } else { theme.border })
+                    .when(on, |d| d.bg(Hsla::from(rgb(*color)).opacity(0.12)))
+                    .child(div().size(px(6.)).rounded_full().bg(Hsla::from(rgb(*color))))
+                    .child(name.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Modal::Diff(d) = &mut this.modal {
+                            if which == 0 { d.a = Some(id2.clone()) } else { d.b = Some(id2.clone()) }
+                            d.sql = None;
+                        }
+                        cx.notify();
+                    }))
+            }))
+        };
+        let (ca, cb) = (chips(0, a.clone(), cx), chips(1, b.clone(), cx));
+        let can_run = a.is_some() && b.is_some() && !busy;
+        let sql_open = sql.clone().unwrap_or_default();
+        let sql_copy = sql_open.clone();
+        let body = v_flex()
+            .p_5()
+            .gap_3()
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.t("diff.title")))
+            .child(div().text_xs().text_color(theme.muted_foreground).child(self.t("diff.hint")))
+            .child(v_flex().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child(self.t("diff.source"))).child(ca))
+            .child(v_flex().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child(self.t("diff.target"))).child(cb))
+            .when_some(sql.clone(), |d, s| {
+                d.child(if s.is_empty() {
+                    div().p_3().text_sm().text_color(theme.success).child(self.t("diff.same")).into_any_element()
+                } else {
+                    div().id("diff-sql").max_h(px(300.)).overflow_y_scroll().p_3().rounded(px(5.)).bg(theme.background).border_1().border_color(theme.border).font_family(crate::theme::MONO).text_xs().child(s).into_any_element()
+                })
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .when(!sql_copy.is_empty(), |d| {
+                        let (c1, c2) = (sql_copy.clone(), sql_open.clone());
+                        d.child(Button::new("diff-copy").outline().small().icon(IconName::Copy).label(self.t("diff.copy")).on_click(cx.listener(move |this, _, _, cx| this.copy_text(c1.clone(), cx))))
+                            .child(Button::new("diff-open").outline().small().icon(IconName::FileCode).label(self.t("diff.open")).on_click(cx.listener(move |this, _, _, cx| {
+                                let conn = this.tabs.get(this.active).and_then(|t| t.conn.clone());
+                                this.pending_tabs.push((conn, c2.clone(), "Schema diff".into()));
+                                this.modal = Modal::None;
+                                cx.notify();
+                            })))
+                    })
+                    .child(Button::new("diff-close").ghost().small().label(self.t("conn.cancel")).on_click(cx.listener(|this, _, _, cx| {
+                        this.modal = Modal::None;
+                        cx.notify();
+                    })))
+                    .child({
+                        let b = Button::new("diff-run").primary().small().label(self.t("diff.run"));
+                        b.disabled(!can_run).on_click(cx.listener(|this, _, _, cx| this.run_diff(cx)))
+                    }),
+            );
+        Some(self.overlay(cx, 680., body).into_any_element())
+    }
+}
+
 // ---------- 格式化 ----------
 impl Shell {
     fn format_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1677,6 +1987,9 @@ enum PItem {
     OpenSql,
     ImportCsv,
     ImportDbeaver,
+    Er,
+    Diff,
+    Explain,
 }
 
 impl Shell {
@@ -1704,6 +2017,9 @@ impl Shell {
             (IconName::FileCode, t("editor.open_sql"), PItem::OpenSql),
             (IconName::FileUp, t("import.csv"), PItem::ImportCsv),
             (IconName::Import, t("import.dbeaver"), PItem::ImportDbeaver),
+            (IconName::Network, t("er.title"), PItem::Er),
+            (IconName::GitCompareArrows, t("diff.title"), PItem::Diff),
+            (IconName::Activity, t("editor.explain"), PItem::Explain),
         ] {
             if hit(&label) {
                 v.push((icon, label, String::new(), it));
@@ -1763,6 +2079,12 @@ impl Shell {
             PItem::OpenSql => self.pick_file(FilePurpose::OpenSql, cx),
             PItem::ImportCsv => self.pick_file(FilePurpose::ImportCsv, cx),
             PItem::ImportDbeaver => self.import_dbeaver_default(cx),
+            PItem::Er => self.open_er(cx),
+            PItem::Diff => self.open_diff(cx),
+            PItem::Explain => {
+                self.explain_next = true;
+                self.run(false, false, cx);
+            }
             PItem::Connect(id) => self.connect(&id, cx),
             PItem::Table(r) => self.open_table(&r, window, cx),
             PItem::History(sql) => {
@@ -1824,6 +2146,8 @@ impl Shell {
         let _ = window;
         match &self.modal {
             Modal::None => None,
+            Modal::Er(_) => self.render_er(cx),
+            Modal::Diff(_) => self.render_diff(cx),
             Modal::Conn(f) => {
                 let editing = f.editing.is_some();
                 let sqlite = f.engine == Engine::Sqlite;
@@ -2082,6 +2406,12 @@ impl Render for Shell {
                     let _ = this.update(cx, |this, cx| this.requery(ix, cx));
                 })
                 .detach();
+            }
+        }
+        for (conn, text, title) in std::mem::take(&mut self.pending_tabs) {
+            self.new_tab(conn, &text, window, cx);
+            if let Some(t) = self.tabs.last_mut() {
+                t.title = title;
             }
         }
         if let Some((purpose, path)) = self.picked.take() {

@@ -140,6 +140,34 @@ impl Driver for MysqlDriver {
         Ok(sum)
     }
 
+    fn table_defs(&mut self, schema: &str) -> Result<Vec<sqlkit::diff::TableDef>, String> {
+        use core_db::tabledef::{RawCol, RawFk, RawIdx, assemble};
+        let sc = schema.replace('\\', "\\\\").replace('\'', "''");
+        let tables: Vec<String> = self.conn.query(format!("select table_name from information_schema.tables where table_schema = '{sc}' and table_type = 'BASE TABLE' order by 1")).map_err(|e| e.to_string())?;
+        let cols: Vec<RawCol> = self
+            .conn
+            .query::<(String, String, String, String, Option<String>, String), _>(format!("select table_name, column_name, column_type, is_nullable, column_default, column_key from information_schema.columns where table_schema = '{sc}' order by table_name, ordinal_position"))
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|(table, name, type_name, nullable, default, key)| RawCol { table, name, type_name, nullable: nullable == "YES", default, pk: key == "PRI" })
+            .collect();
+        let idxs: Vec<RawIdx> = self
+            .conn
+            .query::<(String, String, String, i64), _>(format!("select table_name, index_name, column_name, non_unique from information_schema.statistics where table_schema = '{sc}' and index_name <> 'PRIMARY' order by table_name, index_name, seq_in_index"))
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|(table, index, column, non_unique)| RawIdx { table, index, column, unique: non_unique == 0 })
+            .collect();
+        let fks: Vec<RawFk> = self
+            .conn
+            .query::<(String, String, String, String, String), _>(format!("select table_name, constraint_name, column_name, referenced_table_name, referenced_column_name from information_schema.key_column_usage where table_schema = '{sc}' and referenced_table_name is not null order by table_name, constraint_name, ordinal_position"))
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|(table, constraint, column, ref_table, ref_column)| RawFk { table, constraint, column, ref_table, ref_column })
+            .collect();
+        Ok(assemble(&tables, cols, idxs, fks))
+    }
+
     fn cancel_handle(&self) -> CancelHandle {
         let id = self.conn.connection_id();
         let opts = self.opts.clone();

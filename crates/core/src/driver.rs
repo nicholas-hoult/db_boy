@@ -28,6 +28,10 @@ pub trait Driver: Send {
     fn schema(&mut self, path: &SchemaPath) -> Result<Vec<SchemaNode>, String>;
     /// 流式执行；`sink` 返回 false 则中止（视为取消）。
     fn execute(&mut self, sql: &str, sink: &mut dyn FnMut(ExecEvent) -> bool) -> Result<ExecSummary, String>;
+    /// 某个 schema 下所有表的完整结构（列/可空/默认值/主键/索引/外键），用于 DDL、ER 图、Schema 对比
+    fn table_defs(&mut self, _schema: &str) -> Result<Vec<sqlkit::diff::TableDef>, String> {
+        Err("该驱动暂不支持读取完整表结构".into())
+    }
     /// 取消句柄，需在执行前取得
     fn cancel_handle(&self) -> CancelHandle;
 }

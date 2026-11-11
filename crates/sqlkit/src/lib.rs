@@ -6,6 +6,7 @@ pub mod csvimport;
 pub mod diff;
 pub mod dialect;
 pub mod dml;
+pub mod er;
 pub mod format;
 pub mod paging;
 pub mod split;

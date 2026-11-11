@@ -118,6 +118,49 @@ impl Driver for SqliteDriver {
         Ok(sum)
     }
 
+    fn table_defs(&mut self, schema: &str) -> Result<Vec<sqlkit::diff::TableDef>, String> {
+        use core_db::tabledef::{RawCol, RawFk, RawIdx, assemble};
+        let sq = |s: &str| s.replace('\'', "''");
+        let db = sq(schema);
+        let tables: Vec<String> = {
+            let mut st = self.conn.prepare(&format!("select name from \"{}\".sqlite_master where type='table' and name not like 'sqlite_%' order by name", schema.replace('"', "\"\""))).map_err(|e| e.to_string())?;
+            let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+        };
+        let (mut cols, mut idxs, mut fks) = (vec![], vec![], vec![]);
+        for t in &tables {
+            let tq = sq(t);
+            let mut st = self.conn.prepare(&format!("select name, type, \"notnull\", dflt_value, pk from pragma_table_info('{tq}', '{db}') order by cid")).map_err(|e| e.to_string())?;
+            let rows = st
+                .query_map([], |r| Ok(RawCol { table: t.clone(), name: r.get(0)?, type_name: r.get::<_, String>(1)?, nullable: r.get::<_, i64>(2)? == 0, default: r.get(3)?, pk: r.get::<_, i64>(4)? > 0 }))
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                cols.push(r.map_err(|e| e.to_string())?);
+            }
+            // 只收用户建的索引（origin = 'c'）；主键/唯一约束的自动索引不单独出现
+            let created: Vec<(String, bool)> = {
+                let mut st = self.conn.prepare(&format!("select name, \"unique\" from pragma_index_list('{tq}', '{db}') where origin = 'c' order by seq")).map_err(|e| e.to_string())?;
+                let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))).map_err(|e| e.to_string())?;
+                rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+            };
+            for (name, unique) in created {
+                let mut st = self.conn.prepare(&format!("select name from pragma_index_info('{}', '{db}') order by seqno", sq(&name))).map_err(|e| e.to_string())?;
+                let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+                for c in rows {
+                    idxs.push(RawIdx { table: t.clone(), index: name.clone(), column: c.map_err(|e| e.to_string())?, unique });
+                }
+            }
+            let mut st = self.conn.prepare(&format!("select id, \"table\", \"from\", \"to\" from pragma_foreign_key_list('{tq}', '{db}') order by id, seq")).map_err(|e| e.to_string())?;
+            let rows = st
+                .query_map([], |r| Ok(RawFk { table: t.clone(), constraint: r.get::<_, i64>(0)?.to_string(), ref_table: r.get(1)?, column: r.get(2)?, ref_column: r.get::<_, Option<String>>(3)?.unwrap_or_default() }))
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                fks.push(r.map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(assemble(&tables, cols, idxs, fks))
+    }
+
     fn cancel_handle(&self) -> CancelHandle {
         let h = self.conn.get_interrupt_handle();
         Arc::new(move || h.interrupt())
@@ -191,6 +234,29 @@ mod tests {
         assert_eq!(tables[0].name, "t");
         let cols = d.schema(&vec!["main".into(), "t".into()]).unwrap();
         assert!(cols.iter().any(|c| c.name == "id" && c.primary_key));
+    }
+
+    #[test]
+    fn table_defs_reads_columns_pk_indexes_and_foreign_keys() {
+        let mut d = SqliteDriver::open(":memory:").unwrap();
+        for sql in [
+            "create table customers(id integer primary key, name text not null default 'x')",
+            "create table orders(id integer primary key, customer_id integer not null references customers(id), amount real)",
+            "create unique index idx_orders_amount on orders(amount, customer_id)",
+        ] {
+            run(&mut d, sql);
+        }
+        let defs = d.table_defs("main").unwrap();
+        assert_eq!(defs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["customers", "orders"]);
+        let c = &defs[0];
+        assert!(c.columns[0].pk && !c.columns[1].pk);
+        assert!(!c.columns[1].nullable);
+        assert_eq!(c.columns[1].default.as_deref(), Some("'x'"));
+        let o = &defs[1];
+        assert_eq!(o.indexes.len(), 1);
+        assert_eq!((o.indexes[0].name.as_str(), o.indexes[0].unique, o.indexes[0].columns.clone()), ("idx_orders_amount", true, vec!["amount".to_string(), "customer_id".to_string()]));
+        assert_eq!(o.foreign_keys.len(), 1);
+        assert_eq!((o.foreign_keys[0].ref_table.as_str(), o.foreign_keys[0].columns.clone(), o.foreign_keys[0].ref_columns.clone()), ("customers", vec!["customer_id".to_string()], vec!["id".to_string()]));
     }
 
     #[test]

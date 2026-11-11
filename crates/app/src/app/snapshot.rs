@@ -24,11 +24,26 @@ fn make_demo_db(path: &str) {
     }
 }
 
+fn make_demo_db2(path: &str) {
+    let _ = std::fs::remove_file(path);
+    let mut d = drivers::sqlite::SqliteDriver::open(path).expect("建演示库2");
+    for sql in [
+        "create table customers(id integer primary key, name text not null, email text)",
+        "create table orders(id integer primary key, customer_id integer references customers(id), amount real)",
+        "create table items(id integer primary key, order_id integer references orders(id), sku text, qty integer)",
+        "create unique index idx_customers_email on customers(email)",
+    ] {
+        d.execute(sql, &mut |_| true).expect(sql);
+    }
+}
+
 pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut gpui_kit::App) {
     cx.spawn(async move |cx| {
         std::fs::create_dir_all(&dir).expect("建不了截图目录");
         let db = dir.join("demo.db").to_string_lossy().to_string();
         make_demo_db(&db);
+        let db2 = dir.join("demo2.db").to_string_lossy().to_string();
+        make_demo_db2(&db2);
         let shot = |name: &str, cx: &mut AsyncApp| {
             let path = dir.join(format!("{name}.png"));
             match cx.update_window(window, |_, window, _| window.render_to_image()) {
@@ -61,11 +76,16 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
             p.color = 0xF0616D;
             p.access = AccessMode::ReadOnly;
             s.connections.retain(|x| x.id != "demo" && x.id != "prod");
-            for c in [c, p] {
+            let mut c2 = ConnectionConfig::new("demo2", "演示库 2", Engine::Sqlite);
+            c2.database = db2.clone();
+            c2.color = 0x4C8DFF;
+            s.connections.retain(|x| x.id != "demo2");
+            for c in [c, p, c2] {
                 let _ = s.store.save_connection(&c);
                 s.connections.push(c);
             }
             s.connect("demo", cx);
+            s.connect("demo2", cx);
         });
         wait(1500, cx).await;
         shot("02-connected", cx);
@@ -164,6 +184,35 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
         });
         wait(600, cx).await;
         shot("14-conn-ssh", cx);
+        let _ = shell.update(cx, |s, cx| {
+            s.modal = Modal::None;
+            cx.notify();
+        });
+
+        // 2e. ER 图 / DDL / Schema 对比
+        let _ = shell.update(cx, |s, cx| {
+            s.active = s.tabs.len() - 1;
+            s.open_er(cx);
+        });
+        wait(1000, cx).await;
+        shot("15-er", cx);
+        let _ = shell.update(cx, |s, cx| {
+            s.modal = Modal::None;
+            s.request_defs("demo", "main".into(), super::DefsPurpose::Ddl { conn: "demo".into(), table: "orders".into() });
+            cx.notify();
+        });
+        wait(1000, cx).await;
+        shot("16-ddl", cx);
+        let _ = shell.update(cx, |s, cx| {
+            s.open_diff(cx);
+            if let Modal::Diff(d) = &mut s.modal {
+                d.a = Some("demo".into());
+                d.b = Some("demo2".into());
+            }
+            s.run_diff(cx);
+        });
+        wait(1200, cx).await;
+        shot("17-diff", cx);
         let _ = shell.update(cx, |s, cx| {
             s.modal = Modal::None;
             cx.notify();

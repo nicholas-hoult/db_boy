@@ -22,10 +22,19 @@ pub struct IndexDef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKey {
+    pub columns: Vec<String>,
+    pub ref_table: String,
+    pub ref_columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableDef {
     pub name: String,
     pub columns: Vec<ColumnDef>,
     pub indexes: Vec<IndexDef>,
+    /// 外键（用于 DDL 与 ER 图；Schema diff 暂不比较外键）
+    pub foreign_keys: Vec<ForeignKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +108,15 @@ pub fn diff(left: &[TableDef], right: &[TableDef]) -> Vec<Change> {
     adds.into_iter().chain(alters).chain(drops).collect()
 }
 
+/// 一张表的完整 DDL：CREATE TABLE + 各索引
+pub fn ddl(d: Dialect, t: &TableDef) -> String {
+    let mut parts = vec![to_sql(d, &Change::AddTable(t.clone()))];
+    for idx in &t.indexes {
+        parts.push(to_sql(d, &Change::AddIndex { table: t.name.clone(), idx: idx.clone() }));
+    }
+    parts.join("\n")
+}
+
 fn col_sql(d: Dialect, c: &ColumnDef) -> String {
     let mut s = format!("{} {}", d.quote_ident(&c.name), c.type_name);
     if !c.nullable {
@@ -118,6 +136,14 @@ pub fn to_sql(d: Dialect, c: &Change) -> String {
             let pks: Vec<String> = t.columns.iter().filter(|c| c.pk).map(|c| q(&c.name)).collect();
             if !pks.is_empty() {
                 lines.push(format!("  PRIMARY KEY ({})", pks.join(", ")));
+            }
+            for fk in &t.foreign_keys {
+                lines.push(format!(
+                    "  FOREIGN KEY ({}) REFERENCES {} ({})",
+                    fk.columns.iter().map(|c| q(c)).collect::<Vec<_>>().join(", "),
+                    q(&fk.ref_table),
+                    fk.ref_columns.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ")
+                ));
             }
             format!("CREATE TABLE {} (\n{}\n);", q(&t.name), lines.join(",\n"))
         }
@@ -161,7 +187,7 @@ mod tests {
         ColumnDef { name: n.into(), type_name: t.into(), nullable: true, default: None, pk: false }
     }
     fn table(n: &str, cols: Vec<ColumnDef>) -> TableDef {
-        TableDef { name: n.into(), columns: cols, indexes: vec![] }
+        TableDef { name: n.into(), columns: cols, indexes: vec![], foreign_keys: vec![] }
     }
 
     #[test]
@@ -236,6 +262,23 @@ mod tests {
         id.nullable = false;
         let t = table("users", vec![id, col("name", "text")]);
         assert_eq!(to_sql(Dialect::Postgres, &Change::AddTable(t)), "CREATE TABLE \"users\" (\n  \"id\" integer NOT NULL,\n  \"name\" text,\n  PRIMARY KEY (\"id\")\n);");
+    }
+
+    #[test]
+    fn create_table_includes_foreign_keys_and_ddl_with_indexes_is_complete() {
+        let mut orders = table("orders", vec![col("id", "integer"), col("customer_id", "integer")]);
+        orders.foreign_keys.push(ForeignKey { columns: vec!["customer_id".into()], ref_table: "customers".into(), ref_columns: vec!["id".into()] });
+        let sql = to_sql(Dialect::Postgres, &Change::AddTable(orders));
+        assert!(sql.contains("  FOREIGN KEY (\"customer_id\") REFERENCES \"customers\" (\"id\")"), "{sql}");
+    }
+
+    #[test]
+    fn full_ddl_lists_table_then_indexes() {
+        let mut t = table("t", vec![col("a", "int")]);
+        t.indexes.push(IndexDef { name: "idx_a".into(), columns: vec!["a".into()], unique: false });
+        let ddl = ddl(Dialect::Sqlite, &t);
+        assert!(ddl.starts_with("CREATE TABLE \"t\""));
+        assert!(ddl.ends_with("CREATE INDEX \"idx_a\" ON \"t\" (\"a\");"));
     }
 
     #[test]

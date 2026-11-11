@@ -63,6 +63,48 @@ pub fn text_to_value(type_name: &str, raw: Option<&str>) -> Value {
     }
 }
 
+fn pg_rows(c: &mut Client, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
+    let msgs = c.simple_query(sql).map_err(|e| e.to_string())?;
+    Ok(msgs
+        .into_iter()
+        .filter_map(|m| if let SimpleQueryMessage::Row(r) = m { Some((0..r.len()).map(|i| r.get(i).map(str::to_string)).collect()) } else { None })
+        .collect())
+}
+
+/// 解析 pg_indexes.indexdef：`CREATE [UNIQUE] INDEX n ON s.t USING btree (a, b DESC)` → (是否唯一, 列)
+pub fn parse_pg_indexdef(def: &str) -> (bool, Vec<String>) {
+    let unique = def.to_ascii_uppercase().starts_with("CREATE UNIQUE");
+    let after = def.find(" USING ").map(|p| &def[p..]).unwrap_or(def);
+    let (Some(open), Some(close)) = (after.find('('), after.rfind(')')) else { return (unique, vec![]) };
+    // 按顶层逗号切分（表达式索引里的函数调用括号内的逗号不切）
+    let (mut cols, mut depth, mut cur) = (vec![], 0i32, String::new());
+    for ch in after[open + 1..close].chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                cur.push(ch)
+            }
+            ')' => {
+                depth -= 1;
+                cur.push(ch)
+            }
+            ',' if depth == 0 => cols.push(std::mem::take(&mut cur)),
+            c => cur.push(c),
+        }
+    }
+    cols.push(cur);
+    let cols = cols
+        .into_iter()
+        .map(|c| {
+            let c = c.trim();
+            let c = c.strip_suffix(" DESC").or_else(|| c.strip_suffix(" ASC")).unwrap_or(c).trim();
+            c.trim_matches('"').to_string()
+        })
+        .filter(|c| !c.is_empty())
+        .collect();
+    (unique, cols)
+}
+
 fn row_values(types: &[String], r: &SimpleQueryRow) -> Vec<Value> {
     (0..types.len()).map(|i| text_to_value(&types[i], r.get(i))).collect()
 }
@@ -177,6 +219,43 @@ impl Driver for PostgresDriver {
         Ok(sum)
     }
 
+    fn table_defs(&mut self, schema: &str) -> Result<Vec<sqlkit::diff::TableDef>, String> {
+        use core_db::tabledef::{RawCol, RawFk, RawIdx, assemble};
+        let sc = schema.replace('\'', "''");
+        let g = |r: &[Option<String>], i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+        let tables: Vec<String> = pg_rows(&mut self.client, &format!("select table_name from information_schema.tables where table_schema = '{sc}' and table_type = 'BASE TABLE' order by 1"))?.iter().map(|r| g(r, 0)).collect();
+        let pks: Vec<(String, String)> = pg_rows(
+            &mut self.client,
+            &format!("select tc.table_name, k.column_name from information_schema.table_constraints tc join information_schema.key_column_usage k on k.constraint_name = tc.constraint_name and k.table_schema = tc.table_schema and k.table_name = tc.table_name where tc.constraint_type = 'PRIMARY KEY' and tc.table_schema = '{sc}'"),
+        )?
+        .iter()
+        .map(|r| (g(r, 0), g(r, 1)))
+        .collect();
+        let cols = pg_rows(&mut self.client, &format!("select table_name, column_name, data_type, is_nullable, column_default from information_schema.columns where table_schema = '{sc}' order by table_name, ordinal_position"))?
+            .into_iter()
+            .map(|r| RawCol { pk: pks.contains(&(g(&r, 0), g(&r, 1))), table: g(&r, 0), name: g(&r, 1), type_name: g(&r, 2), nullable: g(&r, 3) == "YES", default: r.get(4).cloned().flatten() })
+            .collect();
+        let mut idxs = vec![];
+        for r in pg_rows(&mut self.client, &format!("select tablename, indexname, indexdef from pg_indexes where schemaname = '{sc}' order by tablename, indexname"))? {
+            let name = g(&r, 1);
+            if name.ends_with("_pkey") {
+                continue;
+            }
+            let (unique, columns) = parse_pg_indexdef(&g(&r, 2));
+            for c in columns {
+                idxs.push(RawIdx { table: g(&r, 0), index: name.clone(), column: c, unique });
+            }
+        }
+        let fks = pg_rows(
+            &mut self.client,
+            &format!("select tc.table_name, tc.constraint_name, kcu.column_name, ccu.table_name, ccu.column_name from information_schema.table_constraints tc join information_schema.key_column_usage kcu on tc.constraint_name = kcu.constraint_name and tc.table_schema = kcu.table_schema join information_schema.constraint_column_usage ccu on ccu.constraint_name = tc.constraint_name and ccu.table_schema = tc.table_schema where tc.constraint_type = 'FOREIGN KEY' and tc.table_schema = '{sc}' order by tc.table_name, tc.constraint_name, kcu.ordinal_position"),
+        )?
+        .into_iter()
+        .map(|r| RawFk { table: g(&r, 0), constraint: g(&r, 1), column: g(&r, 2), ref_table: g(&r, 3), ref_column: g(&r, 4) })
+        .collect();
+        Ok(assemble(&tables, cols, idxs, fks))
+    }
+
     fn cancel_handle(&self) -> CancelHandle {
         let tok = self.cancel.clone();
         let tls = self.tls;
@@ -207,6 +286,15 @@ mod tests {
         assert_eq!(text_to_value("text", None), Value::Null);
         assert_eq!(text_to_value("numeric", Some("1.10")), Value::Text("1.10".into())); // numeric 保留精度
         assert_eq!(text_to_value("int8", Some("oops")), Value::Text("oops".into()));
+    }
+
+    #[test]
+    fn indexdef_parsing() {
+        assert_eq!(parse_pg_indexdef("CREATE INDEX idx ON public.t USING btree (a, b DESC)"), (false, vec!["a".into(), "b".into()]));
+        assert_eq!(parse_pg_indexdef("CREATE UNIQUE INDEX u ON public.t USING btree (\"Mixed Case\")"), (true, vec!["Mixed Case".into()]));
+        // 表达式索引里函数调用的逗号不能被切开
+        assert_eq!(parse_pg_indexdef("CREATE INDEX e ON t USING btree (lower(coalesce(a, b)), c)").1, vec!["lower(coalesce(a, b))".to_string(), "c".to_string()]);
+        assert_eq!(parse_pg_indexdef("garbage"), (false, vec![]));
     }
 
     /// 需要真实服务器：`DBBOY_TEST_PG_URL=postgres://u:p@h/db cargo test -p drivers -- --ignored`
