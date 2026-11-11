@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/sqlkit", "crates/core", "crates/drivers", "crates/store", "crates/i18n", "crates/palette", "crates/app"]
+members = ["crates/sqlkit", "crates/core", "crates/drivers", "crates/store", "crates/i18n", "crates/palette", "crates/cli", "crates/app"]
 
 [workspace.package]
 edition = "2024"

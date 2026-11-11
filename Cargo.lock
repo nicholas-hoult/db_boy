@@ -1272,6 +1272,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbboy"
+version = "0.1.0"
+dependencies = [
+ "core_db",
+ "drivers",
+ "serde_json",
+ "sqlkit",
+ "store",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,21 @@
+[package]
+name = "dbboy"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "db_boy 命令行与 MCP 服务（stdio）"
+
+[lib]
+name = "dbboy_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dbboy"
+path = "src/main.rs"
+
+[dependencies]
+core_db = { path = "../core" }
+sqlkit = { path = "../sqlkit" }
+drivers = { path = "../drivers" }
+store = { path = "../store" }
+serde_json = "1"

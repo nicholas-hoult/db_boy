@@ -68,6 +68,16 @@ pub enum AccessMode {
 }
 
 impl AccessMode {
+    /// 两个模式里更严的那个（用于「服务器上限」∩「连接自身设置」）。
+    pub fn stricter(self, other: AccessMode) -> AccessMode {
+        let rank = |m: AccessMode| match m {
+            AccessMode::ReadOnly => 0,
+            AccessMode::ReadWrite => 1,
+            AccessMode::Full => 2,
+        };
+        if rank(self) <= rank(other) { self } else { other }
+    }
+
     /// 该模式下语句是否允许执行
     pub fn allows(self, kind: sqlkit::classify::Kind) -> bool {
         use sqlkit::classify::Kind::*;
@@ -143,6 +153,15 @@ impl ConnectionConfig {
 mod tests {
     use super::*;
     use sqlkit::classify::Kind;
+
+    #[test]
+    fn stricter_picks_the_lower_privilege() {
+        use AccessMode::*;
+        assert_eq!(Full.stricter(ReadOnly), ReadOnly);
+        assert_eq!(ReadOnly.stricter(Full), ReadOnly);
+        assert_eq!(ReadWrite.stricter(Full), ReadWrite);
+        assert_eq!(Full.stricter(Full), Full);
+    }
 
     #[test]
     fn access_mode_gates() {
