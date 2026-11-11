@@ -1,0 +1,250 @@
+//! CSV / TSV 导入：解析、类型推断、生成批量 INSERT。
+//!
+//! 为什么单独测：导入是写库操作。引号内的逗号/换行被切开会导致列错位并写入错误数据；
+//! 类型推断过激（把 007 当整数）会丢前导零；INSERT 转义错了会注入或写坏数据。
+
+use crate::Dialect;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsvTable {
+    pub header: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inferred {
+    Int,
+    Float,
+    Bool,
+    Text,
+}
+
+pub fn detect_delimiter(text: &str) -> char {
+    let first = text.trim_start_matches('\u{feff}').lines().next().unwrap_or("");
+    let mut best = (',', 0usize);
+    let mut in_q = false;
+    let mut counts = [0usize; 4];
+    for ch in first.chars() {
+        match ch {
+            '"' => in_q = !in_q,
+            ',' if !in_q => counts[0] += 1,
+            '\t' if !in_q => counts[1] += 1,
+            ';' if !in_q => counts[2] += 1,
+            '|' if !in_q => counts[3] += 1,
+            _ => {}
+        }
+    }
+    for (i, d) in [',', '\t', ';', '|'].into_iter().enumerate() {
+        if counts[i] > best.1 {
+            best = (d, counts[i]);
+        }
+    }
+    best.0
+}
+
+pub fn parse_csv(text: &str, delim: char) -> Result<CsvTable, String> {
+    let text = text.trim_start_matches('\u{feff}');
+    if text.trim().is_empty() {
+        return Err("文件是空的".into());
+    }
+    let mut records: Vec<Vec<String>> = vec![];
+    let mut field = String::new();
+    let mut rec: Vec<String> = vec![];
+    let mut in_q = false;
+    let mut was_quoted = false;
+    let mut chars = text.chars().peekable();
+    let mut push_rec = |rec: &mut Vec<String>, field: &mut String, quoted: bool, records: &mut Vec<Vec<String>>| {
+        rec.push(std::mem::take(field));
+        // 跳过空行（只有一个空字段且没引号）
+        if !(rec.len() == 1 && rec[0].is_empty() && !quoted) {
+            records.push(std::mem::take(rec));
+        } else {
+            rec.clear();
+        }
+    };
+    while let Some(c) = chars.next() {
+        if in_q {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    field.push('"');
+                    chars.next();
+                } else {
+                    in_q = false;
+                }
+            } else {
+                field.push(c);
+            }
+            continue;
+        }
+        match c {
+            '"' if field.is_empty() => {
+                in_q = true;
+                was_quoted = true;
+            }
+            c if c == delim => {
+                rec.push(std::mem::take(&mut field));
+                was_quoted = true; // 有分隔符就不是空行
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                push_rec(&mut rec, &mut field, was_quoted, &mut records);
+                was_quoted = false;
+            }
+            '\n' => {
+                push_rec(&mut rec, &mut field, was_quoted, &mut records);
+                was_quoted = false;
+            }
+            c => field.push(c),
+        }
+    }
+    if in_q {
+        return Err("引号没有闭合".into());
+    }
+    if !field.is_empty() || !rec.is_empty() {
+        push_rec(&mut rec, &mut field, was_quoted, &mut records);
+    }
+    let mut it = records.into_iter();
+    let header = it.next().ok_or("没有表头")?;
+    let n = header.len();
+    let rows = it
+        .map(|mut r| {
+            if r.len() < n {
+                r.resize(n, String::new());
+            }
+            r
+        })
+        .collect();
+    Ok(CsvTable { header, rows })
+}
+
+fn looks_int(v: &str) -> bool {
+    let d = v.strip_prefix('-').unwrap_or(v);
+    !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()) && (d.len() == 1 || !d.starts_with('0')) && v.parse::<i64>().is_ok()
+}
+
+fn looks_float(v: &str) -> bool {
+    let d = v.strip_prefix('-').unwrap_or(v);
+    !d.is_empty()
+        && d.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
+        && d.chars().any(|c| c.is_ascii_digit())
+        && !(d.len() > 1 && d.starts_with('0') && !d.starts_with("0."))
+        && v.parse::<f64>().map(|f| f.is_finite()).unwrap_or(false)
+}
+
+pub fn infer_types(t: &CsvTable) -> Vec<Inferred> {
+    (0..t.header.len())
+        .map(|c| {
+            let vals: Vec<&str> = t.rows.iter().filter_map(|r| r.get(c)).map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+            if vals.is_empty() {
+                Inferred::Text
+            } else if vals.iter().all(|v| looks_int(v)) {
+                Inferred::Int
+            } else if vals.iter().all(|v| looks_int(v) || looks_float(v)) {
+                Inferred::Float
+            } else if vals.iter().all(|v| v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("false")) {
+                Inferred::Bool
+            } else {
+                Inferred::Text
+            }
+        })
+        .collect()
+}
+
+fn lit(d: Dialect, v: &str, ty: Inferred) -> String {
+    use crate::dml::{Lit, literal};
+    let t = v.trim();
+    if v.is_empty() {
+        return "NULL".into();
+    }
+    match ty {
+        Inferred::Int if looks_int(t) => t.to_string(),
+        Inferred::Float if looks_int(t) || looks_float(t) => t.to_string(),
+        Inferred::Bool if t.eq_ignore_ascii_case("true") => "TRUE".into(),
+        Inferred::Bool if t.eq_ignore_ascii_case("false") => "FALSE".into(),
+        _ => literal(d, &Lit::Text(v.to_string())),
+    }
+}
+
+/// `mapping`: (目标列名, 源列下标, 类型)。每 `batch` 行生成一条多值 INSERT；空串按 NULL 处理。
+pub fn build_inserts(d: Dialect, table: &str, mapping: &[(String, usize, Inferred)], rows: &[Vec<String>], batch: usize) -> Vec<String> {
+    let cols = mapping.iter().map(|(n, _, _)| d.quote_ident(n)).collect::<Vec<_>>().join(", ");
+    rows.chunks(batch.max(1))
+        .map(|chunk| {
+            let vals = chunk
+                .iter()
+                .map(|r| format!("({})", mapping.iter().map(|(_, i, ty)| lit(d, r.get(*i).map(String::as_str).unwrap_or(""), *ty)).collect::<Vec<_>>().join(", ")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("INSERT INTO {} ({cols}) VALUES {vals};", d.quote_ident(table))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_quotes_commas_newlines_and_crlf() {
+        let t = parse_csv("id,note\r\n1,\"a,b\"\r\n2,\"line1\nline2\"\r\n3,\"say \"\"hi\"\"\"\r\n", ',').unwrap();
+        assert_eq!(t.header, ["id", "note"]);
+        assert_eq!(t.rows, vec![vec!["1", "a,b"], vec!["2", "line1\nline2"], vec!["3", "say \"hi\""]]);
+    }
+
+    #[test]
+    fn bom_and_trailing_newline_and_ragged_rows() {
+        let t = parse_csv("\u{feff}a,b\n1,2\n3\n", ',').unwrap();
+        assert_eq!(t.header, ["a", "b"]);
+        assert_eq!(t.rows, vec![vec!["1", "2"], vec!["3", ""]]); // 短行补空
+    }
+
+    #[test]
+    fn unterminated_quote_is_an_error() {
+        assert!(parse_csv("a,b\n1,\"oops\n", ',').is_err());
+        assert!(parse_csv("", ',').is_err());
+    }
+
+    #[test]
+    fn delimiter_detection() {
+        assert_eq!(detect_delimiter("a,b,c\n1,2,3"), ',');
+        assert_eq!(detect_delimiter("a\tb\tc\n1\t2\t3"), '\t');
+        assert_eq!(detect_delimiter("a;b;c\n1;2;3"), ';');
+        assert_eq!(detect_delimiter("single\nvalue"), ',');
+    }
+
+    #[test]
+    fn type_inference_is_conservative() {
+        let t = parse_csv("i,f,b,t,z,e\n1,1.5,true,x,007,\n-2,2,false,y,008,\n", ',').unwrap();
+        assert_eq!(infer_types(&t), [Inferred::Int, Inferred::Float, Inferred::Bool, Inferred::Text, Inferred::Text, Inferred::Text]);
+    }
+
+    #[test]
+    fn mixed_int_and_float_becomes_float_but_int_and_text_becomes_text() {
+        let t = parse_csv("a,b\n1,1\n2.5,x\n", ',').unwrap();
+        assert_eq!(infer_types(&t), [Inferred::Float, Inferred::Text]);
+    }
+
+    #[test]
+    fn builds_batched_multi_row_inserts() {
+        let rows = vec![vec!["1".to_string(), "it's".to_string()], vec!["2".to_string(), String::new()], vec!["3".to_string(), "c".to_string()]];
+        let m = vec![("id".to_string(), 0, Inferred::Int), ("name".to_string(), 1, Inferred::Text)];
+        let out = build_inserts(Dialect::Postgres, "t", &m, &rows, 2);
+        assert_eq!(out, vec!["INSERT INTO \"t\" (\"id\", \"name\") VALUES (1, 'it''s'), (2, NULL);", "INSERT INTO \"t\" (\"id\", \"name\") VALUES (3, 'c');"]);
+    }
+
+    #[test]
+    fn mapping_can_skip_and_reorder_source_columns() {
+        let rows = vec![vec!["a".to_string(), "1".to_string(), "x".to_string()]];
+        let m = vec![("n".to_string(), 1, Inferred::Int), ("s".to_string(), 0, Inferred::Text)];
+        assert_eq!(build_inserts(Dialect::Mysql, "t", &m, &rows, 100), vec!["INSERT INTO `t` (`n`, `s`) VALUES (1, 'a');"]);
+    }
+
+    #[test]
+    fn bad_numbers_fall_back_to_quoted_text_instead_of_breaking_sql() {
+        let rows = vec![vec!["12abc".to_string()]];
+        let m = vec![("n".to_string(), 0, Inferred::Int)];
+        assert_eq!(build_inserts(Dialect::Sqlite, "t", &m, &rows, 10), vec!["INSERT INTO \"t\" (\"n\") VALUES ('12abc');"]);
+    }
+}

@@ -1,0 +1,326 @@
+//! SQL 格式化：关键字大写、主要子句换行、SELECT 列表与 AND/OR 缩进。
+//!
+//! 为什么单独测：格式化会改写用户的 SQL。字符串/注释内的内容被改动、括号内被拆行、
+//! 函数调用多出空格（`count (*)`）、或者二次格式化结果不同（不幂等），用户都会直接看到。
+
+#[derive(Clone, Debug, PartialEq)]
+enum T {
+    Word(String),
+    Str(String),
+    Ident(String),
+    LineComment(String),
+    BlockComment(String),
+    Sym(String),
+}
+
+#[derive(Clone, Debug)]
+struct Tok {
+    t: T,
+    /// 源码里紧贴前一个 token（中间没有空白）
+    glued: bool,
+}
+
+const KEYWORDS: &[&str] = &[
+    "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "IN", "IS", "NULL", "AS", "ON", "JOIN", "INNER", "OUTER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "GROUP", "BY", "ORDER", "HAVING", "LIMIT", "OFFSET", "UNION", "ALL", "INTERSECT", "EXCEPT",
+    "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "DISTINCT", "LIKE", "ILIKE", "BETWEEN", "EXISTS", "CASE", "WHEN", "THEN", "ELSE", "END", "ASC", "DESC", "CREATE", "TABLE", "ALTER", "DROP", "INDEX", "UNIQUE", "VIEW", "IF", "ANY", "USING",
+    "PRIMARY", "KEY", "DEFAULT", "TRUE", "FALSE", "WITH", "RETURNING", "TRUNCATE", "ADD", "COLUMN",
+];
+
+fn tokenize(sql: &str) -> Vec<Tok> {
+    let ch: Vec<char> = sql.chars().collect();
+    let mut out = vec![];
+    let mut i = 0;
+    let mut glued = true;
+    while i < ch.len() {
+        let c = ch[i];
+        if c.is_whitespace() {
+            glued = false;
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let t = if c == '\'' || c == '"' || c == '`' {
+            i += 1;
+            while i < ch.len() {
+                if ch[i] == c {
+                    if ch.get(i + 1) == Some(&c) {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            i = (i + 1).min(ch.len());
+            let s: String = ch[start..i].iter().collect();
+            if c == '\'' { T::Str(s) } else { T::Ident(s) }
+        } else if c == '-' && ch.get(i + 1) == Some(&'-') {
+            while i < ch.len() && ch[i] != '\n' {
+                i += 1;
+            }
+            T::LineComment(ch[start..i].iter().collect::<String>().trim_end().to_string())
+        } else if c == '/' && ch.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < ch.len() && !(ch[i] == '*' && ch[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(ch.len());
+            T::BlockComment(ch[start..i].iter().collect())
+        } else if c == '$' && ch.get(i + 1).is_some_and(|n| *n == '$' || n.is_alphabetic() || *n == '_') {
+            // 美元引用 $tag$ ... $tag$
+            let mut j = i + 1;
+            while j < ch.len() && (ch[j].is_alphanumeric() || ch[j] == '_') {
+                j += 1;
+            }
+            if ch.get(j) == Some(&'$') {
+                let tag: String = ch[i..=j].iter().collect();
+                let rest: String = ch[j + 1..].iter().collect();
+                let end = rest.find(&tag).map(|p| rest[..p].chars().count() + tag.chars().count());
+                i = j + 1 + end.unwrap_or(ch.len() - j - 1);
+                T::Str(ch[start..i.min(ch.len())].iter().collect())
+            } else {
+                i += 1;
+                T::Sym("$".into())
+            }
+        } else if c.is_alphanumeric() || c == '_' || c == '$' || c == '@' || c == '#' {
+            while i < ch.len() && (ch[i].is_alphanumeric() || ch[i] == '_' || ch[i] == '$' || ch[i] == '@' || ch[i] == '#') {
+                i += 1;
+            }
+            T::Word(ch[start..i].iter().collect())
+        } else {
+            let two: String = ch[i..(i + 2).min(ch.len())].iter().collect();
+            if ["<=", ">=", "<>", "!=", "||", "::", "->", "=>"].contains(&two.as_str()) {
+                i += 2;
+                T::Sym(two)
+            } else {
+                i += 1;
+                T::Sym(c.to_string())
+            }
+        };
+        out.push(Tok { t, glued });
+        glued = true;
+    }
+    out
+}
+
+fn upper(w: &str) -> String {
+    w.to_ascii_uppercase()
+}
+
+fn is_kw(w: &str) -> bool {
+    KEYWORDS.contains(&upper(w).as_str())
+}
+
+fn word_up(t: &Tok) -> Option<String> {
+    if let T::Word(w) = &t.t { Some(upper(w)) } else { None }
+}
+
+fn format_one(sql: &str) -> String {
+    let toks = tokenize(sql);
+    if toks.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let (mut depth, mut clause) = (0i32, String::new());
+    let mut between = false;
+    let mut force_nl = false;
+    let mut at_line_start = true;
+    let mut prev_word_up = String::new();
+    for (i, tok) in toks.iter().enumerate() {
+        let prev = if i > 0 { Some(&toks[i - 1]) } else { None };
+        let next = toks.get(i + 1);
+        let up = word_up(tok);
+        let mut nl: Option<&str> = if force_nl { Some("\n") } else { None };
+        let mut is_modifier = false;
+        if depth == 0 {
+            if let Some(u) = up.as_deref() {
+                let next_up = next.and_then(word_up).unwrap_or_default();
+                let prev_is_mod = prev.and_then(word_up).is_some_and(|p| matches!(p.as_str(), "LEFT" | "RIGHT" | "INNER" | "OUTER" | "FULL" | "CROSS" | "NATURAL"));
+                match u {
+                    "SELECT" | "WHERE" | "HAVING" | "LIMIT" | "OFFSET" | "UNION" | "INTERSECT" | "EXCEPT" | "VALUES" | "SET" if i > 0 => nl = Some("\n"),
+                    "FROM" if i > 0 && prev_word_up != "DELETE" => nl = Some("\n"),
+                    "GROUP" | "ORDER" if next_up == "BY" && i > 0 => nl = Some("\n"),
+                    "JOIN" if !prev_is_mod => nl = Some("\n"),
+                    "LEFT" | "RIGHT" | "INNER" | "OUTER" | "FULL" | "CROSS" | "NATURAL" if matches!(next_up.as_str(), "JOIN" | "OUTER" | "INNER" | "LEFT" | "RIGHT") => {
+                        is_modifier = true;
+                        if !prev_is_mod {
+                            nl = Some("\n");
+                        }
+                    }
+                    "AND" | "OR" if matches!(clause.as_str(), "WHERE" | "HAVING") => {
+                        if u == "AND" && between {
+                            between = false;
+                        } else {
+                            nl = Some("\n  ");
+                        }
+                    }
+                    "BETWEEN" => between = true,
+                    _ => {}
+                }
+                let _ = is_modifier;
+                if matches!(u, "SELECT" | "FROM" | "WHERE" | "HAVING" | "SET" | "VALUES") {
+                    clause = u.to_string();
+                } else if matches!(u, "GROUP" | "ORDER" | "LIMIT" | "OFFSET" | "UNION") {
+                    clause = u.to_string();
+                }
+            }
+        }
+        force_nl = false;
+        let is_comma = matches!(&tok.t, T::Sym(s) if s == ",");
+        if is_comma && depth == 0 && matches!(clause.as_str(), "SELECT" | "SET") {
+            out.push_str(",\n  ");
+            at_line_start = true;
+            continue_after(&mut prev_word_up, tok);
+            continue;
+        }
+        // 缩进/空格
+        if let Some(n) = nl {
+            if !out.is_empty() {
+                out.push_str(n);
+                at_line_start = true;
+            }
+        } else if !at_line_start && !out.is_empty() {
+            let prev_t = prev.map(|p| &p.t);
+            let cur_sym = if let T::Sym(s) = &tok.t { Some(s.as_str()) } else { None };
+            let prev_sym = if let Some(T::Sym(s)) = prev_t { Some(s.as_str()) } else { None };
+            let no_space = matches!(cur_sym, Some("," | ")" | ";" | "." | "::"))
+                || matches!(prev_sym, Some("(" | "." | "::"))
+                || (cur_sym == Some("(") && tok.glued && matches!(prev_t, Some(T::Word(w)) if !is_kw(w)))
+                || (cur_sym == Some("(") && tok.glued && matches!(prev_t, Some(T::Ident(_))));
+            if !no_space {
+                out.push(' ');
+            }
+        }
+        at_line_start = false;
+        match &tok.t {
+            T::Word(w) => {
+                let u = upper(w);
+                let kw = is_kw(w) || (matches!(u.as_str(), "LEFT" | "RIGHT" | "FULL" | "CROSS" | "NATURAL") && up.is_some() && next.is_some_and(|n| word_up(n).is_some_and(|x| matches!(x.as_str(), "JOIN" | "OUTER" | "INNER" | "LEFT" | "RIGHT"))));
+                out.push_str(if kw { &u } else { w });
+                prev_word_up = u;
+            }
+            T::Str(s) | T::Ident(s) | T::BlockComment(s) => {
+                out.push_str(s);
+                prev_word_up.clear();
+            }
+            T::LineComment(s) => {
+                out.push_str(s);
+                force_nl = true;
+                prev_word_up.clear();
+            }
+            T::Sym(s) => {
+                match s.as_str() {
+                    "(" => depth += 1,
+                    ")" => depth -= 1,
+                    _ => {}
+                }
+                let spaced = matches!(s.as_str(), "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" | "||" | "+" | "/" | "->" | "=>");
+                if spaced && !out.ends_with(' ') && !out.ends_with('\n') {
+                    out.push(' ');
+                }
+                out.push_str(s);
+                if spaced {
+                    out.push(' ');
+                    at_line_start = true; // 下一个 token 不再加空格
+                }
+                prev_word_up.clear();
+            }
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn continue_after(prev_word_up: &mut String, _tok: &Tok) {
+    prev_word_up.clear();
+}
+
+/// 格式化（可含多条语句，语句之间空一行，每条以分号结尾）。
+pub fn format(sql: &str) -> String {
+    let stmts = crate::split::split(sql);
+    let mut parts = vec![];
+    for s in stmts {
+        let f = format_one(&s.text);
+        if f.is_empty() {
+            continue;
+        }
+        // 末尾是行注释时不能再接分号（会被注释吞掉）
+        if f.lines().last().is_some_and(|l| l.contains("--")) && matches!(tokenize(&s.text).last().map(|t| &t.t), Some(T::LineComment(_))) {
+            parts.push(format!("{f}\n"));
+        } else {
+            parts.push(format!("{f};\n"));
+        }
+    }
+    parts.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format;
+
+    #[test]
+    fn select_clauses_on_their_own_lines() {
+        assert_eq!(format("select a,b from t where x=1 order by a"), "SELECT a,\n  b\nFROM t\nWHERE x = 1\nORDER BY a;\n");
+    }
+
+    #[test]
+    fn and_or_are_indented_under_where() {
+        assert_eq!(format("select * from t where a=1 and b=2 or c=3"), "SELECT *\nFROM t\nWHERE a = 1\n  AND b = 2\n  OR c = 3;\n");
+    }
+
+    #[test]
+    fn joins_start_new_lines_including_modifiers() {
+        let out = format("select * from a left outer join b on a.id=b.id inner join c on c.id=b.id");
+        assert_eq!(out, "SELECT *\nFROM a\nLEFT OUTER JOIN b ON a.id = b.id\nINNER JOIN c ON c.id = b.id;\n");
+    }
+
+    #[test]
+    fn group_having_limit() {
+        let out = format("select k, count(*) from t group by k having count(*) > 1 limit 10 offset 5");
+        assert_eq!(out, "SELECT k,\n  count(*)\nFROM t\nGROUP BY k\nHAVING count(*) > 1\nLIMIT 10\nOFFSET 5;\n");
+    }
+
+    #[test]
+    fn strings_comments_and_quoted_idents_are_untouched() {
+        let out = format("select 'select from where', \"from\" , `order` from t -- trailing select\n");
+        assert!(out.contains("'select from where'"), "{out}");
+        assert!(out.contains("\"from\""), "{out}");
+        assert!(out.contains("`order`"), "{out}");
+        assert!(out.contains("-- trailing select"), "{out}");
+    }
+
+    #[test]
+    fn insert_and_update() {
+        assert_eq!(format("insert into t (a,b) values (1,'x')"), "INSERT INTO t (a, b)\nVALUES (1, 'x');\n");
+        assert_eq!(format("update t set a=1,b=2 where id=3"), "UPDATE t\nSET a = 1,\n  b = 2\nWHERE id = 3;\n");
+        assert_eq!(format("delete from t where id=1"), "DELETE FROM t\nWHERE id = 1;\n");
+    }
+
+    #[test]
+    fn subquery_stays_inline() {
+        let out = format("select * from t where id in (select id from u where x=1)");
+        assert_eq!(out, "SELECT *\nFROM t\nWHERE id IN (SELECT id FROM u WHERE x = 1);\n");
+    }
+
+    #[test]
+    fn function_calls_have_no_space_before_paren() {
+        assert!(format("select coalesce(a,0),max(b) from t").contains("coalesce(a, 0)"));
+    }
+
+    #[test]
+    fn multiple_statements_are_separated_by_blank_line() {
+        assert_eq!(format("select 1; select 2"), "SELECT 1;\n\nSELECT 2;\n");
+    }
+
+    #[test]
+    fn idempotent() {
+        for sql in ["select a,b from t where x=1 and y in (1,2) order by a desc", "insert into t (a) values (1)", "select a::int, b||c from t"] {
+            let once = format(sql);
+            assert_eq!(format(&once), once, "{sql}");
+        }
+    }
+
+    #[test]
+    fn cast_and_concat_operators() {
+        assert_eq!(format("select a::int, b||c from t"), "SELECT a::int,\n  b || c\nFROM t;\n");
+    }
+}

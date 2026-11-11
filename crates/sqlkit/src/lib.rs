@@ -1,8 +1,13 @@
 //! 纯函数 SQL 工具，无 IO、无 UI 依赖，全部可单测（#1 TRD §3）。
 
 pub mod classify;
+pub mod complete;
+pub mod csvimport;
+pub mod diff;
 pub mod dialect;
 pub mod dml;
+pub mod format;
+pub mod paging;
 pub mod split;
 pub mod url;
 

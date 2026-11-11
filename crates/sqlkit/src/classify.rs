@@ -17,7 +17,7 @@ pub enum Kind {
 }
 
 /// 去掉前导空白与注释，并把字符串/引用内容抹成空格后，按首个关键字分类。
-fn sanitize(sql: &str) -> String {
+pub(crate) fn strip_literals(sql: &str) -> String {
     let b = sql.as_bytes();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0;
@@ -51,7 +51,16 @@ fn sanitize(sql: &str) -> String {
             }
         }
     }
-    out.to_ascii_lowercase()
+    out
+}
+
+fn sanitize(sql: &str) -> String {
+    strip_literals(sql).to_ascii_lowercase()
+}
+
+/// 语句的第一个关键字（小写，忽略前导注释）；空语句返回空串。
+pub fn leading_keyword(sql: &str) -> String {
+    words(&sanitize(sql)).first().map(|w| w.to_string()).unwrap_or_default()
 }
 
 fn words(s: &str) -> Vec<&str> {
