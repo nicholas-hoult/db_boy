@@ -2,23 +2,25 @@
 
 Rust + GPUI 原生数据库管理器。目标：启动快、内存低、百万行结果不卡，界面信息密度高且耐看。
 
-## 当前能力（P1）
+## 功能
 
-- 连接：SQLite / PostgreSQL / MySQL；粘贴连接 URL 自动填表；分组色条；访问模式（只读 / 读写 / 完全）；密码存 macOS 钥匙串
-- 浏览：连接 → 库/Schema → 表/视图 → 列/索引的懒加载树，搜索过滤
-- 查询：多标签 SQL 编辑器（高亮、行号），`⌘↵` 执行当前语句、`⌘⇧↵` 执行全部、`⌘.` 取消；破坏性语句（DROP / 无 WHERE 的 UPDATE、DELETE）二次确认
-- 结果：流式读取 + 虚拟滚动网格（上限 100 万行），列宽按样本自适应，表头带类型
-- 导出：CSV / TSV / JSON / Markdown / INSERT，写到 `~/Downloads` 或复制到剪贴板（`⌘K` 命令面板）
-- 历史、命令面板（`⌘K`）、深色 / 浅色主题
-- 多语言：简体中文、English、繁體中文、日本語、Español
+- **引擎**：SQLite · PostgreSQL · MySQL/MariaDB · ClickHouse（HTTP）· Redis
+- **连接**：粘贴 URL 自动填表；连接色条；访问模式（只读 / 读写 / 完全）+ 破坏性语句二次确认；密码存 macOS 钥匙串；SSH 隧道（调用系统 ssh）；从 DBeaver 导入
+- **浏览**：库 → 表/视图 → 列/索引的懒加载树，搜索过滤；查看 DDL；ER 图；两个库的 Schema 对比（生成迁移 SQL）
+- **编辑器**：多标签，SQL 语法高亮，表/列/别名补全，格式化，Explain，打开 .sql；`⌘↵` 执行当前语句、`⌘⇧↵` 全部、`⌘.` 取消
+- **结果网格**：流式 + 虚拟滚动（上限 100 万行）；点表头排序、过滤栏（都下推给数据库）；右侧行详情；复制；**单表结果可直接改值——先预览 UPDATE 再确认**
+- **数据迁移**：导出 CSV/TSV/JSON/Markdown/INSERT；导入 CSV/TSV（自动推断类型、可自动建表）；整库导出 SQL；复制整库到另一个连接
+- **命令行与 AI 接入**：`dbboy query` 与 `dbboy mcp`（MCP stdio 服务，默认只读；权限 = 服务器模式与连接模式中更严的一个）
+- **体验**：命令面板（`⌘K`）；快捷键可在 `keymap.json` 重绑；6 套主题（db_boy 深/浅、Dracula、Tokyo Night、Gruvbox、Catppuccin）；简体中文 / English / 繁體中文 / 日本語 / Español
 
-路线图与对标见私有仓库文档；功能分期见 `CLAUDE.md`。
+路线图、对标与已知缺口见私有仓库 `docs/`。
 
 ## 开发
 
 ```bash
 cargo run -p db_boy                      # 启动
 cargo test --workspace                   # 全部单测
+cargo run -p dbboy -- mcp --mode readonly   # MCP 服务（连接取自应用已保存的连接）
 cargo run -p db_boy --features snapshot -- --snapshot <目录>   # 离屏渲染多张 PNG 自查界面
 cargo run --release -p drivers --example bench -- 1000000      # 数据层基准
 ```

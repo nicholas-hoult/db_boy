@@ -6,12 +6,13 @@ Rust + GPUI（gpui-kit，rev 944803984）原生数据库管理器。文档（对
 
 ```
 crates/
-  sqlkit/   纯函数：URL 解析、语句拆分、语句分类、DML 生成（无 IO）
-  core/     Value / ResultBuffer / Driver trait / 导出 / 连接配置
-  drivers/  sqlite(rusqlite) · postgres_drv(postgres) · mysql_drv(mysql)，同步驱动
-  store/    本地 SQLite：连接、历史、片段、设置；密码走钥匙串
+  sqlkit/   纯函数：URL 解析、语句拆分/分类、DML 生成、格式化、排序过滤下推、CSV 导入、Schema diff、补全上下文、ER 布局、单表判断（无 IO）
+  core/     Value / ResultBuffer / Driver trait / 导出 / 连接配置 / SSH / 表结构组装 / Redis 命令层
+  drivers/  sqlite · postgres_drv · mysql_drv · clickhouse_drv(HTTP) · redis_drv，同步驱动；dump.rs 整库导出/传输
+  store/    本地 SQLite：连接、历史、片段、设置；密码走钥匙串；import.rs（DBeaver）、keymap.rs（快捷键配置）
   i18n/     五语言词表；缺键 / 占位符不一致即测试失败
-  palette/  配色令牌 + 对比度测试
+  palette/  配色令牌 + 6 套主题预设 + 对比度测试
+  cli/      dbboy 二进制：query / connections / mcp（权限检查在 exec.rs，协议在 mcp.rs）
   app/      GPUI 界面：app.rs 主视图、grid.rs 网格、worker.rs 连接工作线程、theme.rs 主题落地
 ```
 
@@ -42,3 +43,8 @@ cargo run -p db_boy --features snapshot -- --snapshot <目录>   # 自查截图�
 ## 对标
 
 体验：DBDelve；功能广度：DBX。许可证：只对标功能，不拷贝代码（DBDelve GPL-3.0）。
+
+## 测试注意
+
+- app crate 里 `use gpui_kit::*` 会带入 gpui 的 `#[test]` 宏，测试模块里请写 `#[::core::prelude::v1::test]`
+- 新引擎要在 `Engine` 的所有 match 处补分支；非 SQL 引擎（Redis）走 `redis_cmd` 的拆分与分类
