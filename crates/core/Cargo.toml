@@ -1,0 +1,10 @@
+[package]
+name = "core_db"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "db_boy 领域类型与 Driver trait，无 UI、无具体驱动依赖"
+
+[dependencies]
+sqlkit = { path = "../sqlkit" }
+serde = { version = "1", features = ["derive"] }

@@ -1,0 +1,190 @@
+//! MySQL / MariaDB 驱动（同步 `mysql` crate）。`query_iter` 本身流式读取。
+//! 取消：另开连接执行 `KILL QUERY <connection_id>`。
+
+use core_db::{CancelHandle, Column, ConnectionConfig, Driver, ExecEvent, ExecSummary, SchemaKind, SchemaNode, SchemaPath, Value};
+use mysql::prelude::Queryable;
+use mysql::{Conn, OptsBuilder};
+use sqlkit::Dialect;
+use std::sync::Arc;
+
+const BATCH: usize = 2000;
+
+pub struct MysqlDriver {
+    conn: Conn,
+    opts: OptsBuilder,
+}
+
+fn opts_of(c: &ConnectionConfig) -> OptsBuilder {
+    OptsBuilder::new()
+        .ip_or_hostname(Some(c.host.clone()))
+        .tcp_port(c.port.unwrap_or(3306))
+        .user(if c.user.is_empty() { None } else { Some(c.user.clone()) })
+        .pass(if c.password.is_empty() { None } else { Some(c.password.clone()) })
+        .db_name(if c.database.is_empty() { None } else { Some(c.database.clone()) })
+        .tcp_connect_timeout(Some(std::time::Duration::from_secs(10)))
+}
+
+impl MysqlDriver {
+    pub fn connect(c: &ConnectionConfig) -> Result<Self, String> {
+        let opts = opts_of(c);
+        let conn = Conn::new(opts.clone()).map_err(|e| e.to_string())?;
+        Ok(Self { conn, opts })
+    }
+}
+
+pub fn convert(v: mysql::Value) -> Value {
+    use mysql::Value as M;
+    match v {
+        M::NULL => Value::Null,
+        M::Bytes(b) => match String::from_utf8(b) {
+            Ok(s) => Value::Text(s.into()),
+            Err(e) => Value::Bytes(Arc::from(e.into_bytes())),
+        },
+        M::Int(i) => Value::Int(i),
+        M::UInt(u) => i64::try_from(u).map(Value::Int).unwrap_or_else(|_| Value::Text(u.to_string().into())),
+        M::Float(f) => Value::Float(f as f64),
+        M::Double(f) => Value::Float(f),
+        M::Date(y, mo, d, h, mi, s, us) => {
+            if h == 0 && mi == 0 && s == 0 && us == 0 {
+                Value::Text(format!("{y:04}-{mo:02}-{d:02}").into())
+            } else {
+                Value::Text(format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}").into())
+            }
+        }
+        M::Time(neg, days, h, mi, s, _) => Value::Text(format!("{}{:02}:{mi:02}:{s:02}", if neg { "-" } else { "" }, days * 24 + h as u32).into()),
+    }
+}
+
+impl Driver for MysqlDriver {
+    fn dialect(&self) -> Dialect {
+        Dialect::Mysql
+    }
+
+    fn ping(&mut self) -> Result<(), String> {
+        self.conn.ping().map_err(|e| e.to_string())
+    }
+
+    fn schema(&mut self, path: &SchemaPath) -> Result<Vec<SchemaNode>, String> {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('\'', "''");
+        match path.len() {
+            0 => {
+                let v: Vec<String> = self.conn.query("select schema_name from information_schema.schemata order by 1").map_err(|e| e.to_string())?;
+                Ok(v.into_iter().map(|n| SchemaNode::new(SchemaKind::Database, n)).collect())
+            }
+            1 => {
+                let v: Vec<(String, String)> = self
+                    .conn
+                    .query(format!("select table_name, table_type from information_schema.tables where table_schema = '{}' order by table_type, table_name", esc(&path[0])))
+                    .map_err(|e| e.to_string())?;
+                Ok(v.into_iter().map(|(n, t)| SchemaNode::new(if t == "VIEW" { SchemaKind::View } else { SchemaKind::Table }, n)).collect())
+            }
+            _ => {
+                let (d, t) = (esc(&path[0]), esc(&path[1]));
+                let cols: Vec<(String, String, String)> = self
+                    .conn
+                    .query(format!("select column_name, column_type, column_key from information_schema.columns where table_schema = '{d}' and table_name = '{t}' order by ordinal_position"))
+                    .map_err(|e| e.to_string())?;
+                let mut out: Vec<SchemaNode> = cols
+                    .into_iter()
+                    .map(|(n, ty, k)| {
+                        let mut s = SchemaNode::new(SchemaKind::Column, n);
+                        s.detail = ty;
+                        s.primary_key = k == "PRI";
+                        s
+                    })
+                    .collect();
+                let idx: Vec<String> = self.conn.query(format!("select distinct index_name from information_schema.statistics where table_schema = '{d}' and table_name = '{t}'")).map_err(|e| e.to_string())?;
+                out.extend(idx.into_iter().map(|n| SchemaNode::new(SchemaKind::Index, n)));
+                Ok(out)
+            }
+        }
+    }
+
+    fn execute(&mut self, sql: &str, sink: &mut dyn FnMut(ExecEvent) -> bool) -> Result<ExecSummary, String> {
+        let mut sum = ExecSummary::default();
+        let mut res = self.conn.query_iter(sql).map_err(|e| e.to_string())?;
+        let cols = res.columns();
+        let cols = cols.as_ref();
+        if cols.is_empty() {
+            sum.rows_affected = Some(res.affected_rows());
+            return Ok(sum);
+        }
+        let n = cols.len();
+        let columns: Vec<Column> = cols.iter().map(|c| Column { name: c.name_str().to_string(), type_name: format!("{:?}", c.column_type()).trim_start_matches("MYSQL_TYPE_").to_lowercase() }).collect();
+        if !sink(ExecEvent::Columns(columns)) {
+            sum.cancelled = true;
+            return Ok(sum);
+        }
+        let mut batch: Vec<Vec<Value>> = Vec::with_capacity(BATCH);
+        for row in res.by_ref() {
+            let row = match row {
+                Ok(r) => r,
+                // 1317 = Query execution was interrupted（被 KILL QUERY）
+                Err(mysql::Error::MySqlError(e)) if e.code == 1317 => {
+                    sum.cancelled = true;
+                    break;
+                }
+                Err(e) => return Err(e.to_string()),
+            };
+            batch.push((0..n).map(|i| convert(row.as_ref(i).cloned().unwrap_or(mysql::Value::NULL))).collect());
+            sum.rows_returned += 1;
+            if batch.len() >= BATCH && !sink(ExecEvent::Rows(std::mem::take(&mut batch))) {
+                sum.cancelled = true;
+                // 提前结束需要把剩余结果读完/丢弃，由 drop 处理；通过 KILL 更快（调用方会调 cancel_handle）
+                return Ok(sum);
+            }
+        }
+        if !batch.is_empty() {
+            sink(ExecEvent::Rows(batch));
+        }
+        Ok(sum)
+    }
+
+    fn cancel_handle(&self) -> CancelHandle {
+        let id = self.conn.connection_id();
+        let opts = self.opts.clone();
+        Arc::new(move || {
+            if let Ok(mut c) = Conn::new(opts.clone()) {
+                let _ = c.query_drop(format!("KILL QUERY {id}"));
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mysql::Value as M;
+
+    /// 为什么测：MySQL 文本协议返回 Bytes，类型映射错了会让文本变成乱码/二进制，大无符号数溢出。
+    #[test]
+    fn value_conversion() {
+        assert_eq!(convert(M::NULL), Value::Null);
+        assert_eq!(convert(M::Bytes(b"hi".to_vec())), Value::Text("hi".into()));
+        assert!(matches!(convert(M::Bytes(vec![0xff, 0xfe])), Value::Bytes(_)));
+        assert_eq!(convert(M::UInt(u64::MAX)), Value::Text(u64::MAX.to_string().into()));
+        assert_eq!(convert(M::UInt(7)), Value::Int(7));
+        assert_eq!(convert(M::Date(2026, 11, 12, 0, 0, 0, 0)), Value::Text("2026-11-12".into()));
+        assert_eq!(convert(M::Date(2026, 11, 12, 1, 2, 3, 0)), Value::Text("2026-11-12 01:02:03".into()));
+        assert_eq!(convert(M::Time(true, 1, 2, 3, 4, 0)), Value::Text("-26:03:04".into()));
+    }
+
+    /// `DBBOY_TEST_MYSQL_URL=mysql://u:p@h/db cargo test -p drivers -- --ignored`
+    #[test]
+    #[ignore]
+    fn live_query() {
+        let url = std::env::var("DBBOY_TEST_MYSQL_URL").expect("缺少 DBBOY_TEST_MYSQL_URL");
+        let cfg = ConnectionConfig::from_url("t", &url).unwrap();
+        let mut d = MysqlDriver::connect(&cfg).unwrap();
+        d.ping().unwrap();
+        let mut total = 0;
+        d.execute("select 1 union select 2", &mut |e| {
+            if let ExecEvent::Rows(r) = e {
+                total += r.len();
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(total, 2);
+    }
+}

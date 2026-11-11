@@ -16,7 +16,7 @@ pub fn split(sql: &str) -> Vec<Stmt> {
     let b = sql.as_bytes();
     let mut out = Vec::new();
     let (mut start, mut i) = (0usize, 0usize);
-    let mut push = |s: usize, e: usize, out: &mut Vec<Stmt>| {
+    let push = |s: usize, e: usize, out: &mut Vec<Stmt>| {
         let raw = &sql[s..e];
         if strip_comments_blank(raw) {
             return;

@@ -1,0 +1,6 @@
+[package]
+name = "i18n"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "db_boy 多语言：静态词表 + 缺键测试"

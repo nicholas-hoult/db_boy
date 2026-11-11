@@ -1,0 +1,138 @@
+//! 多语言。词表是静态数组，查找 O(n) 但只在渲染文案时调用且 n 很小；
+//! 为什么要测：漏翻一个键，界面上就会直接露出 `menu.xxx` 这样的键名。
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lang {
+    ZhCn,
+    En,
+    ZhTw,
+    Ja,
+    Es,
+}
+
+impl Lang {
+    pub const ALL: [Lang; 5] = [Lang::ZhCn, Lang::En, Lang::ZhTw, Lang::Ja, Lang::Es];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::ZhCn => "zh-CN",
+            Lang::En => "en",
+            Lang::ZhTw => "zh-TW",
+            Lang::Ja => "ja",
+            Lang::Es => "es",
+        }
+    }
+
+    /// 语言自称，用于设置里的下拉
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Lang::ZhCn => "简体中文",
+            Lang::En => "English",
+            Lang::ZhTw => "繁體中文",
+            Lang::Ja => "日本語",
+            Lang::Es => "Español",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<Lang> {
+        Lang::ALL.into_iter().find(|l| l.code().eq_ignore_ascii_case(s))
+    }
+
+    /// 从系统语言环境推断（如 `zh_CN.UTF-8`、`en_US`、`zh-Hant-TW`）
+    pub fn detect(locale: &str) -> Lang {
+        let l = locale.to_ascii_lowercase().replace('_', "-");
+        if l.starts_with("zh") {
+            if l.contains("tw") || l.contains("hk") || l.contains("hant") { Lang::ZhTw } else { Lang::ZhCn }
+        } else if l.starts_with("ja") {
+            Lang::Ja
+        } else if l.starts_with("es") {
+            Lang::Es
+        } else {
+            Lang::En
+        }
+    }
+
+    fn table(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Lang::ZhCn => tables::ZH_CN,
+            Lang::En => tables::EN,
+            Lang::ZhTw => tables::ZH_TW,
+            Lang::Ja => tables::JA,
+            Lang::Es => tables::ES,
+        }
+    }
+}
+
+/// 取译文；缺失时回退英文，再缺失返回键名本身。
+pub fn tr(lang: Lang, key: &'static str) -> &'static str {
+    let find = |l: Lang| l.table().iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+    find(lang).or_else(|| find(Lang::En)).unwrap_or(key)
+}
+
+/// 带 `{0}` `{1}` 占位符的译文
+pub fn trf(lang: Lang, key: &'static str, args: &[&str]) -> String {
+    let mut s = tr(lang, key).to_string();
+    for (i, a) in args.iter().enumerate() {
+        s = s.replace(&format!("{{{i}}}"), a);
+    }
+    s
+}
+
+mod tables;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn keys(l: Lang) -> BTreeSet<&'static str> {
+        l.table().iter().map(|(k, _)| *k).collect()
+    }
+
+    #[test]
+    fn every_language_has_every_key() {
+        let base = keys(Lang::En);
+        for l in Lang::ALL {
+            let k = keys(l);
+            let missing: Vec<_> = base.difference(&k).collect();
+            let extra: Vec<_> = k.difference(&base).collect();
+            assert!(missing.is_empty(), "{:?} 缺键：{missing:?}", l);
+            assert!(extra.is_empty(), "{:?} 多余键：{extra:?}", l);
+        }
+    }
+
+    #[test]
+    fn no_duplicate_keys_and_no_empty_values() {
+        for l in Lang::ALL {
+            let t = l.table();
+            assert_eq!(t.len(), keys(l).len(), "{:?} 有重复键", l);
+            assert!(t.iter().all(|(_, v)| !v.is_empty()), "{:?} 有空译文", l);
+        }
+    }
+
+    #[test]
+    fn placeholders_match_across_languages() {
+        let count = |s: &str| (0..4).filter(|i| s.contains(&format!("{{{i}}}"))).count();
+        for (k, v) in Lang::En.table() {
+            for l in Lang::ALL {
+                assert_eq!(count(v), count(tr(l, k)), "{:?} 的 {k} 占位符数量不一致", l);
+            }
+        }
+    }
+
+    #[test]
+    fn detect_locale() {
+        assert_eq!(Lang::detect("zh_CN.UTF-8"), Lang::ZhCn);
+        assert_eq!(Lang::detect("zh-Hant-TW"), Lang::ZhTw);
+        assert_eq!(Lang::detect("ja_JP"), Lang::Ja);
+        assert_eq!(Lang::detect("es-MX"), Lang::Es);
+        assert_eq!(Lang::detect("fr_FR"), Lang::En);
+        assert_eq!(Lang::from_code("ZH-cn"), Some(Lang::ZhCn));
+    }
+
+    #[test]
+    fn fallback_and_format() {
+        assert_eq!(tr(Lang::Ja, "no.such.key"), "no.such.key");
+        assert_eq!(trf(Lang::En, "status.rows", &["1,000", "12"]), "1,000 rows · 12 ms");
+    }
+}
