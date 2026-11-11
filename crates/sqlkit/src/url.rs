@@ -1,0 +1,160 @@
+//! 连接 URL 解析。
+//!
+//! 为什么单独测：用户在「新建连接」里直接粘贴 URL，解析错了会表现为
+//! 主机/端口/库名填错、密码里的 `@` `:` `/` 把字段切歪，连接失败却看不出原因。
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConnUrl {
+    pub scheme: String,
+    pub user: Option<String>,
+    pub password: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    /// 数据库名；SQLite 为文件路径（`:memory:` 表示内存库）
+    pub database: Option<String>,
+    pub params: Vec<(String, String)>,
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn parse(input: &str) -> Result<ConnUrl, String> {
+    let input = input.trim();
+    let (scheme, rest) = input.split_once(':').ok_or("缺少协议，例如 postgres://")?;
+    if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) {
+        return Err("协议不合法".into());
+    }
+    let mut url = ConnUrl { scheme: scheme.to_ascii_lowercase(), ..Default::default() };
+    if url.scheme.starts_with("sqlite") || url.scheme == "duckdb" {
+        let path = rest.strip_prefix("//").unwrap_or(rest);
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        if path.is_empty() {
+            return Err("缺少数据库文件路径".into());
+        }
+        url.database = Some(pct_decode(path));
+        url.params = parse_params(query);
+        return Ok(url);
+    }
+    let rest = rest.strip_prefix("//").ok_or("协议后需要 //")?;
+    let (main, query) = rest.split_once('?').unwrap_or((rest, ""));
+    url.params = parse_params(query);
+    let (authority, path) = match main.find('/') {
+        Some(i) => (&main[..i], &main[i + 1..]),
+        None => (main, ""),
+    };
+    let hostport = match authority.rfind('@') {
+        Some(i) => {
+            let (u, p) = match authority[..i].split_once(':') {
+                Some((u, p)) => (u, Some(p)),
+                None => (&authority[..i], None),
+            };
+            if !u.is_empty() {
+                url.user = Some(pct_decode(u));
+            }
+            url.password = p.map(pct_decode);
+            &authority[i + 1..]
+        }
+        None => authority,
+    };
+    let (host, port) = if let Some(r) = hostport.strip_prefix('[') {
+        let (h, after) = r.split_once(']').ok_or("IPv6 地址缺少 ]")?;
+        (h, after.strip_prefix(':'))
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (hostport, None),
+        }
+    };
+    if host.is_empty() {
+        return Err("缺少主机名".into());
+    }
+    url.host = Some(host.to_string());
+    if let Some(p) = port.filter(|p| !p.is_empty()) {
+        url.port = Some(p.parse::<u16>().map_err(|_| format!("端口不合法：{p}"))?);
+    }
+    if !path.is_empty() {
+        url.database = Some(pct_decode(path));
+    }
+    Ok(url)
+}
+
+fn parse_params(q: &str) -> Vec<(String, String)> {
+    q.split('&')
+        .filter(|s| !s.is_empty())
+        .map(|kv| match kv.split_once('=') {
+            Some((k, v)) => (pct_decode(k), pct_decode(v)),
+            None => (pct_decode(kv), String::new()),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postgres_full() {
+        let u = parse("postgres://bob:s3cret@db.example.com:5433/shop?sslmode=require&application_name=x").unwrap();
+        assert_eq!(u.scheme, "postgres");
+        assert_eq!(u.user.as_deref(), Some("bob"));
+        assert_eq!(u.password.as_deref(), Some("s3cret"));
+        assert_eq!(u.host.as_deref(), Some("db.example.com"));
+        assert_eq!(u.port, Some(5433));
+        assert_eq!(u.database.as_deref(), Some("shop"));
+        assert_eq!(u.params, vec![("sslmode".into(), "require".into()), ("application_name".into(), "x".into())]);
+    }
+
+    #[test]
+    fn password_with_special_chars_is_percent_decoded() {
+        let u = parse("mysql://root:p%40ss%3Aw%2Frd@127.0.0.1/app").unwrap();
+        assert_eq!(u.password.as_deref(), Some("p@ss:w/rd"));
+        assert_eq!(u.host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(u.port, None);
+    }
+
+    #[test]
+    fn minimal_host_only() {
+        let u = parse("postgresql://localhost").unwrap();
+        assert_eq!(u.scheme, "postgresql");
+        assert_eq!(u.host.as_deref(), Some("localhost"));
+        assert_eq!(u.database, None);
+        assert_eq!(u.user, None);
+    }
+
+    #[test]
+    fn sqlite_paths() {
+        assert_eq!(parse("sqlite:///Users/me/a.db").unwrap().database.as_deref(), Some("/Users/me/a.db"));
+        assert_eq!(parse("sqlite://relative/a.db").unwrap().database.as_deref(), Some("relative/a.db"));
+        assert_eq!(parse("sqlite::memory:").unwrap().database.as_deref(), Some(":memory:"));
+        assert_eq!(parse("sqlite:///Users/me/a.db").unwrap().host, None);
+    }
+
+    #[test]
+    fn ipv6_host() {
+        let u = parse("postgres://u@[::1]:5432/db").unwrap();
+        assert_eq!(u.host.as_deref(), Some("::1"));
+        assert_eq!(u.port, Some(5432));
+    }
+
+    #[test]
+    fn invalid_inputs() {
+        assert!(parse("not a url").is_err());
+        assert!(parse("postgres://h:99999/db").is_err()); // 端口越界
+        assert!(parse("").is_err());
+    }
+}
