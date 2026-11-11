@@ -669,7 +669,21 @@ impl Shell {
             }
             off.min(text.len())
         };
-        let stmts: Vec<String> = if all { sqlkit::split::split(&text).into_iter().map(|s| s.text).collect() } else { sqlkit::split::at_cursor(&text, cursor).map(|s| vec![s.text]).unwrap_or_default() };
+        let engine = self.tab_conn(ix).and_then(|c| self.connections.iter().find(|x| x.id == c)).map(|c| c.engine);
+        let is_redis = engine == Some(Engine::Redis);
+        let stmts: Vec<String> = if is_redis {
+            // Redis：一行一条命令；单条执行取光标所在行
+            if all {
+                core_db::redis_cmd::split_lines(&text)
+            } else {
+                let line = text[..cursor].matches('\n').count();
+                text.lines().nth(line).map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| vec![l.to_string()]).unwrap_or_default()
+            }
+        } else if all {
+            sqlkit::split::split(&text).into_iter().map(|s| s.text).collect()
+        } else {
+            sqlkit::split::at_cursor(&text, cursor).map(|s| vec![s.text]).unwrap_or_default()
+        };
         if stmts.is_empty() {
             return;
         }
@@ -679,6 +693,12 @@ impl Shell {
                 Some(Engine::Sqlite) => "EXPLAIN QUERY PLAN ",
                 _ => "EXPLAIN ",
             };
+            if engine == Some(Engine::Redis) {
+                self.toast = Some("Redis 没有 EXPLAIN".into());
+                self.toast_ok = false;
+                cx.notify();
+                return;
+            }
             stmts.into_iter().take(1).map(|s| format!("{prefix}{s}")).collect()
         } else {
             stmts
@@ -691,7 +711,7 @@ impl Shell {
         };
         let access = self.connections.iter().find(|c| c.id == conn).map(|c| c.access).unwrap_or_default();
         for s in &stmts {
-            let kind = classify(s);
+            let kind = if is_redis { core_db::redis_cmd::redis_kind(s) } else { classify(s) };
             if !access.allows(kind) {
                 let msg = if access == AccessMode::ReadOnly { "blocked.readonly" } else { "blocked.mode" };
                 self.tabs[ix].error = Some(tr(self.lang, msg).to_string());
@@ -705,7 +725,7 @@ impl Shell {
             }
         }
         // 单条 SELECT：记为排序/过滤的基准（清掉旧的排序与过滤）
-        if stmts.len() == 1 && matches!(sqlkit::classify::leading_keyword(&stmts[0]).as_str(), "select" | "with") {
+        if !is_redis && stmts.len() == 1 && matches!(sqlkit::classify::leading_keyword(&stmts[0]).as_str(), "select" | "with") {
             self.tabs[ix].base_sql = Some(stmts[0].clone());
             self.tabs[ix].order.clear();
             self.pending_filter_clear = Some(ix);
@@ -740,6 +760,17 @@ impl Shell {
 
     fn open_table(&mut self, row: &TreeRow, window: &mut Window, cx: &mut Context<Self>) {
         let Some(cfg) = self.connections.iter().find(|c| c.id == row.conn) else { return };
+        if cfg.engine == Engine::Redis {
+            let [db, key] = row.path.as_slice() else { return };
+            let cmd = core_db::redis_cmd::read_command(&row.detail, key);
+            let n = db.trim_start_matches("db").to_string();
+            self.new_tab(Some(row.conn.clone()), &cmd, window, cx);
+            // 先切到该库，再执行读取命令（驱动的当前库可能被别处的树展开改过）
+            let ix = self.tabs.len() - 1;
+            self.tabs[ix].queue.push_back(cmd);
+            self.dispatch(ix, format!("SELECT {n}"), cx);
+            return;
+        }
         let d = cfg.engine.dialect();
         let name = match (cfg.engine, row.path.as_slice()) {
             (Engine::Sqlite, [_, t]) => d.quote_ident(t),
@@ -780,6 +811,8 @@ impl Shell {
             Engine::Sqlite => "main".into(),
             Engine::Postgres => "public".into(),
             Engine::Mysql => cfg.database.clone(),
+            Engine::ClickHouse => if cfg.database.is_empty() { "default".into() } else { cfg.database.clone() },
+            Engine::Redis => "db0".into(),
         });
         vec![schema, t.name.clone()]
     }
@@ -1679,6 +1712,8 @@ impl Shell {
             Engine::Sqlite => "main".into(),
             Engine::Postgres => "public".into(),
             Engine::Mysql => cfg.database.clone(),
+            Engine::ClickHouse => if cfg.database.is_empty() { "default".into() } else { cfg.database.clone() },
+            Engine::Redis => "db0".into(),
         }
     }
 
@@ -2195,7 +2230,7 @@ impl Shell {
             Modal::Conn(f) => {
                 let editing = f.editing.is_some();
                 let sqlite = f.engine == Engine::Sqlite;
-                let engines: Vec<(Engine, String)> = [Engine::Postgres, Engine::Mysql, Engine::Sqlite].into_iter().map(|e| (e, e.label().to_string())).collect();
+                let engines: Vec<(Engine, String)> = [Engine::Postgres, Engine::Mysql, Engine::Sqlite, Engine::ClickHouse, Engine::Redis].into_iter().map(|e| (e, e.label().to_string())).collect();
                 let accesses = vec![(AccessMode::ReadOnly, self.t("access.readonly").to_string()), (AccessMode::ReadWrite, self.t("access.readwrite").to_string()), (AccessMode::Full, self.t("access.full").to_string())];
                 let (url, name, host, port, user, password, database, group) = (f.url.clone(), f.name.clone(), f.host.clone(), f.port.clone(), f.user.clone(), f.password.clone(), f.database.clone(), f.group.clone());
                 let (engine, access, color, msg) = (f.engine, f.access, f.color, f.message.clone());

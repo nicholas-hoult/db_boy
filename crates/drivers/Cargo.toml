@@ -12,3 +12,6 @@ postgres = "0.19"
 mysql = { version = "26", default-features = false, features = ["minimal"] }
 native-tls = "0.2"
 postgres-native-tls = "0.5"
+redis = "1.8.1"
+ureq = "3.5.1"
+serde_json = "1.0.154"

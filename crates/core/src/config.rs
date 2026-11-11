@@ -6,6 +6,8 @@ pub enum Engine {
     Sqlite,
     Postgres,
     Mysql,
+    ClickHouse,
+    Redis,
 }
 
 impl Engine {
@@ -14,7 +16,14 @@ impl Engine {
             Engine::Sqlite => Dialect::Sqlite,
             Engine::Postgres => Dialect::Postgres,
             Engine::Mysql => Dialect::Mysql,
+            // ClickHouse 接受标准双引号标识符；Redis 没有 SQL，方言不会被用到
+            Engine::ClickHouse | Engine::Redis => Dialect::Postgres,
         }
+    }
+
+    /// 是否用 SQL 查询（Redis 用命令行）
+    pub fn is_sql(self) -> bool {
+        !matches!(self, Engine::Redis)
     }
 
     pub fn label(self) -> &'static str {
@@ -22,6 +31,8 @@ impl Engine {
             Engine::Sqlite => "SQLite",
             Engine::Postgres => "PostgreSQL",
             Engine::Mysql => "MySQL",
+            Engine::ClickHouse => "ClickHouse",
+            Engine::Redis => "Redis",
         }
     }
 
@@ -30,6 +41,8 @@ impl Engine {
             Engine::Sqlite => None,
             Engine::Postgres => Some(5432),
             Engine::Mysql => Some(3306),
+            Engine::ClickHouse => Some(8123),
+            Engine::Redis => Some(6379),
         }
     }
 
@@ -38,6 +51,8 @@ impl Engine {
             "postgres" | "postgresql" => Some(Engine::Postgres),
             "mysql" | "mariadb" => Some(Engine::Mysql),
             "sqlite" | "sqlite3" => Some(Engine::Sqlite),
+            "clickhouse" | "clickhouse+http" | "ch" => Some(Engine::ClickHouse),
+            "redis" | "rediss" | "valkey" => Some(Engine::Redis),
             _ => None,
         }
     }
@@ -139,6 +154,15 @@ mod tests {
         assert!(!AccessMode::ReadWrite.allows(Kind::Destructive));
         assert!(!AccessMode::ReadOnly.allows(Kind::Ddl));
         assert!(AccessMode::Full.allows(Kind::Destructive));
+    }
+
+    #[test]
+    fn new_engines_parse_from_urls() {
+        let c = ConnectionConfig::from_url("1", "redis://:secret@cache.local:6380/2").unwrap();
+        assert_eq!((c.engine, c.port, c.password.as_str(), c.database.as_str()), (Engine::Redis, Some(6380), "secret", "2"));
+        let c = ConnectionConfig::from_url("1", "clickhouse://default@ch.local/analytics").unwrap();
+        assert_eq!((c.engine, c.port, c.database.as_str()), (Engine::ClickHouse, Some(8123), "analytics"));
+        assert!(Engine::ClickHouse.is_sql() && !Engine::Redis.is_sql());
     }
 
     #[test]
