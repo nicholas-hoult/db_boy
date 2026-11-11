@@ -156,7 +156,7 @@ mod tests {
         let sql = "select o. from orders o join customers c on c.id = o.customer_id";
         let (plen, items) = suggest(&cat(), sql, "select o.".len());
         assert_eq!(plen, 0);
-        assert_eq!(items.iter().map(|i| i.0.as_str()).collect::<Vec<_>>(), ["id", "customer_id", "amount"]);
+        assert_eq!(items.iter().map(|i| i.0.as_str()).collect::<Vec<_>>(), ["id", "amount", "customer_id"]); // 同类按长度、再按字母
         // 带前缀：光标在 `c.na` 之后
         let sql = "select c.na from orders o join customers c on 1=1";
         let (plen, items) = suggest(&cat(), sql, "select c.na".len());
