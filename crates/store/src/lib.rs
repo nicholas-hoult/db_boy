@@ -152,8 +152,11 @@ impl Store {
 
 /// 应用数据目录：~/Library/Application Support/db_boy
 pub fn data_dir() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let p = std::path::PathBuf::from(home).join("Library/Application Support/db_boy");
+    // DBBOY_HOME 用于自查/测试，避免污染真实数据
+    let p = match std::env::var("DBBOY_HOME") {
+        Ok(d) => std::path::PathBuf::from(d),
+        Err(_) => std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join("Library/Application Support/db_boy"),
+    };
     let _ = std::fs::create_dir_all(&p);
     p
 }

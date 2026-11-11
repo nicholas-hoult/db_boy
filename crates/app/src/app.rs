@@ -1,0 +1,1288 @@
+//! 主视图：左侧连接/Schema 树 · 中间标签页（编辑器 + 网格）· 底部状态栏 · 各类弹层。
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+use core_db::{AccessMode, ConnectionConfig, Engine, ExecSummary, SchemaKind, SchemaNode};
+use gpui_kit::component::{
+    button::{Button, ButtonVariants as _},
+    input::{EditorState, Input, InputEvent, InputState, Editor},
+    table::{DataTable, TableState},
+    *,
+};
+use gpui_kit::assets::IconName;
+use gpui_kit::{prelude::FluentBuilder, *};
+use i18n::{Lang, tr, trf};
+use sqlkit::classify::{Kind, classify};
+use store::{HistoryItem, Keychain, Store};
+
+use crate::grid::GridDelegate;
+use crate::worker::{self, Cmd, Event, Worker};
+
+#[cfg(feature = "snapshot")]
+mod snapshot;
+#[cfg(feature = "snapshot")]
+pub use snapshot::run as snapshot_run;
+
+actions!(db_boy, [RunQuery, RunAll, StopQuery, NewTab, CloseTab, OpenPalette, CloseModal]);
+
+pub fn bind_keys(cx: &mut gpui_kit::App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-enter", RunQuery, None),
+        KeyBinding::new("cmd-shift-enter", RunAll, None),
+        KeyBinding::new("cmd-.", StopQuery, None),
+        KeyBinding::new("cmd-t", NewTab, None),
+        KeyBinding::new("cmd-w", CloseTab, None),
+        KeyBinding::new("cmd-k", OpenPalette, None),
+        KeyBinding::new("escape", CloseModal, None),
+    ]);
+}
+
+const ROW_LIMIT: usize = 1_000_000;
+const COLORS: [u32; 6] = [0x4C8DFF, 0x34C38F, 0xF5A524, 0xF0616D, 0xB07CFF, 0x8A94A6];
+
+#[derive(Clone, PartialEq)]
+enum ConnState {
+    Connecting,
+    Ready,
+    Failed(String),
+}
+
+struct Session {
+    worker: Worker,
+    state: ConnState,
+}
+
+struct Tab {
+    id: u64,
+    title: String,
+    conn: Option<String>,
+    editor: Entity<EditorState>,
+    table: Entity<TableState<GridDelegate>>,
+    running: bool,
+    queue: VecDeque<String>,
+    summary: Option<(u64, u64, bool)>, // 行数, 毫秒, 是否截断
+    affected: Option<u64>,
+    error: Option<String>,
+    cancelled: bool,
+}
+
+struct ConnForm {
+    editing: Option<String>,
+    engine: Engine,
+    access: AccessMode,
+    color: u32,
+    url: Entity<InputState>,
+    name: Entity<InputState>,
+    host: Entity<InputState>,
+    port: Entity<InputState>,
+    user: Entity<InputState>,
+    password: Entity<InputState>,
+    database: Entity<InputState>,
+    group: Entity<InputState>,
+    message: Option<(bool, String)>,
+}
+
+enum Modal {
+    None,
+    Conn(Box<ConnForm>),
+    Palette(Entity<InputState>),
+    History(Vec<HistoryItem>),
+    Settings,
+    Confirm { tab: usize, sql: String, all: bool },
+}
+
+/// 侧栏里一行（扁平化后）
+#[derive(Clone)]
+struct TreeRow {
+    key: String,
+    depth: usize,
+    label: String,
+    detail: String,
+    icon: IconName,
+    conn: String,
+    path: Vec<String>,
+    expandable: bool,
+    expanded: bool,
+    is_conn: bool,
+    color: u32,
+    state: Option<ConnState>,
+    pk: bool,
+}
+
+pub struct Shell {
+    store: Store,
+    lang: Lang,
+    dark: bool,
+    events_tx: Sender<Event>,
+    events_rx: Receiver<Event>,
+    connections: Vec<ConnectionConfig>,
+    sessions: HashMap<String, Session>,
+    expanded: HashSet<String>,
+    children: HashMap<String, Vec<SchemaNode>>,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_tab: u64,
+    modal: Modal,
+    search: Entity<InputState>,
+    toast: Option<String>,
+    last_sql: HashMap<u64, String>,
+    search_cache: String,
+    focus: FocusHandle,
+    _poll: Task<()>,
+}
+
+fn key_of(conn: &str, path: &[String]) -> String {
+    let mut k = conn.to_string();
+    for p in path {
+        k.push('\u{1}');
+        k.push_str(p);
+    }
+    k
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+impl Shell {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let dir = store::data_dir();
+        let store = Store::open(dir.join("db_boy.db").to_str().unwrap_or(":memory:"), Box::new(Keychain)).unwrap_or_else(|_| Store::open(":memory:", Box::new(store::MemorySecrets::default())).unwrap());
+        let lang = store
+            .setting("lang")
+            .and_then(|c| Lang::from_code(&c))
+            .unwrap_or_else(|| Lang::detect(&std::env::var("LANG").unwrap_or_default()));
+        let dark = store.setting("theme").map(|t| t != "light").unwrap_or(true);
+        Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, Some(window), cx);
+        let connections = store.list_connections().unwrap_or_default();
+        let (events_tx, events_rx) = channel();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr(lang, "sidebar.search")));
+        cx.observe(&search, |this, s, cx| {
+            this.search_cache = s.read(cx).value().to_string();
+            cx.notify();
+        })
+        .detach();
+        // 每 16ms 排空一次事件，合并成一次重绘
+        let poll = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let alive = this.update(cx, |this, cx| this.drain(cx)).is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        });
+        let mut app = Self {
+            store,
+            lang,
+            dark,
+            events_tx,
+            events_rx,
+            connections,
+            sessions: HashMap::new(),
+            expanded: HashSet::new(),
+            children: HashMap::new(),
+            tabs: vec![],
+            active: 0,
+            next_tab: 1,
+            modal: Modal::None,
+            search,
+            toast: None,
+            last_sql: HashMap::new(),
+            search_cache: String::new(),
+            focus: cx.focus_handle(),
+            _poll: poll,
+        };
+        app.new_tab(None, "", window, cx);
+        app
+    }
+
+    fn t(&self, key: &'static str) -> &'static str {
+        tr(self.lang, key)
+    }
+
+    // ---------- 事件 ----------
+    fn drain(&mut self, cx: &mut Context<Self>) {
+        let mut dirty = false;
+        let mut pending_rows: HashMap<u64, Vec<Vec<core_db::Value>>> = HashMap::new();
+        let mut events = vec![];
+        while let Ok(e) = self.events_rx.try_recv() {
+            events.push(e);
+        }
+        for e in events {
+            dirty = true;
+            match e {
+                Event::Connected { conn, cancel } => {
+                    if let Some(s) = self.sessions.get_mut(&conn) {
+                        s.state = ConnState::Ready;
+                        s.worker.cancel = Some(cancel);
+                        let _ = s.worker.tx.send(Cmd::Schema { path: vec![] });
+                    }
+                    self.expanded.insert(conn);
+                }
+                Event::ConnectFailed { conn, error } => {
+                    if let Some(s) = self.sessions.get_mut(&conn) {
+                        s.state = ConnState::Failed(error);
+                    }
+                }
+                Event::Schema { conn, path, result } => match result {
+                    Ok(nodes) => {
+                        self.children.insert(key_of(&conn, &path), nodes);
+                        // 只有一个顶层库/schema 时自动展开，少点一下
+                        if path.is_empty() {
+                            if let Some(first) = self.children.get(&key_of(&conn, &path)).and_then(|v| if v.len() == 1 { v.first().cloned() } else { None }) {
+                                let p = vec![first.name.clone()];
+                                self.expanded.insert(key_of(&conn, &p));
+                                self.request_schema(&conn, p);
+                            }
+                        }
+                    }
+                    Err(e) => self.toast = Some(e),
+                },
+                Event::Columns { tab, columns } => {
+                    if let Some(t) = self.tabs.iter().find(|t| t.id == tab) {
+                        t.table.update(cx, |table, cx| {
+                            table.delegate_mut().set_columns(&columns);
+                            table.refresh(cx);
+                        });
+                    }
+                }
+                Event::Rows { tab, rows } => pending_rows.entry(tab).or_default().extend(rows),
+                Event::Done { tab, result, elapsed_ms, truncated } => {
+                    // 先把积压的行写入，再收尾
+                    if let Some(rows) = pending_rows.remove(&tab) {
+                        self.append_rows(tab, rows, cx);
+                    }
+                    self.finish(tab, result, elapsed_ms, truncated, cx);
+                }
+                Event::TestResult { ok } => {
+                    if let Modal::Conn(f) = &mut self.modal {
+                        f.message = Some(match ok {
+                            Ok(()) => (true, tr(self.lang, "conn.test_ok").to_string()),
+                            Err(e) => (false, e),
+                        });
+                    }
+                }
+            }
+        }
+        for (tab, rows) in pending_rows {
+            self.append_rows(tab, rows, cx);
+        }
+        if dirty {
+            cx.notify();
+        }
+    }
+
+    fn append_rows(&mut self, tab: u64, rows: Vec<Vec<core_db::Value>>, cx: &mut Context<Self>) {
+        if let Some(t) = self.tabs.iter().find(|t| t.id == tab) {
+            t.table.update(cx, |table, cx| {
+                table.delegate_mut().buffer.push_rows(rows);
+                table.refresh(cx);
+            });
+        }
+    }
+
+    fn finish(&mut self, tab: u64, result: Result<ExecSummary, String>, elapsed_ms: u64, truncated: bool, cx: &mut Context<Self>) {
+        let Some(ix) = self.tabs.iter().position(|t| t.id == tab) else { return };
+        let (sql_for_history, conn) = (self.tabs[ix].queue.front().cloned(), self.tabs[ix].conn.clone());
+        let _ = sql_for_history;
+        let rows_in_buffer = self.tabs[ix].table.read(cx).delegate().buffer.len() as u64;
+        let t = &mut self.tabs[ix];
+        t.running = false;
+        match &result {
+            Ok(s) => {
+                t.error = None;
+                t.cancelled = s.cancelled;
+                t.affected = s.rows_affected;
+                t.summary = Some((rows_in_buffer, elapsed_ms, truncated));
+            }
+            Err(e) => {
+                t.error = Some(e.clone());
+                t.queue.clear();
+            }
+        }
+        if let (Some(conn), Some(sql)) = (conn, self.last_sql.remove(&tab)) {
+            let _ = self.store.add_history(&HistoryItem { id: 0, conn_id: conn, sql, at_ms: now_ms(), elapsed_ms: elapsed_ms as i64, rows: rows_in_buffer as i64, ok: result.is_ok() });
+        }
+        // 多语句：继续下一条
+        if result.is_ok() && !self.tabs[ix].cancelled {
+            if let Some(next) = self.tabs[ix].queue.pop_front() {
+                self.dispatch(ix, next, cx);
+            }
+        }
+    }
+}
+
+// ---------- 连接 / 树 / 标签页 / 执行 ----------
+impl Shell {
+    fn connect(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.sessions.get(id).is_some_and(|s| s.state != ConnState::Failed(String::new()) && !matches!(s.state, ConnState::Failed(_))) {
+            return;
+        }
+        let Some(cfg) = self.connections.iter().find(|c| c.id == id).cloned() else { return };
+        let worker = worker::spawn(cfg, self.events_tx.clone());
+        self.sessions.insert(id.to_string(), Session { worker, state: ConnState::Connecting });
+        cx.notify();
+    }
+
+    fn disconnect(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(s) = self.sessions.remove(id) {
+            let _ = s.worker.tx.send(Cmd::Close);
+        }
+        self.children.retain(|k, _| !(k == id || k.starts_with(&format!("{id}\u{1}"))));
+        self.expanded.retain(|k| !(k == id || k.starts_with(&format!("{id}\u{1}"))));
+        cx.notify();
+    }
+
+    fn request_schema(&mut self, conn: &str, path: Vec<String>) {
+        if let Some(s) = self.sessions.get(conn) {
+            let _ = s.worker.tx.send(Cmd::Schema { path });
+        }
+    }
+
+    fn toggle_node(&mut self, row: &TreeRow, cx: &mut Context<Self>) {
+        if row.is_conn {
+            if self.sessions.get(&row.conn).is_none_or(|s| matches!(s.state, ConnState::Failed(_))) {
+                self.sessions.remove(&row.conn);
+                self.connect(&row.conn.clone(), cx);
+                return;
+            }
+        }
+        if row.expandable {
+            if self.expanded.contains(&row.key) {
+                self.expanded.remove(&row.key);
+            } else {
+                self.expanded.insert(row.key.clone());
+                if !self.children.contains_key(&row.key) && !row.is_conn {
+                    self.request_schema(&row.conn, row.path.clone());
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn rows(&self) -> Vec<TreeRow> {
+        let filter = self.search_text().to_lowercase();
+        let mut out = vec![];
+        for c in &self.connections {
+            let sess = self.sessions.get(&c.id).map(|s| s.state.clone());
+            let ck = c.id.clone();
+            let expanded = self.expanded.contains(&ck) && matches!(sess, Some(ConnState::Ready));
+            let name_hit = filter.is_empty() || c.name.to_lowercase().contains(&filter);
+            let mut sub = vec![];
+            if expanded {
+                self.push_children(c, &[], 1, &filter, &mut sub);
+            }
+            if !name_hit && sub.is_empty() && !filter.is_empty() {
+                continue;
+            }
+            out.push(TreeRow {
+                key: ck,
+                depth: 0,
+                label: c.name.clone(),
+                detail: c.engine.label().to_string(),
+                icon: IconName::Database,
+                conn: c.id.clone(),
+                path: vec![],
+                expandable: true,
+                expanded,
+                is_conn: true,
+                color: c.color,
+                state: sess,
+                pk: false,
+            });
+            out.extend(sub);
+        }
+        out
+    }
+
+    fn push_children(&self, c: &ConnectionConfig, path: &[String], depth: usize, filter: &str, out: &mut Vec<TreeRow>) {
+        let Some(nodes) = self.children.get(&key_of(&c.id, path)) else { return };
+        for n in nodes {
+            let mut p = path.to_vec();
+            p.push(n.name.clone());
+            let key = key_of(&c.id, &p);
+            let expanded = n.expandable && self.expanded.contains(&key);
+            let hit = filter.is_empty() || n.name.to_lowercase().contains(filter);
+            let mut sub = vec![];
+            if expanded {
+                self.push_children(c, &p, depth + 1, filter, &mut sub);
+            }
+            // 过滤：叶子（表/视图/列）按名字，容器保留有命中子孙的
+            if !filter.is_empty() && !hit && sub.is_empty() && !matches!(n.kind, SchemaKind::Database | SchemaKind::Schema) {
+                continue;
+            }
+            let icon = match n.kind {
+                SchemaKind::Database | SchemaKind::Schema => IconName::Folder,
+                SchemaKind::Table => IconName::Table,
+                SchemaKind::View => IconName::Eye,
+                SchemaKind::Column => if n.primary_key { IconName::Key } else { IconName::Columns3 },
+                SchemaKind::Index => IconName::Zap,
+                SchemaKind::ForeignKey => IconName::Link,
+            };
+            out.push(TreeRow {
+                key,
+                depth,
+                label: n.name.clone(),
+                detail: n.detail.clone(),
+                icon,
+                conn: c.id.clone(),
+                path: p,
+                expandable: n.expandable,
+                expanded,
+                is_conn: false,
+                color: 0,
+                state: None,
+                pk: n.primary_key,
+            });
+            out.extend(sub);
+        }
+    }
+
+    fn search_text(&self) -> String {
+        // InputState 在 render 时才有 cx；这里用缓存的最近值
+        self.search_cache.clone()
+    }
+
+    fn new_tab(&mut self, conn: Option<String>, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.next_tab;
+        self.next_tab += 1;
+        let lang = self.lang;
+        let placeholder = tr(lang, "editor.placeholder");
+        let sql = sql.to_string();
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("sql".to_string())
+                .line_number(true)
+                .soft_wrap(false)
+                .placeholder(placeholder)
+                .default_value(sql)
+        });
+        let empty = tr(lang, "result.empty");
+        let table = cx.new(|cx| TableState::new(GridDelegate::new(ROW_LIMIT, empty.into()), window, cx).col_resizable(true).sortable(false).cell_selectable(true).row_header(true));
+        let n = self.tabs.len() + 1;
+        self.tabs.push(Tab { id, title: format!("{} {n}", tr(lang, "editor.new_tab")), conn, editor, table, running: false, queue: VecDeque::new(), summary: None, affected: None, error: None, cancelled: false });
+        self.active = self.tabs.len() - 1;
+        cx.notify();
+    }
+
+    fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() {
+            return;
+        }
+        self.stop(ix);
+        self.tabs.remove(ix);
+        if self.tabs.is_empty() {
+            self.new_tab(None, "", window, cx);
+        }
+        self.active = self.active.min(self.tabs.len() - 1);
+        cx.notify();
+    }
+
+    fn stop(&mut self, ix: usize) {
+        if let Some(t) = self.tabs.get_mut(ix) {
+            t.queue.clear();
+            if t.running {
+                if let Some(c) = t.conn.as_ref().and_then(|c| self.sessions.get(c)).and_then(|s| s.worker.cancel.clone()) {
+                    std::thread::spawn(move || c());
+                }
+            }
+        }
+    }
+
+    /// 当前活动标签用的连接 id：标签绑定的，否则第一个已连接的
+    fn tab_conn(&self, ix: usize) -> Option<String> {
+        let t = self.tabs.get(ix)?;
+        t.conn.clone().filter(|c| self.sessions.contains_key(c))
+    }
+
+    fn run(&mut self, all: bool, confirmed: bool, cx: &mut Context<Self>) {
+        let ix = self.active;
+        let Some(t) = self.tabs.get(ix) else { return };
+        if t.running {
+            return;
+        }
+        let text = t.editor.read(cx).value().to_string();
+        let cursor = {
+            let pos = t.editor.read(cx).cursor_position();
+            let mut off = 0usize;
+            for (i, line) in text.split_inclusive('\n').enumerate() {
+                if i as u32 == pos.line {
+                    off += line.char_indices().nth(pos.character as usize).map(|(b, _)| b).unwrap_or(line.len());
+                    break;
+                }
+                off += line.len();
+            }
+            off.min(text.len())
+        };
+        let stmts: Vec<String> = if all { sqlkit::split::split(&text).into_iter().map(|s| s.text).collect() } else { sqlkit::split::at_cursor(&text, cursor).map(|s| vec![s.text]).unwrap_or_default() };
+        if stmts.is_empty() {
+            return;
+        }
+        let Some(conn) = self.tab_conn(ix) else {
+            self.toast = Some(tr(self.lang, "sidebar.empty_hint").to_string());
+            cx.notify();
+            return;
+        };
+        let access = self.connections.iter().find(|c| c.id == conn).map(|c| c.access).unwrap_or_default();
+        for s in &stmts {
+            let kind = classify(s);
+            if !access.allows(kind) {
+                let msg = if access == AccessMode::ReadOnly { "blocked.readonly" } else { "blocked.mode" };
+                self.tabs[ix].error = Some(tr(self.lang, msg).to_string());
+                cx.notify();
+                return;
+            }
+            if kind == Kind::Destructive && !confirmed {
+                self.modal = Modal::Confirm { tab: ix, sql: s.clone(), all };
+                cx.notify();
+                return;
+            }
+        }
+        let mut q: VecDeque<String> = stmts.into();
+        let first = q.pop_front().unwrap();
+        self.tabs[ix].queue = q;
+        self.dispatch(ix, first, cx);
+    }
+
+    fn dispatch(&mut self, ix: usize, sql: String, cx: &mut Context<Self>) {
+        let Some(conn) = self.tab_conn(ix) else { return };
+        let Some(sess) = self.sessions.get(&conn) else { return };
+        let t = &mut self.tabs[ix];
+        t.running = true;
+        t.error = None;
+        t.summary = None;
+        t.affected = None;
+        t.cancelled = false;
+        t.table.update(cx, |table, cx| {
+            table.delegate_mut().reset(ROW_LIMIT);
+            table.refresh(cx);
+        });
+        self.last_sql.insert(t.id, sql.clone());
+        let _ = sess.worker.tx.send(Cmd::Execute { tab: t.id, sql, limit: ROW_LIMIT });
+        cx.notify();
+    }
+
+    fn open_table(&mut self, row: &TreeRow, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cfg) = self.connections.iter().find(|c| c.id == row.conn) else { return };
+        let d = cfg.engine.dialect();
+        let name = match (cfg.engine, row.path.as_slice()) {
+            (Engine::Sqlite, [_, t]) => d.quote_ident(t),
+            (_, [s, t]) => format!("{}.{}", d.quote_ident(s), d.quote_ident(t)),
+            _ => return,
+        };
+        let sql = format!("SELECT * FROM {name} LIMIT 1000");
+        self.new_tab(Some(row.conn.clone()), &sql, window, cx);
+        self.run(false, true, cx);
+    }
+
+    fn set_lang(&mut self, lang: Lang, cx: &mut Context<Self>) {
+        self.lang = lang;
+        let _ = self.store.set_setting("lang", lang.code());
+        cx.notify();
+    }
+
+    fn set_dark(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.dark = dark;
+        let _ = self.store.set_setting("theme", if dark { "dark" } else { "light" });
+        Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, Some(window), cx);
+        cx.notify();
+    }
+}
+
+// ---------- 连接表单 ----------
+impl Shell {
+    fn open_conn_form(&mut self, editing: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = editing.as_ref().and_then(|id| self.connections.iter().find(|c| c.id == *id)).cloned();
+        let l = self.lang;
+        let mk = |window: &mut Window, cx: &mut Context<Self>, ph: &'static str, v: String| cx.new(|cx| InputState::new(window, cx).placeholder(tr(l, ph)).default_value(v));
+        let c = existing.clone().unwrap_or_else(|| ConnectionConfig::new("", "", Engine::Postgres));
+        let url = mk(window, cx, "conn.url_hint", String::new());
+        let name = mk(window, cx, "conn.name", c.name.clone());
+        let host = mk(window, cx, "conn.host", c.host.clone());
+        let port = mk(window, cx, "conn.port", c.port.map(|p| p.to_string()).unwrap_or_default());
+        let user = mk(window, cx, "conn.user", c.user.clone());
+        let password = cx.new(|cx| InputState::new(window, cx).placeholder(tr(l, "conn.password")).masked(true).default_value(c.password.clone()));
+        let database = mk(window, cx, "conn.database", c.database.clone());
+        let group = mk(window, cx, "conn.group", c.group.clone());
+        // 粘贴 URL → 自动填充其余字段
+        cx.subscribe_in(&url, window, |this, state, ev: &InputEvent, window, cx| {
+            if !matches!(ev, InputEvent::Change) {
+                return;
+            }
+            let text = state.read(cx).value().to_string();
+            if let Ok(cfg) = ConnectionConfig::from_url("", &text) {
+                if let Modal::Conn(f) = &mut this.modal {
+                    f.engine = cfg.engine;
+                    let set = |s: &Entity<InputState>, v: String, window: &mut Window, cx: &mut Context<Self>| s.update(cx, |s, cx| s.set_value(v, window, cx));
+                    set(&f.name, cfg.name.clone(), window, cx);
+                    set(&f.host, cfg.host.clone(), window, cx);
+                    set(&f.port, cfg.port.map(|p| p.to_string()).unwrap_or_default(), window, cx);
+                    set(&f.user, cfg.user.clone(), window, cx);
+                    set(&f.password, cfg.password.clone(), window, cx);
+                    set(&f.database, cfg.database.clone(), window, cx);
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+        self.modal = Modal::Conn(Box::new(ConnForm { editing, engine: c.engine, access: c.access, color: if existing.is_some() { c.color } else { COLORS[self.connections.len() % COLORS.len()] }, url, name, host, port, user, password, database, group, message: None }));
+        cx.notify();
+    }
+
+    fn form_config(&self, f: &ConnForm, cx: &App) -> ConnectionConfig {
+        let id = f.editing.clone().unwrap_or_else(|| format!("c{}", now_ms()));
+        let v = |s: &Entity<InputState>| s.read(cx).value().to_string();
+        let mut c = ConnectionConfig::new(id, v(&f.name), f.engine);
+        c.host = v(&f.host);
+        c.port = v(&f.port).parse().ok().or(f.engine.default_port());
+        c.user = v(&f.user);
+        c.password = v(&f.password);
+        c.database = v(&f.database);
+        c.group = v(&f.group);
+        c.color = f.color;
+        c.access = f.access;
+        if c.name.trim().is_empty() {
+            c.name = if f.engine == Engine::Sqlite { c.database.rsplit('/').next().unwrap_or("sqlite").to_string() } else { c.host.clone() };
+        }
+        c
+    }
+
+    fn save_form(&mut self, cx: &mut Context<Self>) {
+        let Modal::Conn(f) = &self.modal else { return };
+        let cfg = self.form_config(f, cx);
+        if let Err(e) = self.store.save_connection(&cfg) {
+            self.toast = Some(e);
+            return;
+        }
+        match self.connections.iter_mut().find(|c| c.id == cfg.id) {
+            Some(slot) => *slot = cfg.clone(),
+            None => self.connections.push(cfg.clone()),
+        }
+        self.disconnect(&cfg.id.clone(), cx);
+        self.modal = Modal::None;
+        self.connect(&cfg.id, cx);
+        cx.notify();
+    }
+
+    fn delete_connection(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.disconnect(id, cx);
+        let _ = self.store.delete_connection(id);
+        self.connections.retain(|c| c.id != id);
+        for t in &mut self.tabs {
+            if t.conn.as_deref() == Some(id) {
+                t.conn = None;
+            }
+        }
+        cx.notify();
+    }
+}
+
+// ---------- 渲染 ----------
+fn label_text(cx: &App) -> Hsla {
+    cx.theme().muted_foreground
+}
+
+impl Shell {
+    fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.rows();
+        let n = rows.len();
+        let theme = cx.theme().clone();
+        let empty = self.connections.is_empty();
+        v_flex()
+            .w(px(288.))
+            .h_full()
+            .flex_shrink_0()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .px_3()
+                    .pt_3()
+                    .pb_2()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(self.t("sidebar.connections")))
+                    .child(Button::new("new-conn").icon(IconName::Plus).ghost().small().tooltip(self.t("sidebar.new")).on_click(cx.listener(|this, _, w, cx| this.open_conn_form(None, w, cx)))),
+            )
+            .child(div().px_3().pb_2().child(Input::new(&self.search).prefix(Icon::new(IconName::Search).small()).cleanable(true)))
+            .child(if empty {
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .px_6()
+                    .child(Icon::new(IconName::Database).size_8().text_color(theme.muted_foreground))
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(self.t("sidebar.empty")))
+                    .child(div().text_xs().text_color(theme.muted_foreground).text_center().child(self.t("sidebar.empty_hint")))
+                    .child(Button::new("new-conn-empty").primary().small().icon(IconName::Plus).label(self.t("sidebar.new")).on_click(cx.listener(|this, _, w, cx| this.open_conn_form(None, w, cx))))
+                    .into_any_element()
+            } else {
+                uniform_list(
+                    "tree",
+                    n,
+                    cx.processor(move |this, range: std::ops::Range<usize>, window, cx| range.map(|i| this.render_row(i, &rows[i], window, cx)).collect::<Vec<_>>()),
+                )
+                .flex_1()
+                .px_1()
+                .into_any_element()
+            })
+    }
+
+    fn render_row(&mut self, i: usize, r: &TreeRow, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let row = r.clone();
+        let group = SharedString::from(format!("row-{i}"));
+        let connecting = matches!(r.state, Some(ConnState::Connecting));
+        let failed = matches!(r.state, Some(ConnState::Failed(_)));
+        let is_table = !r.is_conn && matches!(r.icon, IconName::Table | IconName::Eye);
+        h_flex()
+            .id(("tree-row", i))
+            .group(group.clone())
+            .h(px(28.))
+            .mx_1()
+            .pl(px(8. + r.depth as f32 * 14.))
+            .pr_1()
+            .gap_1p5()
+            .items_center()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.sidebar_accent))
+            .child(div().w(px(12.)).flex_shrink_0().when(r.expandable, |d| d.child(Icon::new(if r.expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size_3().text_color(theme.muted_foreground))))
+            .child(if r.is_conn {
+                div().size(px(8.)).rounded_full().flex_shrink_0().bg(if failed { theme.danger } else if matches!(r.state, Some(ConnState::Ready)) { Hsla::from(rgb(r.color)) } else { theme.muted_foreground.opacity(0.4) }).into_any_element()
+            } else {
+                Icon::new(r.icon).size_3p5().text_color(if r.pk { theme.warning } else { theme.muted_foreground }).into_any_element()
+            })
+            .child(div().flex_1().truncate().text_sm().when(r.is_conn, |d| d.font_weight(FontWeight::MEDIUM)).child(r.label.clone()))
+            .when(!r.is_conn && !r.detail.is_empty(), |d| d.child(div().text_xs().text_color(theme.muted_foreground).child(r.detail.clone())))
+            .when(connecting, |d| d.child(Icon::new(IconName::LoaderCircle).size_3p5().text_color(theme.muted_foreground)))
+            .when(r.is_conn, |d| {
+                let id = r.conn.clone();
+                let (id2, id3) = (id.clone(), id.clone());
+                d.child(
+                    h_flex()
+                        .gap_0p5()
+                        .invisible()
+                        .group_hover(group.clone(), |s| s.visible())
+                        .child(Button::new(("edit", i)).icon(IconName::Pencil).ghost().xsmall().on_click(cx.listener(move |this, _, w, cx| this.open_conn_form(Some(id.clone()), w, cx))))
+                        .child(Button::new(("disc", i)).icon(IconName::Unplug).ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| this.disconnect(&id2, cx))))
+                        .child(Button::new(("del", i)).icon(IconName::Trash).ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| this.delete_connection(&id3, cx)))),
+                )
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if is_table {
+                    this.open_table(&row, window, cx);
+                } else {
+                    this.toggle_node(&row, cx);
+                }
+            }))
+    }
+
+    fn render_tabs(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        h_flex()
+            .h(px(38.))
+            .px_2()
+            .gap_1()
+            .items_end()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(theme.border)
+            .children(self.tabs.iter().enumerate().map(|(i, t)| {
+                let active = i == self.active;
+                let color = t.conn.as_ref().and_then(|c| self.connections.iter().find(|x| x.id == *c)).map(|c| c.color);
+                h_flex()
+                    .id(("tab", i))
+                    .h(px(30.))
+                    .px_2p5()
+                    .gap_2()
+                    .items_center()
+                    .rounded_t_md()
+                    .cursor_pointer()
+                    .text_sm()
+                    .when(active, |d| d.bg(theme.background).border_1().border_b_0().border_color(theme.border).font_weight(FontWeight::MEDIUM))
+                    .when(!active, |d| d.text_color(theme.muted_foreground).hover(|s| s.bg(theme.muted.opacity(0.5))))
+                    .child(div().size(px(6.)).rounded_full().bg(color.map(|c| Hsla::from(rgb(c))).unwrap_or(theme.muted_foreground.opacity(0.3))))
+                    .child(t.title.clone())
+                    .when(t.running, |d| d.child(Icon::new(IconName::LoaderCircle).size_3p5()))
+                    .child(Button::new(("tabx", i)).icon(IconName::X).ghost().xsmall().on_click(cx.listener(move |this, _, w, cx| this.close_tab(i, w, cx))))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.active = i;
+                        cx.notify();
+                    }))
+            }))
+            .child(Button::new("add-tab").icon(IconName::Plus).ghost().small().mb_0p5().on_click(cx.listener(|this, _, w, cx| {
+                let conn = this.tabs.get(this.active).and_then(|t| t.conn.clone());
+                this.new_tab(conn, "", w, cx)
+            })))
+    }
+
+    fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let running = self.tabs.get(self.active).is_some_and(|t| t.running);
+        let active_conn = self.tabs.get(self.active).and_then(|t| t.conn.clone());
+        let chips: Vec<_> = self
+            .connections
+            .iter()
+            .filter(|c| self.sessions.get(&c.id).is_some_and(|s| s.state == ConnState::Ready))
+            .map(|c| (c.id.clone(), c.name.clone(), c.color, c.access))
+            .collect();
+        h_flex()
+            .h(px(44.))
+            .px_3()
+            .gap_2()
+            .items_center()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(if running {
+                Button::new("stop").danger().small().icon(IconName::Square).label(self.t("editor.stop")).on_click(cx.listener(|this, _, _, cx| {
+                    this.stop(this.active);
+                    cx.notify();
+                }))
+            } else {
+                Button::new("run").primary().small().icon(IconName::Play).label(self.t("editor.run")).on_click(cx.listener(|this, _, _, cx| this.run(false, false, cx)))
+            })
+            .child(Button::new("run-all").outline().small().icon(IconName::ListVideo).tooltip(self.t("editor.run_selection")).on_click(cx.listener(|this, _, _, cx| this.run(true, false, cx))))
+            .child(div().w(px(1.)).h(px(18.)).bg(theme.border))
+            .children(chips.into_iter().map(|(id, name, color, access)| {
+                let on = active_conn.as_deref() == Some(id.as_str());
+                let id2 = id.clone();
+                h_flex()
+                    .id(SharedString::from(format!("chip-{id}")))
+                    .h(px(26.))
+                    .px_2()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_xs()
+                    .border_1()
+                    .border_color(if on { Hsla::from(rgb(color)) } else { theme.border })
+                    .when(on, |d| d.bg(Hsla::from(rgb(color)).opacity(0.12)))
+                    .child(div().size(px(6.)).rounded_full().bg(Hsla::from(rgb(color))))
+                    .child(name)
+                    .when(access == AccessMode::ReadOnly, |d| d.child(Icon::new(IconName::Lock).size_3()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(t) = this.tabs.get_mut(this.active) {
+                            t.conn = Some(id2.clone());
+                        }
+                        cx.notify();
+                    }))
+            }))
+            .child(div().flex_1())
+            .child(Button::new("history").ghost().small().icon(IconName::RotateCcwClock).tooltip(self.t("history.title")).on_click(cx.listener(|this, _, _, cx| {
+                this.modal = Modal::History(this.store.history("", 200).unwrap_or_default());
+                cx.notify();
+            })))
+            .child(Button::new("palette").ghost().small().icon(IconName::Command).tooltip("Cmd+K").on_click(cx.listener(|this, _, w, cx| this.open_palette(w, cx))))
+            .child(Button::new("settings").ghost().small().icon(IconName::Settings).tooltip(self.t("settings.title")).on_click(cx.listener(|this, _, _, cx| {
+                this.modal = Modal::Settings;
+                cx.notify();
+            })))
+    }
+
+    fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let tab = self.tabs.get(self.active);
+        let (editor, table, err, running) = match tab {
+            Some(t) => (Some(t.editor.clone()), Some(t.table.clone()), t.error.clone(), t.running),
+            None => (None, None, None, false),
+        };
+        let _ = (window, running);
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(self.render_tabs(cx))
+            .child(self.render_toolbar(cx))
+            .child(
+                v_resizable("split")
+                    .child(resizable_panel().size(px(300.)).size_range(px(120.)..px(900.)).child(match editor {
+                        Some(e) => Editor::new(&e).bordered(false).p_0().h_full().font_family(theme.mono_font_family.clone()).text_size(theme.mono_font_size).into_any_element(),
+                        None => div().into_any_element(),
+                    }))
+                    .child(resizable_panel().child(match (table, err) {
+                        (_, Some(e)) => v_flex()
+                            .size_full()
+                            .p_4()
+                            .gap_2()
+                            .child(h_flex().gap_2().items_center().text_color(theme.danger).child(Icon::new(IconName::CircleAlert).size_4()).child(div().font_weight(FontWeight::SEMIBOLD).child(self.t("error.title"))))
+                            .child(div().font_family(theme.mono_font_family.clone()).text_sm().text_color(theme.danger).child(e))
+                            .into_any_element(),
+                        (Some(t), None) => DataTable::new(&t).into_any_element(),
+                        _ => div().into_any_element(),
+                    })),
+            )
+    }
+
+    fn render_status(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let tab = self.tabs.get(self.active);
+        let text: String = match tab {
+            Some(t) if t.running => self.t("status.running").to_string(),
+            Some(t) if t.cancelled => self.t("status.cancelled").to_string(),
+            Some(t) if t.error.is_some() => self.t("error.title").to_string(),
+            Some(t) => match (t.summary, t.affected) {
+                (_, Some(n)) if t.summary.is_some() && t.table.read(cx).delegate().columns.is_empty() => trf(self.lang, "result.affected", &[&n.to_string()]),
+                (Some((rows, ms, _)), _) => trf(self.lang, "status.rows", &[&rows.to_string(), &ms.to_string()]),
+                _ => self.t("status.ready").to_string(),
+            },
+            None => self.t("status.ready").to_string(),
+        };
+        let truncated = tab.and_then(|t| t.summary).is_some_and(|s| s.2);
+        let conn = tab.and_then(|t| t.conn.as_ref()).and_then(|c| self.connections.iter().find(|x| x.id == *c));
+        h_flex()
+            .h(px(26.))
+            .px_3()
+            .gap_3()
+            .items_center()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(theme.border)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(text)
+            .when(truncated, |d| d.child(div().text_color(theme.warning).child(trf(self.lang, "result.truncated", &[&ROW_LIMIT.to_string()]))))
+            .child(div().flex_1())
+            .when_some(self.toast.clone(), |d, t| d.child(div().text_color(theme.danger).max_w(px(480.)).truncate().child(t)))
+            .when_some(conn, |d, c| d.child(format!("{} · {}", c.engine.label(), c.name)))
+    }
+}
+
+// ---------- 弹层 ----------
+#[derive(Clone)]
+enum PItem {
+    NewConn,
+    NewTab,
+    Settings,
+    ToggleTheme,
+    Lang(Lang),
+    Connect(String),
+    Table(TreeRow),
+    History(String),
+}
+
+impl Shell {
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ph = self.t("palette.placeholder");
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        let h = input.read(cx).focus_handle(cx);
+        self.modal = Modal::Palette(input);
+        window.defer(cx, move |window, cx| h.focus(window, cx));
+        cx.notify();
+    }
+
+    fn palette_items(&self, q: &str) -> Vec<(IconName, String, String, PItem)> {
+        let ql = q.to_lowercase();
+        let hit = |s: &str| ql.is_empty() || s.to_lowercase().contains(&ql);
+        let mut v: Vec<(IconName, String, String, PItem)> = vec![];
+        let t = |k| tr(self.lang, k).to_string();
+        for (icon, label, it) in [
+            (IconName::Plus, t("sidebar.new"), PItem::NewConn),
+            (IconName::SquareTerminal, t("editor.new_tab"), PItem::NewTab),
+            (IconName::Settings, t("settings.title"), PItem::Settings),
+            (IconName::SunMoon, t("settings.theme"), PItem::ToggleTheme),
+        ] {
+            if hit(&label) {
+                v.push((icon, label, String::new(), it));
+            }
+        }
+        for l in Lang::ALL {
+            let label = format!("{}: {}", self.t("settings.language"), l.native_name());
+            if hit(&label) {
+                v.push((IconName::Languages, label, String::new(), PItem::Lang(l)));
+            }
+        }
+        for c in &self.connections {
+            if hit(&c.name) {
+                v.push((IconName::Database, c.name.clone(), c.engine.label().to_string(), PItem::Connect(c.id.clone())));
+            }
+        }
+        // 已加载的表
+        for c in &self.connections {
+            let mut rows = vec![];
+            self.push_children(c, &[], 1, "", &mut rows);
+            for r in rows.into_iter().filter(|r| matches!(r.icon, IconName::Table | IconName::Eye)) {
+                if !ql.is_empty() && hit(&r.label) {
+                    v.push((r.icon, r.label.clone(), c.name.clone(), PItem::Table(r)));
+                }
+            }
+        }
+        if !ql.is_empty() {
+            for h in self.store.history(q, 8).unwrap_or_default() {
+                v.push((IconName::RotateCcwClock, h.sql.lines().next().unwrap_or("").to_string(), String::new(), PItem::History(h.sql)));
+            }
+        }
+        v.truncate(30);
+        v
+    }
+
+    fn run_pitem(&mut self, it: PItem, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = Modal::None;
+        match it {
+            PItem::NewConn => self.open_conn_form(None, window, cx),
+            PItem::NewTab => {
+                let conn = self.tabs.get(self.active).and_then(|t| t.conn.clone());
+                self.new_tab(conn, "", window, cx)
+            }
+            PItem::Settings => self.modal = Modal::Settings,
+            PItem::ToggleTheme => self.set_dark(!self.dark, window, cx),
+            PItem::Lang(l) => self.set_lang(l, cx),
+            PItem::Connect(id) => self.connect(&id, cx),
+            PItem::Table(r) => self.open_table(&r, window, cx),
+            PItem::History(sql) => {
+                let conn = self.tabs.get(self.active).and_then(|t| t.conn.clone());
+                self.new_tab(conn, &sql, window, cx)
+            }
+        }
+        cx.notify();
+    }
+
+    fn overlay(&self, cx: &mut Context<Self>, w: f32, body: impl IntoElement) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        div()
+            .absolute()
+            .size_full()
+            .top_0()
+            .left_0()
+            .bg(gpui_kit::black().opacity(0.45))
+            .flex()
+            .justify_center()
+            .pt(px(90.))
+            .child(
+                div()
+                    .id("modal")
+                    .occlude()
+                    .w(px(w))
+                    .max_h(px(640.))
+                    .bg(theme.popover)
+                    .text_color(theme.popover_foreground)
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded_xl()
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .child(body),
+            )
+    }
+
+    fn field(&self, label: &'static str, input: &Entity<InputState>, cx: &App) -> impl IntoElement {
+        v_flex().gap_1().flex_1().child(div().text_xs().text_color(label_text(cx)).child(self.t(label))).child(Input::new(input))
+    }
+
+    fn seg<T: PartialEq + Copy + 'static>(&self, id: &'static str, items: Vec<(T, String)>, cur: T, cx: &mut Context<Self>, set: impl Fn(&mut ConnForm, T) + Copy + 'static) -> impl IntoElement {
+        h_flex().gap_1().children(items.into_iter().enumerate().map(|(i, (v, label))| {
+            let b = Button::new((id, i)).small().label(label);
+            let b = if v == cur { b.primary() } else { b.outline() };
+            b.on_click(cx.listener(move |this, _, _, cx| {
+                if let Modal::Conn(f) = &mut this.modal {
+                    set(f, v);
+                }
+                cx.notify();
+            }))
+        }))
+    }
+
+    fn render_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme().clone();
+        let _ = window;
+        match &self.modal {
+            Modal::None => None,
+            Modal::Conn(f) => {
+                let editing = f.editing.is_some();
+                let sqlite = f.engine == Engine::Sqlite;
+                let engines: Vec<(Engine, String)> = [Engine::Postgres, Engine::Mysql, Engine::Sqlite].into_iter().map(|e| (e, e.label().to_string())).collect();
+                let accesses = vec![(AccessMode::ReadOnly, self.t("access.readonly").to_string()), (AccessMode::ReadWrite, self.t("access.readwrite").to_string()), (AccessMode::Full, self.t("access.full").to_string())];
+                let (url, name, host, port, user, password, database, group) = (f.url.clone(), f.name.clone(), f.host.clone(), f.port.clone(), f.user.clone(), f.password.clone(), f.database.clone(), f.group.clone());
+                let (engine, access, color, msg) = (f.engine, f.access, f.color, f.message.clone());
+                let body = v_flex()
+                    .p_5()
+                    .gap_3()
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(if editing { self.t("conn.edit") } else { self.t("sidebar.new") }))
+                    .when(!editing, |d| d.child(self.field("conn.url", &url, cx)))
+                    .child(v_flex().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child(self.t("conn.engine"))).child(self.seg("eng", engines, engine, cx, |f, v| {
+                        f.engine = v;
+                    })))
+                    .child(self.field("conn.name", &name, cx))
+                    .when(!sqlite, |d| d.child(h_flex().gap_3().child(self.field("conn.host", &host, cx)).child(div().w(px(110.)).child(self.field("conn.port", &port, cx)))).child(h_flex().gap_3().child(self.field("conn.user", &user, cx)).child(self.field("conn.password", &password, cx))))
+                    .child(h_flex().gap_3().child(self.field(if sqlite { "conn.file" } else { "conn.database" }, &database, cx)).when(!sqlite, |d| d.child(self.field("conn.group", &group, cx))))
+                    .child(v_flex().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child(self.t("conn.access"))).child(self.seg("acc", accesses, access, cx, |f, v| f.access = v)))
+                    .child(
+                        v_flex().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child(self.t("conn.color"))).child(h_flex().gap_2().children(COLORS.iter().enumerate().map(|(i, c)| {
+                            let c = *c;
+                            div()
+                                .id(("color", i))
+                                .size(px(22.))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(Hsla::from(rgb(c)))
+                                .border_2()
+                                .border_color(if c == color { theme.foreground } else { gpui_kit::transparent_black() })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Modal::Conn(f) = &mut this.modal {
+                                        f.color = c;
+                                    }
+                                    cx.notify();
+                                }))
+                        }))),
+                    )
+                    .when_some(msg, |d, (ok, m)| d.child(div().text_sm().text_color(if ok { theme.success } else { theme.danger }).child(m)))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .pt_2()
+                            .child(Button::new("test").outline().small().label(self.t("conn.test")).on_click(cx.listener(|this, _, _, cx| {
+                                if let Modal::Conn(f) = &this.modal {
+                                    let cfg = this.form_config(f, cx);
+                                    worker::test(cfg, this.events_tx.clone());
+                                }
+                            })))
+                            .child(div().flex_1())
+                            .child(Button::new("cancel").ghost().small().label(self.t("conn.cancel")).on_click(cx.listener(|this, _, _, cx| {
+                                this.modal = Modal::None;
+                                cx.notify();
+                            })))
+                            .child(Button::new("save").primary().small().label(self.t("conn.save")).on_click(cx.listener(|this, _, _, cx| this.save_form(cx)))),
+                    );
+                Some(self.overlay(cx, 560., body).into_any_element())
+            }
+            Modal::Palette(input) => {
+                let input = input.clone();
+                let q = input.read(cx).value().to_string();
+                let items = self.palette_items(&q);
+                let empty = items.is_empty();
+                let body = v_flex()
+                    .child(div().p_2().border_b_1().border_color(theme.border).child(Input::new(&input).appearance(false)))
+                    .child(v_flex().p_1().max_h(px(420.)).id("palette-list").overflow_y_scroll().children(items.into_iter().enumerate().map(|(i, (icon, label, hint, it))| {
+                        h_flex()
+                            .id(("pal", i))
+                            .h(px(34.))
+                            .px_3()
+                            .gap_2p5()
+                            .items_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.accent))
+                            .child(Icon::new(icon).size_4().text_color(theme.muted_foreground))
+                            .child(div().flex_1().truncate().text_sm().child(label))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(hint))
+                            .on_click(cx.listener(move |this, _, w, cx| this.run_pitem(it.clone(), w, cx)))
+                    })))
+                    .when(empty, |d| d.child(div().p_6().text_center().text_sm().text_color(theme.muted_foreground).child(self.t("palette.no_match"))));
+                Some(self.overlay(cx, 620., body).into_any_element())
+            }
+            Modal::History(items) => {
+                let items = items.clone();
+                let empty = items.is_empty();
+                let body = v_flex()
+                    .child(div().p_4().pb_2().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.t("history.title")))
+                    .child(v_flex().p_2().max_h(px(500.)).id("hist-list").overflow_y_scroll().children(items.into_iter().enumerate().map(|(i, h)| {
+                        let sql = h.sql.clone();
+                        v_flex()
+                            .id(("hist", i))
+                            .px_3()
+                            .py_2()
+                            .gap_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.accent))
+                            .child(div().font_family(theme.mono_font_family.clone()).text_sm().truncate().child(h.sql.lines().next().unwrap_or("").to_string()))
+                            .child(div().text_xs().text_color(if h.ok { theme.muted_foreground } else { theme.danger }).child(format!("{} ms · {} rows", h.elapsed_ms, h.rows)))
+                            .on_click(cx.listener(move |this, _, w, cx| this.run_pitem(PItem::History(sql.clone()), w, cx)))
+                    })))
+                    .when(empty, |d| d.child(div().p_6().text_center().text_sm().text_color(theme.muted_foreground).child(self.t("history.empty"))));
+                Some(self.overlay(cx, 640., body).into_any_element())
+            }
+            Modal::Settings => {
+                let langs = Lang::ALL;
+                let body = v_flex()
+                    .p_5()
+                    .gap_4()
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.t("settings.title")))
+                    .child(v_flex().gap_2().child(div().text_xs().text_color(theme.muted_foreground).child(self.t("settings.language"))).child(h_flex().gap_1().flex_wrap().children(langs.into_iter().enumerate().map(|(i, l)| {
+                        let b = Button::new(("lang", i)).small().label(l.native_name());
+                        let b = if l == self.lang { b.primary() } else { b.outline() };
+                        b.on_click(cx.listener(move |this, _, _, cx| this.set_lang(l, cx)))
+                    }))))
+                    .child(v_flex().gap_2().child(div().text_xs().text_color(theme.muted_foreground).child(self.t("settings.theme"))).child(h_flex().gap_1().children([(true, "theme.dark"), (false, "theme.light")].into_iter().map(|(d, k)| {
+                        let b = Button::new(k).small().label(self.t(k));
+                        let b = if d == self.dark { b.primary() } else { b.outline() };
+                        b.on_click(cx.listener(move |this, _, w, cx| this.set_dark(d, w, cx)))
+                    }))))
+                    .child(h_flex().justify_end().child(Button::new("close-settings").ghost().small().label("OK").on_click(cx.listener(|this, _, _, cx| {
+                        this.modal = Modal::None;
+                        cx.notify();
+                    }))));
+                Some(self.overlay(cx, 480., body).into_any_element())
+            }
+            Modal::Confirm { tab, sql, all } => {
+                let (tab, sql, all) = (*tab, sql.clone(), *all);
+                let body = v_flex()
+                    .p_5()
+                    .gap_3()
+                    .child(h_flex().gap_2().items_center().text_color(theme.warning).child(Icon::new(IconName::TriangleAlert).size_5()).child(div().font_weight(FontWeight::SEMIBOLD).child(self.t("confirm.destructive"))))
+                    .child(div().p_3().rounded_md().bg(theme.muted).font_family(theme.mono_font_family.clone()).text_sm().child(sql))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(Button::new("c-cancel").ghost().small().label(self.t("conn.cancel")).on_click(cx.listener(|this, _, _, cx| {
+                                this.modal = Modal::None;
+                                cx.notify();
+                            })))
+                            .child(Button::new("c-run").danger().small().label(self.t("confirm.run")).on_click(cx.listener(move |this, _, _, cx| {
+                                this.modal = Modal::None;
+                                this.active = tab;
+                                this.run(all, true, cx);
+                            }))),
+                    );
+                Some(self.overlay(cx, 520., body).into_any_element())
+            }
+        }
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let modal = self.render_modal(window, cx);
+        div()
+            .id("root")
+            .key_context("DbBoy")
+            .track_focus(&self.focus)
+            .size_full()
+            .relative()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .font_family(theme.font_family.clone())
+            .on_action(cx.listener(|this, _: &RunQuery, _, cx| this.run(false, false, cx)))
+            .on_action(cx.listener(|this, _: &RunAll, _, cx| this.run(true, false, cx)))
+            .on_action(cx.listener(|this, _: &StopQuery, _, cx| {
+                this.stop(this.active);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &NewTab, w, cx| {
+                let conn = this.tabs.get(this.active).and_then(|t| t.conn.clone());
+                this.new_tab(conn, "", w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, w, cx| this.close_tab(this.active, w, cx)))
+            .on_action(cx.listener(|this, _: &OpenPalette, w, cx| this.open_palette(w, cx)))
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                if !matches!(this.modal, Modal::None) {
+                    this.modal = Modal::None;
+                    this.toast = None;
+                    cx.notify();
+                }
+            }))
+            .child(h_flex().size_full().child(self.render_sidebar(window, cx)).child(v_flex().flex_1().min_w_0().h_full().child(self.render_main(window, cx)).child(self.render_status(cx))))
+            .children(modal)
+    }
+}

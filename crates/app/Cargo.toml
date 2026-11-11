@@ -12,3 +12,9 @@ sqlkit = { path = "../sqlkit" }
 drivers = { path = "../drivers" }
 store = { path = "../store" }
 i18n = { path = "../i18n" }
+gpui-pre-platform = { version = "=0.3.10", default-features = false, features = ["test-support"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+
+[features]
+# 开发自查：`cargo run -p db_boy --features snapshot -- --snapshot <目录>` 离屏渲染多张 PNG 后退出
+snapshot = ["dep:gpui-pre-platform", "dep:image"]
