@@ -4,6 +4,15 @@
 macro_rules! t { ($($k:literal => $v:literal),* $(,)?) => { &[$(($k, $v)),*] }; }
 
 pub const EN: &[(&str, &str)] = t! {
+    "dump.file" => "Export database as SQL",
+    "dump.transfer" => "Copy database to another connection…",
+    "transfer.title" => "Copy database",
+    "transfer.target" => "Target connection",
+    "transfer.start" => "Start",
+    "transfer.warn" => "Tables with the same names in the target will cause errors; use an empty target.",
+    "transfer.done" => "Copied {0} tables, {1} rows",
+    "dump.done" => "Saved {2} ({0} tables, {1} rows)",
+    "transfer.running" => "Copying…",
     "diff.title" => "Schema diff",
     "diff.source" => "Source (A)",
     "diff.target" => "Target (B)",
@@ -130,6 +139,15 @@ pub const EN: &[(&str, &str)] = t! {
 };
 
 pub const ZH_CN: &[(&str, &str)] = t! {
+    "dump.file" => "导出整个库为 SQL",
+    "dump.transfer" => "复制整个库到另一个连接…",
+    "transfer.title" => "复制整个库",
+    "transfer.target" => "目标连接",
+    "transfer.start" => "开始",
+    "transfer.warn" => "目标库里有同名表会报错，请使用空库。",
+    "transfer.done" => "已复制 {0} 张表、{1} 行",
+    "dump.done" => "已保存 {2}（{0} 张表、{1} 行）",
+    "transfer.running" => "复制中…",
     "diff.title" => "Schema 对比",
     "diff.source" => "源（A）",
     "diff.target" => "目标（B）",
@@ -256,6 +274,15 @@ pub const ZH_CN: &[(&str, &str)] = t! {
 };
 
 pub const ZH_TW: &[(&str, &str)] = t! {
+    "dump.file" => "匯出整個資料庫為 SQL",
+    "dump.transfer" => "複製整個資料庫到另一個連線…",
+    "transfer.title" => "複製整個資料庫",
+    "transfer.target" => "目標連線",
+    "transfer.start" => "開始",
+    "transfer.warn" => "目標資料庫有同名資料表會出錯，請使用空資料庫。",
+    "transfer.done" => "已複製 {0} 張資料表、{1} 列",
+    "dump.done" => "已儲存 {2}（{0} 張資料表、{1} 列）",
+    "transfer.running" => "複製中…",
     "diff.title" => "Schema 比較",
     "diff.source" => "來源（A）",
     "diff.target" => "目標（B）",
@@ -382,6 +409,15 @@ pub const ZH_TW: &[(&str, &str)] = t! {
 };
 
 pub const JA: &[(&str, &str)] = t! {
+    "dump.file" => "データベース全体を SQL でエクスポート",
+    "dump.transfer" => "データベース全体を別の接続へコピー…",
+    "transfer.title" => "データベースをコピー",
+    "transfer.target" => "コピー先の接続",
+    "transfer.start" => "開始",
+    "transfer.warn" => "コピー先に同名のテーブルがあるとエラーになります。空のデータベースを使ってください。",
+    "transfer.done" => "{0} テーブル、{1} 行をコピーしました",
+    "dump.done" => "{2} に保存しました（{0} テーブル、{1} 行）",
+    "transfer.running" => "コピー中…",
     "diff.title" => "スキーマ比較",
     "diff.source" => "比較元（A）",
     "diff.target" => "比較先（B）",
@@ -508,6 +544,15 @@ pub const JA: &[(&str, &str)] = t! {
 };
 
 pub const ES: &[(&str, &str)] = t! {
+    "dump.file" => "Exportar la base de datos como SQL",
+    "dump.transfer" => "Copiar la base de datos a otra conexión…",
+    "transfer.title" => "Copiar base de datos",
+    "transfer.target" => "Conexión de destino",
+    "transfer.start" => "Iniciar",
+    "transfer.warn" => "Las tablas con el mismo nombre en el destino darán error; usa un destino vacío.",
+    "transfer.done" => "{0} tablas y {1} filas copiadas",
+    "dump.done" => "Guardado {2} ({0} tablas, {1} filas)",
+    "transfer.running" => "Copiando…",
     "diff.title" => "Diferencias de esquema",
     "diff.source" => "Origen (A)",
     "diff.target" => "Destino (B)",

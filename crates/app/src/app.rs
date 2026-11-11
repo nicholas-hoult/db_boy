@@ -19,7 +19,7 @@ use sqlkit::classify::{Kind, classify};
 use store::{HistoryItem, Keychain, Store};
 
 use crate::grid::GridDelegate;
-use crate::worker::{self, Cmd, Event, Worker};
+use crate::worker::{self, Cmd, DumpTarget, Event, Worker, TRANSFER_BATCH, TRANSFER_DONE};
 
 #[cfg(feature = "snapshot")]
 mod snapshot;
@@ -144,6 +144,7 @@ struct CsvImport {
 
 enum Modal {
     None,
+    Transfer { to: Option<String> },
     Er(Box<ErState>),
     Diff(Box<DiffState>),
     ImportCsv(Box<CsvImport>),
@@ -200,6 +201,7 @@ pub struct Shell {
     next_token: u64,
     pending_tabs: Vec<(Option<String>, String, String)>,
     explain_next: bool,
+    transfer_stats: Option<drivers::dump::DumpStats>,
     picked: Option<(FilePurpose, std::path::PathBuf)>,
     import_rows: usize,
     import_conn: Option<String>,
@@ -281,6 +283,7 @@ impl Shell {
             next_token: 1,
             pending_tabs: vec![],
             explain_next: false,
+            transfer_stats: None,
             picked: None,
             import_rows: 0,
             import_conn: None,
@@ -348,6 +351,36 @@ impl Shell {
                 },
                 Event::Sort { tab, col, dir } => self.on_sort(tab, col, dir, cx),
                 Event::TableDefs { token, result } => self.on_defs(token, result, cx),
+                Event::Dump { file, result } => match result {
+                    Ok(st) => match file {
+                        Some(p) => {
+                            self.toast = Some(trf(self.lang, "dump.done", &[&st.tables.to_string(), &st.rows.to_string(), &p.display().to_string()]));
+                            self.toast_ok = true;
+                        }
+                        None => self.transfer_stats = Some(st), // 等目标库执行完（TRANSFER_DONE）再提示
+                    },
+                    Err(e) => {
+                        self.toast = Some(e);
+                        self.toast_ok = false;
+                    }
+                },
+                Event::BatchDone { tab: TRANSFER_BATCH, result } => {
+                    if let Err(e) = result {
+                        self.toast = Some(e);
+                        self.toast_ok = false;
+                    }
+                }
+                Event::BatchDone { tab: TRANSFER_DONE, result } => {
+                    if result.is_ok() {
+                        if let Some(st) = self.transfer_stats.take() {
+                            self.toast = Some(trf(self.lang, "transfer.done", &[&st.tables.to_string(), &st.rows.to_string()]));
+                            self.toast_ok = true;
+                        }
+                        if let Some(c) = self.import_conn.clone() {
+                            self.refresh_conn(&c);
+                        }
+                    }
+                }
                 Event::BatchDone { tab: _, result } => match result {
                     Ok(_) => {
                         self.toast = Some(trf(self.lang, "import.done", &[&self.import_rows.to_string()]));
@@ -1979,6 +2012,98 @@ impl Shell {
     }
 }
 
+// ---------- 整库导出 / 传输 ----------
+impl Shell {
+    fn dump_to_file(&mut self, cx: &mut Context<Self>) {
+        let Some(conn) = self.tab_conn(self.active) else {
+            self.toast = Some(self.t("import.pick_conn").to_string());
+            self.toast_ok = false;
+            cx.notify();
+            return;
+        };
+        let Some(cfg) = self.connections.iter().find(|c| c.id == conn).cloned() else { return };
+        let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
+        let safe: String = cfg.name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let path = dir.join(format!("db_boy-dump-{safe}-{}.sql", now_ms() / 1000));
+        if let Some(s) = self.sessions.get(&conn) {
+            let _ = s.worker.tx.send(Cmd::Dump { schema: Self::default_schema(&cfg), target: DumpTarget::File(path) });
+        }
+        self.toast = Some(self.t("transfer.running").to_string());
+        self.toast_ok = true;
+        cx.notify();
+    }
+
+    fn start_transfer(&mut self, cx: &mut Context<Self>) {
+        let Modal::Transfer { to: Some(to) } = &self.modal else { return };
+        let to = to.clone();
+        let Some(from) = self.tab_conn(self.active) else { return };
+        let (Some(src), Some(dst)) = (self.connections.iter().find(|c| c.id == from).cloned(), self.connections.iter().find(|c| c.id == to).cloned()) else { return };
+        if !dst.access.allows(Kind::Ddl) || !dst.access.allows(Kind::Write) {
+            self.toast = Some(self.t(if dst.access == AccessMode::ReadOnly { "blocked.readonly" } else { "blocked.mode" }).to_string());
+            self.toast_ok = false;
+            cx.notify();
+            return;
+        }
+        let (Some(ss), Some(ds)) = (self.sessions.get(&from), self.sessions.get(&to)) else { return };
+        self.import_conn = Some(to.clone());
+        let _ = ss.worker.tx.send(Cmd::Dump { schema: Self::default_schema(&src), target: DumpTarget::Conn(ds.worker.tx.clone()) });
+        self.modal = Modal::None;
+        self.toast = Some(self.t("transfer.running").to_string());
+        self.toast_ok = true;
+        cx.notify();
+    }
+
+    fn render_transfer(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Modal::Transfer { to } = &self.modal else { return None };
+        let theme = cx.theme().clone();
+        let from = self.tab_conn(self.active);
+        let to = to.clone();
+        let chips: Vec<(String, String, u32)> = self.connections.iter().filter(|c| Some(&c.id) != from.as_ref() && self.sessions.get(&c.id).is_some_and(|s| s.state == ConnState::Ready)).map(|c| (c.id.clone(), c.name.clone(), c.color)).collect();
+        let from_name = from.as_ref().and_then(|f| self.connections.iter().find(|c| c.id == *f)).map(|c| c.name.clone()).unwrap_or_default();
+        let can = to.is_some();
+        let body = v_flex()
+            .p_5()
+            .gap_3()
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.t("transfer.title")))
+            .child(h_flex().gap_2().items_center().text_sm().child(div().font_weight(FontWeight::MEDIUM).child(from_name)).child(Icon::new(IconName::ArrowRight).size_4().text_color(theme.muted_foreground)))
+            .child(
+                v_flex().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child(self.t("transfer.target"))).child(h_flex().gap_1().flex_wrap().children(chips.into_iter().enumerate().map(|(i, (id, name, color))| {
+                    let on = to.as_deref() == Some(id.as_str());
+                    h_flex()
+                        .id(("xfer-chip", i))
+                        .h(px(26.))
+                        .px_2()
+                        .gap_1p5()
+                        .items_center()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_xs()
+                        .border_1()
+                        .border_color(if on { Hsla::from(rgb(color)) } else { theme.border })
+                        .when(on, |d| d.bg(Hsla::from(rgb(color)).opacity(0.12)))
+                        .child(div().size(px(6.)).rounded_full().bg(Hsla::from(rgb(color))))
+                        .child(name)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.modal = Modal::Transfer { to: Some(id.clone()) };
+                            cx.notify();
+                        }))
+                }))),
+            )
+            .child(div().text_xs().text_color(theme.warning).child(self.t("transfer.warn")))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(Button::new("xfer-cancel").ghost().small().label(self.t("conn.cancel")).on_click(cx.listener(|this, _, _, cx| {
+                        this.modal = Modal::None;
+                        cx.notify();
+                    })))
+                    .child(Button::new("xfer-go").primary().small().label(self.t("transfer.start")).disabled(!can).on_click(cx.listener(|this, _, _, cx| this.start_transfer(cx)))),
+            );
+        Some(self.overlay(cx, 560., body).into_any_element())
+    }
+}
+
 // ---------- 补全目录 ----------
 impl Shell {
     /// 把已读取的表/列缓存整理给每个标签的补全器
@@ -2082,6 +2207,8 @@ enum PItem {
     Er,
     Diff,
     Explain,
+    DumpFile,
+    Transfer,
 }
 
 impl Shell {
@@ -2110,6 +2237,8 @@ impl Shell {
             (IconName::FileUp, t("import.csv"), PItem::ImportCsv),
             (IconName::Import, t("import.dbeaver"), PItem::ImportDbeaver),
             (IconName::Network, t("er.title"), PItem::Er),
+            (IconName::DatabaseBackup, t("dump.file"), PItem::DumpFile),
+            (IconName::DatabaseArrowDown, t("dump.transfer"), PItem::Transfer),
             (IconName::GitCompareArrows, t("diff.title"), PItem::Diff),
             (IconName::Activity, t("editor.explain"), PItem::Explain),
         ] {
@@ -2172,6 +2301,8 @@ impl Shell {
             PItem::ImportCsv => self.pick_file(FilePurpose::ImportCsv, cx),
             PItem::ImportDbeaver => self.import_dbeaver_default(cx),
             PItem::Er => self.open_er(cx),
+            PItem::DumpFile => self.dump_to_file(cx),
+            PItem::Transfer => self.modal = Modal::Transfer { to: None },
             PItem::Diff => self.open_diff(cx),
             PItem::Explain => {
                 self.explain_next = true;
@@ -2239,6 +2370,7 @@ impl Shell {
         match &self.modal {
             Modal::None => None,
             Modal::Er(_) => self.render_er(cx),
+            Modal::Transfer { .. } => self.render_transfer(cx),
             Modal::Diff(_) => self.render_diff(cx),
             Modal::Conn(f) => {
                 let editing = f.editing.is_some();

@@ -113,6 +113,17 @@ pub fn export<'a>(fmt: Format, d: Dialect, table: &str, cols: &[Column], rows: i
     }
 }
 
+/// 把若干行合成多行 INSERT（每条语句最多 `per_stmt` 行）。逐语句返回，值里的换行不会被破坏。
+pub fn insert_statements(d: Dialect, table: &str, cols: &[Column], rows: &[Vec<Value>], per_stmt: usize) -> Vec<String> {
+    let names = cols.iter().map(|c| d.quote_ident(&c.name)).collect::<Vec<_>>().join(", ");
+    rows.chunks(per_stmt.max(1))
+        .map(|chunk| {
+            let vals = chunk.iter().map(|r| format!("({})", r.iter().map(|v| literal(d, &to_lit(v))).collect::<Vec<_>>().join(", "))).collect::<Vec<_>>().join(", ");
+            format!("INSERT INTO {} ({names}) VALUES {vals};", d.quote_ident(table))
+        })
+        .collect()
+}
+
 pub fn export_string<'a>(fmt: Format, d: Dialect, table: &str, cols: &[Column], rows: impl Iterator<Item = &'a Vec<Value>>) -> String {
     let mut s = String::new();
     export(fmt, d, table, cols, rows, &mut |p| s.push_str(p));
@@ -172,6 +183,16 @@ mod tests {
         let r = vec![vec![Value::Int(1), Value::Text("a|b".into())], vec![Value::Int(2), Value::Null]];
         let s = export_string(Format::Markdown, Dialect::Sqlite, "t", &c, r.iter());
         assert_eq!(s, "| id | note |\n| --- | --- |\n| 1 | a\\|b |\n| 2 | NULL |\n");
+    }
+
+    #[test]
+    fn multi_row_inserts_are_chunked_and_keep_newlines_inside_values() {
+        let rows: Vec<Vec<Value>> = (0..5).map(|i| vec![Value::Int(i), Value::Text(format!("a\nb{i}").into())]).collect();
+        let out = insert_statements(Dialect::Postgres, "t", &cols(), &rows, 2);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0], "INSERT INTO \"t\" (\"id\", \"note\") VALUES (0, 'a\nb0'), (1, 'a\nb1');");
+        assert!(out[2].ends_with("VALUES (4, 'a\nb4');"));
+        assert!(insert_statements(Dialect::Postgres, "t", &cols(), &[], 10).is_empty());
     }
 
     #[test]

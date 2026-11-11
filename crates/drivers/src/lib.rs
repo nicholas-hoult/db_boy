@@ -1,4 +1,5 @@
 pub mod clickhouse_drv;
+pub mod dump;
 pub mod mysql_drv;
 pub mod postgres_drv;
 pub mod redis_drv;

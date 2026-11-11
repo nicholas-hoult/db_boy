@@ -42,6 +42,8 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
         std::fs::create_dir_all(&dir).expect("建不了截图目录");
         let db = dir.join("demo.db").to_string_lossy().to_string();
         make_demo_db(&db);
+        let dir_for_demo3 = dir.join("demo3.db").to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&dir_for_demo3);
         let db2 = dir.join("demo2.db").to_string_lossy().to_string();
         make_demo_db2(&db2);
         let shot = |name: &str, cx: &mut AsyncApp| {
@@ -76,6 +78,11 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
             p.color = 0xF0616D;
             p.access = AccessMode::ReadOnly;
             s.connections.retain(|x| x.id != "demo" && x.id != "prod");
+            let mut c3 = ConnectionConfig::new("demo3", "空库 demo3", Engine::Sqlite);
+            c3.database = dir_for_demo3.clone();
+            c3.color = 0xB07CFF;
+            s.connections.retain(|x| x.id != "demo3");
+            s.connections.push(c3);
             let mut c2 = ConnectionConfig::new("demo2", "演示库 2", Engine::Sqlite);
             c2.database = db2.clone();
             c2.color = 0x4C8DFF;
@@ -86,6 +93,7 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
             }
             s.connect("demo", cx);
             s.connect("demo2", cx);
+            s.connect("demo3", cx);
         });
         wait(1500, cx).await;
         shot("02-connected", cx);
@@ -217,6 +225,27 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
             s.modal = Modal::None;
             cx.notify();
         });
+
+        // 2f. 库间传输：demo → demo3（空库），然后在 demo3 里数行数
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                s.new_tab(Some("demo".into()), "SELECT 1", w, cx);
+                s.modal = Modal::Transfer { to: Some("demo3".into()) };
+                cx.notify();
+            })
+        });
+        wait(500, cx).await;
+        shot("20-transfer-modal", cx);
+        let _ = shell.update(cx, |s, cx| s.start_transfer(cx));
+        wait(6000, cx).await;
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                s.new_tab(Some("demo3".into()), "SELECT (SELECT COUNT(*) FROM orders) AS orders, (SELECT COUNT(*) FROM customers) AS customers, (SELECT COUNT(*) FROM people) AS people", w, cx);
+                s.run(false, true, cx);
+            })
+        });
+        wait(1500, cx).await;
+        shot("21-transferred", cx);
 
         // 3. 弹层
         let _ = cx.update_window(window, |_, w, cx| shell.update(cx, |s, cx| s.open_conn_form(None, w, cx)));
