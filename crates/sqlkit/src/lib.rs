@@ -9,6 +9,7 @@ pub mod dml;
 pub mod format;
 pub mod paging;
 pub mod split;
+pub mod target;
 pub mod url;
 
 pub use dialect::Dialect;

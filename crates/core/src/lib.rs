@@ -6,9 +6,11 @@ pub mod config;
 pub mod driver;
 pub mod export;
 pub mod schema;
+pub mod ssh;
 pub mod value;
 
 pub use buffer::ResultBuffer;
+pub use ssh::{SshConfig, Tunnel};
 pub use config::{AccessMode, ConnectionConfig, Engine};
 pub use driver::{CancelHandle, Driver, ExecEvent, ExecSummary};
 pub use schema::{SchemaKind, SchemaNode, SchemaPath};

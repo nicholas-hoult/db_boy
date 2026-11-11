@@ -81,6 +81,9 @@ pub struct ConnectionConfig {
     /// 色条，用来区分生产/测试，0xRRGGBB
     pub color: u32,
     pub access: AccessMode,
+    /// SSH 隧道（可选）；旧配置里没有这个字段，反序列化为 None
+    #[serde(default)]
+    pub ssh: Option<crate::ssh::SshConfig>,
 }
 
 impl ConnectionConfig {
@@ -97,6 +100,7 @@ impl ConnectionConfig {
             group: String::new(),
             color: 0x6EA8FE,
             access: AccessMode::ReadWrite,
+            ssh: None,
         }
     }
 

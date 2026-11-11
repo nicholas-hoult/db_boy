@@ -1,5 +1,7 @@
 //! 本地存储。为什么单独测：连接丢了/密码写进明文库/历史无限增长，用户都会直接感知。
 
+pub mod import;
+
 use core_db::{AccessMode, ConnectionConfig, Engine};
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
