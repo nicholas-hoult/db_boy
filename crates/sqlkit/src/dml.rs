@@ -38,7 +38,20 @@ pub fn literal(d: Dialect, v: &Lit) -> String {
 }
 
 /// `UPDATE "t" SET "a" = 1 WHERE "id" = 2`；`key` 为空时返回 Err（禁止无主键更新）。
+/// `"schema"."table"`（schema 为空则只有表名）
+pub fn qualified(d: Dialect, schema: Option<&str>, name: &str) -> String {
+    match schema.filter(|s| !s.is_empty()) {
+        Some(s) => format!("{}.{}", d.quote_ident(s), d.quote_ident(name)),
+        None => d.quote_ident(name),
+    }
+}
+
 pub fn build_update(d: Dialect, table: &str, set: &[(&str, Lit)], key: &[(&str, Lit)]) -> Result<String, String> {
+    build_update_in(d, &d.quote_ident(table), set, key)
+}
+
+/// `table_sql` 是已经引用好的表名（可含 schema）。
+pub fn build_update_in(d: Dialect, table_sql: &str, set: &[(&str, Lit)], key: &[(&str, Lit)]) -> Result<String, String> {
     if key.is_empty() {
         return Err("缺少主键/唯一键，拒绝生成会影响多行的 UPDATE".into());
     }
@@ -53,7 +66,7 @@ pub fn build_update(d: Dialect, table: &str, set: &[(&str, Lit)], key: &[(&str, 
             v => format!("{} = {}", d.quote_ident(c), literal(d, v)),
         })
         .collect();
-    Ok(format!("UPDATE {} SET {} WHERE {}", d.quote_ident(table), sets.join(", "), conds.join(" AND ")))
+    Ok(format!("UPDATE {table_sql} SET {} WHERE {}", sets.join(", "), conds.join(" AND ")))
 }
 
 #[cfg(test)]
@@ -99,6 +112,20 @@ mod tests {
     fn empty_key_or_set_rejected() {
         assert!(build_update(Postgres, "t", &[("a", Lit::Int(1))], &[]).is_err());
         assert!(build_update(Postgres, "t", &[], &[("id", Lit::Int(1))]).is_err());
+    }
+
+    #[test]
+    fn qualified_names_quote_each_part() {
+        assert_eq!(qualified(Postgres, Some("public"), "users"), "\"public\".\"users\"");
+        assert_eq!(qualified(Mysql, Some("shop"), "o`rders"), "`shop`.`o``rders`");
+        assert_eq!(qualified(Sqlite, None, "t"), "\"t\"");
+        assert_eq!(qualified(Sqlite, Some(""), "t"), "\"t\"");
+    }
+
+    #[test]
+    fn update_in_uses_the_prequoted_table() {
+        let sql = build_update_in(Postgres, &qualified(Postgres, Some("s"), "t"), &[("a", Lit::Int(1))], &[("id", Lit::Int(2))]).unwrap();
+        assert_eq!(sql, "UPDATE \"s\".\"t\" SET \"a\" = 1 WHERE \"id\" = 2");
     }
 
     #[test]

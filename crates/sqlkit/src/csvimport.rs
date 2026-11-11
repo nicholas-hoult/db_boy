@@ -167,6 +167,23 @@ fn lit(d: Dialect, v: &str, ty: Inferred) -> String {
     }
 }
 
+/// 按推断类型生成 `CREATE TABLE IF NOT EXISTS`（各方言选各自常用的类型名）。
+pub fn create_table_sql(d: Dialect, table: &str, header: &[String], types: &[Inferred]) -> String {
+    let ty = |t: Inferred| match (t, d) {
+        (Inferred::Int, Dialect::Sqlite) => "INTEGER",
+        (Inferred::Int, _) => "BIGINT",
+        (Inferred::Float, Dialect::Postgres) => "DOUBLE PRECISION",
+        (Inferred::Float, Dialect::Mysql) => "DOUBLE",
+        (Inferred::Float, Dialect::Sqlite) => "REAL",
+        (Inferred::Bool, Dialect::Postgres) => "BOOLEAN",
+        (Inferred::Bool, Dialect::Mysql) => "TINYINT(1)",
+        (Inferred::Bool, Dialect::Sqlite) => "INTEGER",
+        (Inferred::Text, _) => "TEXT",
+    };
+    let cols: Vec<String> = header.iter().zip(types).map(|(n, t)| format!("  {} {}", d.quote_ident(n), ty(*t))).collect();
+    format!("CREATE TABLE IF NOT EXISTS {} (\n{}\n)", d.quote_ident(table), cols.join(",\n"))
+}
+
 /// `mapping`: (目标列名, 源列下标, 类型)。每 `batch` 行生成一条多值 INSERT；空串按 NULL 处理。
 pub fn build_inserts(d: Dialect, table: &str, mapping: &[(String, usize, Inferred)], rows: &[Vec<String>], batch: usize) -> Vec<String> {
     let cols = mapping.iter().map(|(n, _, _)| d.quote_ident(n)).collect::<Vec<_>>().join(", ");
@@ -239,6 +256,15 @@ mod tests {
         let rows = vec![vec!["a".to_string(), "1".to_string(), "x".to_string()]];
         let m = vec![("n".to_string(), 1, Inferred::Int), ("s".to_string(), 0, Inferred::Text)];
         assert_eq!(build_inserts(Dialect::Mysql, "t", &m, &rows, 100), vec!["INSERT INTO `t` (`n`, `s`) VALUES (1, 'a');"]);
+    }
+
+    #[test]
+    fn create_table_uses_dialect_types() {
+        let h = vec!["id".to_string(), "price".to_string(), "ok".to_string(), "name".to_string()];
+        let t = [Inferred::Int, Inferred::Float, Inferred::Bool, Inferred::Text];
+        assert_eq!(create_table_sql(Dialect::Postgres, "t", &h, &t), "CREATE TABLE IF NOT EXISTS \"t\" (\n  \"id\" BIGINT,\n  \"price\" DOUBLE PRECISION,\n  \"ok\" BOOLEAN,\n  \"name\" TEXT\n)");
+        assert!(create_table_sql(Dialect::Mysql, "t", &h, &t).contains("`ok` TINYINT(1)"));
+        assert!(create_table_sql(Dialect::Sqlite, "t", &h, &t).contains("\"price\" REAL"));
     }
 
     #[test]

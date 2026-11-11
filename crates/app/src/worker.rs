@@ -8,6 +8,8 @@ use std::time::Instant;
 pub enum Cmd {
     Schema { path: SchemaPath },
     Execute { tab: u64, sql: String, limit: usize },
+    /// 依次执行多条语句（导入等），任何一条失败即停止
+    Batch { tab: u64, statements: Vec<String> },
     Close,
 }
 
@@ -19,6 +21,9 @@ pub enum Event {
     Rows { tab: u64, rows: Vec<Vec<Value>> },
     Done { tab: u64, result: Result<ExecSummary, String>, elapsed_ms: u64, truncated: bool },
     TestResult { ok: Result<(), String> },
+    /// 表头点击排序：0 = 取消，1 = 升序，2 = 降序
+    Sort { tab: u64, col: usize, dir: u8 },
+    BatchDone { tab: u64, result: Result<usize, String> },
 }
 
 pub struct Worker {
@@ -43,7 +48,22 @@ pub fn test(cfg: ConnectionConfig, events: Sender<Event>) {
     });
 }
 
-fn run(cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
+fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
+    // SSH 隧道：连接目标改写成本地转发端口；隧道对象在本线程结束时 Drop（杀 ssh 进程）
+    let _tunnel = match cfg.ssh.clone() {
+        Some(ssh) if cfg.engine != core_db::Engine::Sqlite => match core_db::Tunnel::start(&ssh, &cfg.host, cfg.port.unwrap_or_else(|| cfg.engine.default_port().unwrap_or(0))) {
+            Ok(t) => {
+                cfg.host = "127.0.0.1".into();
+                cfg.port = Some(t.local_port);
+                Some(t)
+            }
+            Err(error) => {
+                let _ = events.send(Event::ConnectFailed { conn: cfg.id.clone(), error });
+                return;
+            }
+        },
+        _ => None,
+    };
     let mut driver: Box<dyn Driver> = match drivers::open(&cfg) {
         Ok(d) => d,
         Err(error) => {
@@ -58,6 +78,23 @@ fn run(cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
             Cmd::Schema { path } => {
                 let result = driver.schema(&path);
                 let _ = events.send(Event::Schema { conn: cfg.id.clone(), path, result });
+            }
+            Cmd::Batch { tab, statements } => {
+                let mut done = 0usize;
+                let mut result = Ok(0);
+                for sql in &statements {
+                    match driver.execute(sql, &mut |_| true) {
+                        Ok(_) => done += 1,
+                        Err(e) => {
+                            result = Err(format!("{e}（已成功 {done} 条）"));
+                            break;
+                        }
+                    }
+                }
+                if result.is_ok() {
+                    result = Ok(done);
+                }
+                let _ = events.send(Event::BatchDone { tab, result });
             }
             Cmd::Execute { tab, sql, limit } => {
                 let started = Instant::now();

@@ -1,7 +1,9 @@
 //! 结果网格：TableDelegate 只持有 ResultBuffer，渲染只触及可见行（虚拟滚动由 gpui-kit 的 DataTable 负责）。
 
 use core_db::{ResultBuffer, Value};
-use gpui_kit::component::table::{Column, TableDelegate, TableState};
+use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
+use std::sync::mpsc::Sender;
+use crate::worker::Event;
 use gpui_kit::component::*;
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
@@ -11,11 +13,13 @@ pub struct GridDelegate {
     pub numeric: Vec<bool>,
     pub types: Vec<String>,
     pub empty_text: SharedString,
+    pub tab: u64,
+    pub events: Option<Sender<Event>>,
 }
 
 impl GridDelegate {
-    pub fn new(limit: usize, empty_text: SharedString) -> Self {
-        Self { buffer: ResultBuffer::new(limit), columns: vec![], numeric: vec![], types: vec![], empty_text }
+    pub fn new(limit: usize, empty_text: SharedString, tab: u64, events: Sender<Event>) -> Self {
+        Self { tab, events: Some(events), buffer: ResultBuffer::new(limit), columns: vec![], numeric: vec![], types: vec![], empty_text }
     }
 
     pub fn reset(&mut self, limit: usize) {
@@ -40,14 +44,21 @@ impl GridDelegate {
         }
     }
 
-    pub fn set_columns(&mut self, cols: &[core_db::Column]) {
+    pub fn set_columns(&mut self, cols: &[core_db::Column], order: &[(String, bool)]) {
         // 列宽按列名长度估算，不遍历数据（性能：TRD §3.2）
         self.columns = cols
             .iter()
             .enumerate()
             .map(|(i, c)| {
                 let w = ((c.name.chars().count() + c.type_name.chars().count() + 2) as f32 * 8.0 + 44.0).clamp(96.0, 320.0);
-                Column::new(format!("c{i}"), c.name.clone()).width(px(w)).resizable(true).sortable()
+                {
+                    let col = Column::new(format!("c{i}"), c.name.clone()).width(px(w)).resizable(true).sortable();
+                    match order.iter().find(|(n, _)| *n == c.name) {
+                        Some((_, true)) => col.descending(),
+                        Some((_, false)) => col.ascending(),
+                        None => col,
+                    }
+                }
             })
             .collect();
         self.types = cols.iter().map(|c| c.type_name.to_lowercase()).collect();
@@ -66,6 +77,17 @@ impl TableDelegate for GridDelegate {
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
         self.columns[col_ix].clone()
+    }
+
+    fn perform_sort(&mut self, col_ix: usize, sort: ColumnSort, _w: &mut Window, _cx: &mut Context<TableState<Self>>) {
+        let dir = match sort {
+            ColumnSort::Default => 0,
+            ColumnSort::Ascending => 1,
+            ColumnSort::Descending => 2,
+        };
+        if let Some(tx) = &self.events {
+            let _ = tx.send(Event::Sort { tab: self.tab, col: col_ix, dir });
+        }
     }
 
     fn render_td(&mut self, row_ix: usize, col_ix: usize, _w: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {

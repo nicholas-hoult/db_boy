@@ -80,6 +80,95 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
         wait(1500, cx).await;
         shot("03-query", cx);
 
+        // 2b. 单表查询：详情面板、排序 + 过滤、编辑 + UPDATE 预览
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                s.new_tab(Some("demo".into()), "SELECT * FROM orders LIMIT 500", w, cx);
+                s.run(false, true, cx);
+            })
+        });
+        wait(1500, cx).await;
+        let _ = shell.update(cx, |s, cx| {
+            let ix = s.active;
+            s.tabs[ix].selected = Some(2);
+            s.detail_open = true;
+            s.ensure_pk_loaded(cx);
+            cx.notify();
+        });
+        wait(900, cx).await;
+        shot("08-detail", cx);
+
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                let ix = s.active;
+                let id = s.tabs[ix].id;
+                s.tabs[ix].filter.update(cx, |f, cx| f.set_value("status = 'paid' AND amount > 900", w, cx));
+                s.on_sort(id, 2, 2, cx); // amount 降序
+            })
+        });
+        wait(1500, cx).await;
+        shot("09-sorted-filtered", cx);
+
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                let ix = s.active;
+                s.tabs[ix].selected = Some(0);
+                s.start_edit(0, 3, w, cx); // status 列
+            })
+        });
+        wait(700, cx).await;
+        shot("10-edit", cx);
+        let _ = shell.update(cx, |s, cx| {
+            if let Some(e) = &s.edit {
+                e.input.update(cx, |i, _| { let _ = i; });
+            }
+            s.commit_edit(cx);
+        });
+        wait(500, cx).await;
+        shot("11-edit-preview", cx);
+        let sql = shell.update(cx, |s, _| match &s.modal { Modal::EditPreview { sql, .. } => sql.clone(), _ => String::new() });
+        eprintln!("UPDATE 预览：{sql}");
+        let _ = shell.update(cx, |s, cx| {
+            s.modal = Modal::None;
+            cx.notify();
+        });
+
+        // 2c. CSV 导入：引号里的逗号、空值、整数/小数推断
+        let csv = dir.join("people.csv");
+        std::fs::write(&csv, "id,name,score\n1,Ada,9.5\n2,\"Lin, Bo\",8\n3,,7\n").expect("写 CSV");
+        let _ = shell.update(cx, |s, cx| {
+            s.picked = Some((super::FilePurpose::ImportCsv, csv.clone()));
+            cx.notify();
+        });
+        wait(600, cx).await;
+        shot("12-import-csv", cx);
+        let _ = shell.update(cx, |s, cx| s.run_import(cx));
+        wait(900, cx).await;
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                s.new_tab(Some("demo".into()), "SELECT * FROM people", w, cx);
+                s.run(false, true, cx);
+            })
+        });
+        wait(1200, cx).await;
+        shot("13-imported", cx);
+
+        // 2d. 连接表单 + SSH
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_conn_form(Some("prod".into()), w, cx);
+                if let Modal::Conn(f) = &mut s.modal {
+                    f.ssh_on = true;
+                }
+            })
+        });
+        wait(600, cx).await;
+        shot("14-conn-ssh", cx);
+        let _ = shell.update(cx, |s, cx| {
+            s.modal = Modal::None;
+            cx.notify();
+        });
+
         // 3. 弹层
         let _ = cx.update_window(window, |_, w, cx| shell.update(cx, |s, cx| s.open_conn_form(None, w, cx)));
         wait(500, cx).await;

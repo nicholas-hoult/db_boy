@@ -43,7 +43,7 @@ impl Engine {
     }
 }
 
-/// 访问模式：只读拦截写入；读写拦截 DDL 与破坏性；完全不拦截（破坏性仍要确认）。
+/// 访问模式：只读拦截一切写入；读写允许 DML 与建/改结构，拦截破坏性语句（DROP / TRUNCATE / 无 WHERE 的 UPDATE、DELETE）；完全不拦截（破坏性仍要二次确认）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AccessMode {
     ReadOnly,
@@ -58,7 +58,7 @@ impl AccessMode {
         use sqlkit::classify::Kind::*;
         match self {
             AccessMode::ReadOnly => matches!(kind, Read | Other),
-            AccessMode::ReadWrite => !matches!(kind, Ddl | Destructive),
+            AccessMode::ReadWrite => !matches!(kind, Destructive),
             AccessMode::Full => true,
         }
     }
@@ -135,7 +135,9 @@ mod tests {
         assert!(!AccessMode::ReadOnly.allows(Kind::Write));
         assert!(!AccessMode::ReadOnly.allows(Kind::Destructive));
         assert!(AccessMode::ReadWrite.allows(Kind::Write));
-        assert!(!AccessMode::ReadWrite.allows(Kind::Ddl));
+        assert!(AccessMode::ReadWrite.allows(Kind::Ddl), "读写模式要能建表（导入 CSV 就需要）");
+        assert!(!AccessMode::ReadWrite.allows(Kind::Destructive));
+        assert!(!AccessMode::ReadOnly.allows(Kind::Ddl));
         assert!(AccessMode::Full.allows(Kind::Destructive));
     }
 

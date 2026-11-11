@@ -8,7 +8,7 @@ use core_db::{AccessMode, ConnectionConfig, Engine, ExecSummary, SchemaKind, Sch
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     input::{EditorState, Input, InputEvent, InputState, Editor},
-    table::{DataTable, TableState},
+    table::{DataTable, TableEvent, TableState},
     *,
 };
 use gpui_kit::assets::IconName;
@@ -67,6 +67,20 @@ struct Tab {
     affected: Option<u64>,
     error: Option<String>,
     cancelled: bool,
+    /// 最近一次"用户亲手执行"的单条 SELECT，排序/过滤都基于它重写（不改编辑器里的文字）
+    base_sql: Option<String>,
+    order: Vec<(String, bool)>,
+    filter: Entity<InputState>,
+    selected: Option<usize>,
+    _subs: Vec<Subscription>,
+}
+
+/// 行详情里正在编辑的单元格
+struct EditState {
+    tab: usize,
+    row: usize,
+    col: usize,
+    input: Entity<InputState>,
 }
 
 struct ConnForm {
@@ -82,16 +96,39 @@ struct ConnForm {
     password: Entity<InputState>,
     database: Entity<InputState>,
     group: Entity<InputState>,
+    ssh_on: bool,
+    ssh_host: Entity<InputState>,
+    ssh_port: Entity<InputState>,
+    ssh_user: Entity<InputState>,
+    ssh_key: Entity<InputState>,
     message: Option<(bool, String)>,
+}
+
+#[derive(Clone, Copy)]
+enum FilePurpose {
+    OpenSql,
+    ImportCsv,
+    Dbeaver,
+}
+
+struct CsvImport {
+    conn: String,
+    table: Entity<InputState>,
+    parsed: sqlkit::csvimport::CsvTable,
+    types: Vec<sqlkit::csvimport::Inferred>,
+    create: bool,
 }
 
 enum Modal {
     None,
+    ImportCsv(Box<CsvImport>),
     Conn(Box<ConnForm>),
     Palette(Entity<InputState>),
     History(Vec<HistoryItem>),
     Settings,
     Confirm { tab: usize, sql: String, all: bool },
+    /// 行内编辑生成的 UPDATE，确认后才执行
+    EditPreview { tab: usize, sql: String },
 }
 
 /// 侧栏里一行（扁平化后）
@@ -128,8 +165,17 @@ pub struct Shell {
     modal: Modal,
     search: Entity<InputState>,
     toast: Option<String>,
+    toast_ok: bool,
     last_sql: HashMap<u64, String>,
     search_cache: String,
+    pending_filter_clear: Option<usize>,
+    refilter_after_clear: Option<usize>,
+    update_origin: Option<usize>,
+    picked: Option<(FilePurpose, std::path::PathBuf)>,
+    import_rows: usize,
+    import_conn: Option<String>,
+    edit: Option<EditState>,
+    detail_open: bool,
     focus: FocusHandle,
     _poll: Task<()>,
 }
@@ -192,8 +238,17 @@ impl Shell {
             modal: Modal::None,
             search,
             toast: None,
+            toast_ok: false,
             last_sql: HashMap::new(),
             search_cache: String::new(),
+            pending_filter_clear: None,
+            refilter_after_clear: None,
+            update_origin: None,
+            picked: None,
+            import_rows: 0,
+            import_conn: None,
+            edit: None,
+            detail_open: true,
             focus: cx.focus_handle(),
             _poll: poll,
         };
@@ -241,17 +296,30 @@ impl Shell {
                             }
                         }
                     }
-                    Err(e) => self.toast = Some(e),
+                    Err(e) => { self.toast = Some(e); self.toast_ok = false; }
+                },
+                Event::Sort { tab, col, dir } => self.on_sort(tab, col, dir, cx),
+                Event::BatchDone { tab: _, result } => match result {
+                    Ok(_) => {
+                        self.toast = Some(trf(self.lang, "import.done", &[&self.import_rows.to_string()]));
+                        self.toast_ok = true;
+                        if let Some(c) = self.import_conn.clone() {
+                            self.refresh_conn(&c);
+                        }
+                    }
+                    Err(e) => { self.toast = Some(e); self.toast_ok = false; }
                 },
                 Event::Columns { tab, columns } => {
                     if let Some(t) = self.tabs.iter().find(|t| t.id == tab) {
+                        let order = t.order.clone();
                         t.table.update(cx, |table, cx| {
-                            table.delegate_mut().set_columns(&columns);
+                            table.delegate_mut().set_columns(&columns, &order);
                             table.refresh(cx);
                         });
                     }
                 }
                 Event::Rows { tab, rows } => pending_rows.entry(tab).or_default().extend(rows),
+                Event::Done { tab: 0, result, .. } => self.after_update(result, cx),
                 Event::Done { tab, result, elapsed_ms, truncated } => {
                     // 先把积压的行写入，再收尾
                     if let Some(rows) = pending_rows.remove(&tab) {
@@ -468,9 +536,36 @@ impl Shell {
                 .default_value(sql)
         });
         let empty = tr(lang, "result.empty");
-        let table = cx.new(|cx| TableState::new(GridDelegate::new(ROW_LIMIT, empty.into()), window, cx).col_resizable(true).sortable(false).cell_selectable(true).row_header(true));
+        let events = self.events_tx.clone();
+        let table = cx.new(|cx| TableState::new(GridDelegate::new(ROW_LIMIT, empty.into(), id, events), window, cx).col_resizable(true).sortable(true).cell_selectable(true).row_header(true));
+        let filter_ph = tr(lang, "grid.filter");
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder(filter_ph));
+        let mut subs = vec![];
+        subs.push(cx.subscribe_in(&filter, window, move |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                if let Some(ix) = this.tabs.iter().position(|t| t.id == id) {
+                    this.requery(ix, cx);
+                }
+            }
+        }));
+        subs.push(cx.subscribe(&table, move |this, _, ev: &TableEvent, cx| {
+            let row = match ev {
+                TableEvent::SelectRow(r) | TableEvent::SelectCell(r, _) => Some(*r),
+                TableEvent::ClearSelection => None,
+                _ => return,
+            };
+            if let Some(t) = this.tabs.iter_mut().find(|t| t.id == id) {
+                t.selected = row;
+                this.edit = None;
+                if row.is_some() {
+                    this.detail_open = true;
+                    this.ensure_pk_loaded(cx);
+                }
+                cx.notify();
+            }
+        }));
         let n = self.tabs.len() + 1;
-        self.tabs.push(Tab { id, title: n.to_string(), conn, editor, table, running: false, queue: VecDeque::new(), summary: None, affected: None, error: None, cancelled: false });
+        self.tabs.push(Tab { id, title: n.to_string(), conn, editor, table, running: false, queue: VecDeque::new(), summary: None, affected: None, error: None, cancelled: false, base_sql: None, order: vec![], filter, selected: None, _subs: subs });
         self.active = self.tabs.len() - 1;
         cx.notify();
     }
@@ -530,6 +625,7 @@ impl Shell {
         }
         let Some(conn) = self.tab_conn(ix) else {
             self.toast = Some(tr(self.lang, "sidebar.empty_hint").to_string());
+            self.toast_ok = false;
             cx.notify();
             return;
         };
@@ -548,6 +644,16 @@ impl Shell {
                 return;
             }
         }
+        // 单条 SELECT：记为排序/过滤的基准（清掉旧的排序与过滤）
+        if stmts.len() == 1 && matches!(sqlkit::classify::leading_keyword(&stmts[0]).as_str(), "select" | "with") {
+            self.tabs[ix].base_sql = Some(stmts[0].clone());
+            self.tabs[ix].order.clear();
+            self.pending_filter_clear = Some(ix);
+        } else if stmts.len() == 1 {
+            self.tabs[ix].base_sql = None;
+        }
+        self.tabs[ix].selected = None;
+        self.edit = None;
         let mut q: VecDeque<String> = stmts.into();
         let first = q.pop_front().unwrap();
         self.tabs[ix].queue = q;
@@ -600,6 +706,306 @@ impl Shell {
     }
 }
 
+// ---------- 行详情 / 编辑 ----------
+impl Shell {
+    fn target_of(&self, ix: usize) -> Option<(ConnectionConfig, sqlkit::target::TableRef)> {
+        let t = self.tabs.get(ix)?;
+        let base = t.base_sql.as_ref()?;
+        let cfg = self.connections.iter().find(|c| Some(&c.id) == t.conn.as_ref())?.clone();
+        Some((cfg, sqlkit::target::single_table(base)?))
+    }
+
+    fn schema_path_of(cfg: &ConnectionConfig, t: &sqlkit::target::TableRef) -> Vec<String> {
+        let schema = t.schema.clone().unwrap_or_else(|| match cfg.engine {
+            Engine::Sqlite => "main".into(),
+            Engine::Postgres => "public".into(),
+            Engine::Mysql => cfg.database.clone(),
+        });
+        vec![schema, t.name.clone()]
+    }
+
+    /// 选中行时顺手把这张表的结构读进缓存，用来找主键
+    fn ensure_pk_loaded(&mut self, _cx: &mut Context<Self>) {
+        if let Some((cfg, t)) = self.target_of(self.active) {
+            let path = Self::schema_path_of(&cfg, &t);
+            if !self.children.contains_key(&key_of(&cfg.id, &path)) {
+                self.request_schema(&cfg.id, path);
+            }
+        }
+    }
+
+    /// Ok(主键列) / Err(原因 i18n 键)
+    fn editable_keys(&self, ix: usize) -> Result<Vec<String>, &'static str> {
+        let Some((cfg, t)) = self.target_of(ix) else { return Err("edit.not_single") };
+        if !cfg.access.allows(Kind::Write) {
+            return Err("blocked.readonly");
+        }
+        let path = Self::schema_path_of(&cfg, &t);
+        let Some(nodes) = self.children.get(&key_of(&cfg.id, &path)) else { return Err("edit.loading") };
+        let pks: Vec<String> = nodes.iter().filter(|n| n.kind == SchemaKind::Column && n.primary_key).map(|n| n.name.clone()).collect();
+        if pks.is_empty() { Err("edit.no_pk") } else { Ok(pks) }
+    }
+
+    fn row_values(&self, ix: usize, row: usize, cx: &App) -> Option<(Vec<String>, Vec<core_db::Value>)> {
+        let t = self.tabs.get(ix)?;
+        let tbl = t.table.read(cx);
+        let d = tbl.delegate();
+        let r = d.buffer.row(row)?;
+        Some((d.columns.iter().map(|c| c.name.to_string()).collect(), r.clone()))
+    }
+
+    fn start_edit(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.active;
+        let Some((_, vals)) = self.row_values(ix, row, cx) else { return };
+        let cur = match &vals[col] {
+            core_db::Value::Null => String::new(),
+            v => v.display(),
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(cur));
+        cx.subscribe_in(&input, window, move |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.commit_edit(cx);
+            }
+        })
+        .detach();
+        let h = input.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| h.focus(window, cx));
+        self.edit = Some(EditState { tab: ix, row, col, input });
+        cx.notify();
+    }
+
+    fn commit_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(e) = &self.edit else { return };
+        let text = e.input.read(cx).value().to_string();
+        let (tab, row, col) = (e.tab, e.row, e.col);
+        let Some((_, vals)) = self.row_values(tab, row, cx) else { return };
+        let lit = vals[col].lit_like(&text);
+        self.preview_update(tab, row, col, lit, cx);
+    }
+
+    fn preview_update(&mut self, tab: usize, row: usize, col: usize, lit: sqlkit::dml::Lit, cx: &mut Context<Self>) {
+        let keys = match self.editable_keys(tab) {
+            Ok(k) => k,
+            Err(k) => {
+                self.toast = Some(tr(self.lang, k).to_string());
+                self.toast_ok = false;
+                cx.notify();
+                return;
+            }
+        };
+        let Some((cfg, t)) = self.target_of(tab) else { return };
+        let Some((names, vals)) = self.row_values(tab, row, cx) else { return };
+        let d = cfg.engine.dialect();
+        let mut key: Vec<(&str, sqlkit::dml::Lit)> = vec![];
+        for k in &keys {
+            let Some(i) = names.iter().position(|n| n == k) else {
+                self.toast = Some(format!("{}: {k}", tr(self.lang, "edit.no_pk")));
+                self.toast_ok = false;
+                cx.notify();
+                return;
+            };
+            let Some(l) = vals[i].to_lit() else {
+                self.toast = Some(tr(self.lang, "edit.no_pk").to_string());
+                self.toast_ok = false;
+                cx.notify();
+                return;
+            };
+            key.push((names[i].as_str(), l));
+        }
+        let table_sql = sqlkit::dml::qualified(d, t.schema.as_deref(), &t.name);
+        match sqlkit::dml::build_update_in(d, &table_sql, &[(names[col].as_str(), lit)], &key) {
+            Ok(sql) => {
+                self.edit = None;
+                self.modal = Modal::EditPreview { tab, sql };
+            }
+            Err(e) => { self.toast = Some(e); self.toast_ok = false; }
+        }
+        cx.notify();
+    }
+
+    fn apply_update(&mut self, tab: usize, sql: String, cx: &mut Context<Self>) {
+        self.modal = Modal::None;
+        self.update_origin = Some(tab);
+        if let Some(conn) = self.tab_conn(tab) {
+            if let Some(s) = self.sessions.get(&conn) {
+                let _ = s.worker.tx.send(Cmd::Execute { tab: 0, sql, limit: 1 });
+            }
+        }
+        cx.notify();
+    }
+
+    fn after_update(&mut self, result: Result<ExecSummary, String>, cx: &mut Context<Self>) {
+        match result {
+            Ok(s) if s.rows_affected == Some(0) => { self.toast = Some("0 rows affected".into()); self.toast_ok = false; }
+            Ok(_) => {
+                self.toast = Some(tr(self.lang, "toast.updated").to_string());
+                self.toast_ok = true;
+                if let Some(ix) = self.update_origin.take() {
+                    let keep = self.tabs.get(ix).and_then(|t| t.selected);
+                    self.requery(ix, cx);
+                    if let Some(t) = self.tabs.get_mut(ix) {
+                        t.selected = keep;
+                    }
+                }
+            }
+            Err(e) => { self.toast = Some(e); self.toast_ok = false; }
+        }
+        cx.notify();
+    }
+
+    fn copy_text(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.toast = Some(tr(self.lang, "toast.copied").to_string());
+        self.toast_ok = true;
+        cx.notify();
+    }
+
+    fn render_detail(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ix = self.active;
+        let t = self.tabs.get(ix)?;
+        let row = t.selected?;
+        if !self.detail_open {
+            return None;
+        }
+        let (names, vals) = self.row_values(ix, row, cx)?;
+        let types: Vec<String> = t.table.read(cx).delegate().types.clone();
+        let theme = cx.theme().clone();
+        let keys = self.editable_keys(ix);
+        let pk_names: Vec<String> = keys.clone().unwrap_or_default();
+        let note = match &keys {
+            Err(k) if *k != "edit.loading" => Some(self.t(k)),
+            _ => None,
+        };
+        let json = {
+            let body: Vec<String> = names.iter().zip(&vals).map(|(n, v)| format!("  \"{}\": {}", n.replace('"', "\\\""), match v {
+                core_db::Value::Null => "null".to_string(),
+                core_db::Value::Int(i) => i.to_string(),
+                core_db::Value::Float(f) => f.to_string(),
+                core_db::Value::Bool(b) => b.to_string(),
+                core_db::Value::Json(s) => s.to_string(),
+                other => format!("\"{}\"", other.display().replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")),
+            })).collect();
+            format!("{{\n{}\n}}", body.join(",\n"))
+        };
+        let editing = self.edit.as_ref().map(|e| (e.row, e.col, e.input.clone()));
+        let can_edit = keys.is_ok();
+        Some(
+            v_flex()
+                .w(px(340.))
+                .h_full()
+                .flex_shrink_0()
+                .border_l_1()
+                .border_color(theme.border)
+                .bg(theme.sidebar)
+                .child(
+                    h_flex()
+                        .h(px(44.))
+                        .px_3()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(trf(self.lang, "detail.title", &[&(row + 1).to_string()])))
+                        .child(Button::new("copy-row").ghost().small().icon(IconName::Copy).tooltip(self.t("detail.copy_row")).on_click(cx.listener(move |this, _, _, cx| this.copy_text(json.clone(), cx))))
+                        .child(Button::new("close-detail").ghost().small().icon(IconName::X).on_click(cx.listener(|this, _, _, cx| {
+                            this.detail_open = false;
+                            this.edit = None;
+                            cx.notify();
+                        }))),
+                )
+                .when_some(note, |d, n| d.child(div().px_3().py_2().text_xs().text_color(theme.muted_foreground).child(n)))
+                .child(
+                    v_flex().id("detail-scroll").flex_1().overflow_y_scroll().p_2().gap_2().children(names.into_iter().zip(vals).enumerate().map(|(ci, (name, v))| {
+                        let is_pk = pk_names.contains(&name);
+                        let ty = types.get(ci).cloned().unwrap_or_default();
+                        let text = v.to_plain();
+                        let is_null = v.is_null();
+                        let editing_this = editing.as_ref().filter(|(r, c, _)| *r == row && *c == ci).map(|(_, _, i)| i.clone());
+                        let copy_text = text.clone();
+                        v_flex()
+                            .gap_1()
+                            .p_2()
+                            .rounded(px(5.))
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.border)
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(name.clone()))
+                                    .when(is_pk, |d| d.child(Icon::new(IconName::Key).size_3().text_color(theme.primary)))
+                                    .child(div().text_xs().font_family(crate::theme::MONO).text_color(theme.muted_foreground.opacity(0.75)).child(ty))
+                                    .child(div().flex_1())
+                                    .when(can_edit && !is_pk && editing_this.is_none(), |d| {
+                                        d.child(Button::new(("edit-f", ci)).ghost().xsmall().icon(IconName::Pencil).tooltip(self.t("detail.edit")).on_click(cx.listener(move |this, _, w, cx| this.start_edit(row, ci, w, cx))))
+                                            .child(Button::new(("null-f", ci)).ghost().xsmall().label("NULL").tooltip(self.t("detail.set_null")).on_click(cx.listener(move |this, _, _, cx| this.preview_update(ix, row, ci, sqlkit::dml::Lit::Null, cx))))
+                                    })
+                                    .child(Button::new(("copy-f", ci)).ghost().xsmall().icon(IconName::Copy).tooltip(self.t("detail.copy_value")).on_click(cx.listener(move |this, _, _, cx| this.copy_text(copy_text.clone(), cx)))),
+                            )
+                            .child(match editing_this {
+                                Some(input) => Input::new(&input).into_any_element(),
+                                None => div()
+                                    .font_family(crate::theme::MONO)
+                                    .text_sm()
+                                    .max_h(px(160.))
+                                    .overflow_hidden()
+                                    .when(is_null, |d| d.italic().text_color(theme.muted_foreground.opacity(0.6)))
+                                    .child(if is_null { "NULL".to_string() } else { text })
+                                    .into_any_element(),
+                            })
+                    })),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+// ---------- 排序 / 过滤（下推给数据库）----------
+impl Shell {
+    fn on_sort(&mut self, tab: u64, col: usize, dir: u8, cx: &mut Context<Self>) {
+        let Some(ix) = self.tabs.iter().position(|t| t.id == tab) else { return };
+        let name = self.tabs[ix].table.read(cx).delegate().columns.get(col).map(|c| c.name.to_string());
+        let Some(name) = name else { return };
+        self.tabs[ix].order = match dir {
+            1 => vec![(name, false)],
+            2 => vec![(name, true)],
+            _ => vec![],
+        };
+        self.requery(ix, cx);
+    }
+
+    /// 按当前的排序 + 过滤重新执行（基于 base_sql）。
+    fn requery(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.get(ix) else { return };
+        if t.running {
+            return;
+        }
+        let Some(base) = t.base_sql.clone() else { return };
+        let Some(conn) = self.tab_conn(ix) else { return };
+        let dialect = self.connections.iter().find(|c| c.id == conn).map(|c| c.engine.dialect()).unwrap_or(sqlkit::Dialect::Postgres);
+        let filter = t.filter.read(cx).value().to_string();
+        let q = sqlkit::paging::Query { base, filter: Some(filter), order: t.order.clone(), limit: None, offset: 0 };
+        match sqlkit::paging::build(dialect, &q) {
+            Ok(sql) => {
+                self.tabs[ix].queue.clear();
+                self.dispatch(ix, sql, cx);
+            }
+            Err(e) => {
+                self.tabs[ix].error = Some(e);
+                cx.notify();
+            }
+        }
+    }
+
+    fn clear_filter(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.pending_filter_clear = Some(ix);
+        cx.notify();
+        // 清空输入框要等下一次 render（那里有 window），随后再重新执行
+        self.refilter_after_clear = Some(ix);
+    }
+}
+
 // ---------- 连接表单 ----------
 impl Shell {
     fn open_conn_form(&mut self, editing: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -615,6 +1021,11 @@ impl Shell {
         let password = cx.new(|cx| InputState::new(window, cx).placeholder(tr(l, "conn.password")).masked(true).default_value(c.password.clone()));
         let database = mk(window, cx, "conn.database", c.database.clone());
         let group = mk(window, cx, "conn.group", c.group.clone());
+        let ssh = c.ssh.clone();
+        let ssh_host = mk(window, cx, "ssh.host", ssh.as_ref().map(|s| s.host.clone()).unwrap_or_default());
+        let ssh_port = mk(window, cx, "ssh.port", ssh.as_ref().map(|s| s.port.to_string()).unwrap_or_else(|| "22".into()));
+        let ssh_user = mk(window, cx, "ssh.user", ssh.as_ref().map(|s| s.user.clone()).unwrap_or_default());
+        let ssh_key = mk(window, cx, "ssh.key", ssh.as_ref().and_then(|s| s.key_path.clone()).unwrap_or_default());
         // 粘贴 URL → 自动填充其余字段
         cx.subscribe_in(&url, window, |this, state, ev: &InputEvent, window, cx| {
             if !matches!(ev, InputEvent::Change) {
@@ -636,7 +1047,7 @@ impl Shell {
             }
         })
         .detach();
-        self.modal = Modal::Conn(Box::new(ConnForm { editing, engine: c.engine, access: c.access, color: if existing.is_some() { c.color } else { COLORS[self.connections.len() % COLORS.len()] }, url, name, host, port, user, password, database, group, message: None }));
+        self.modal = Modal::Conn(Box::new(ConnForm { editing, engine: c.engine, access: c.access, color: if existing.is_some() { c.color } else { COLORS[self.connections.len() % COLORS.len()] }, url, name, host, port, user, password, database, group, ssh_on: ssh.is_some(), ssh_host, ssh_port, ssh_user, ssh_key, message: None }));
         cx.notify();
     }
 
@@ -652,6 +1063,13 @@ impl Shell {
         c.group = v(&f.group);
         c.color = f.color;
         c.access = f.access;
+        if f.ssh_on && f.engine != Engine::Sqlite {
+            let mut sc = core_db::SshConfig::new(v(&f.ssh_host));
+            sc.port = v(&f.ssh_port).parse().unwrap_or(22);
+            sc.user = v(&f.ssh_user);
+            sc.key_path = Some(v(&f.ssh_key)).filter(|k| !k.is_empty());
+            c.ssh = Some(sc);
+        }
         if c.name.trim().is_empty() {
             c.name = if f.engine == Engine::Sqlite { c.database.rsplit('/').next().unwrap_or("sqlite").to_string() } else { c.host.clone() };
         }
@@ -663,6 +1081,7 @@ impl Shell {
         let cfg = self.form_config(f, cx);
         if let Err(e) = self.store.save_connection(&cfg) {
             self.toast = Some(e);
+            self.toast_ok = false;
             return;
         }
         match self.connections.iter_mut().find(|c| c.id == cfg.id) {
@@ -916,6 +1335,11 @@ impl Shell {
                     }))
             }))
             .child(div().flex_1())
+            .child(Button::new("format").ghost().small().icon(IconName::WandSparkles).tooltip(self.t("editor.format")).on_click(cx.listener(|this, _, w, cx| this.format_editor(w, cx))))
+            .child(Button::new("detail-toggle").ghost().small().icon(IconName::PanelRight).tooltip(self.t("detail.toggle")).on_click(cx.listener(|this, _, _, cx| {
+                this.detail_open = !this.detail_open;
+                cx.notify();
+            })))
             .child(Button::new("history").ghost().small().icon(IconName::RotateCcwClock).tooltip(self.t("history.title")).on_click(cx.listener(|this, _, _, cx| {
                 this.modal = Modal::History(this.store.history("", 200).unwrap_or_default());
                 cx.notify();
@@ -935,6 +1359,7 @@ impl Shell {
             None => (None, None, None, false),
         };
         let _ = running;
+        let bar = self.render_filter_bar(cx);
         v_flex()
             .flex_1()
             .min_w_0()
@@ -947,7 +1372,7 @@ impl Shell {
                         Some(e) => Editor::new(&e).bordered(false).p_0().h_full().font_family(theme.mono_font_family.clone()).text_size(theme.mono_font_size).into_any_element(),
                         None => div().into_any_element(),
                     }))
-                    .child(resizable_panel().child(match (table, err) {
+                    .child(resizable_panel().child(v_flex().size_full().children(bar).child(div().flex_1().min_h_0().child(match (table, err) {
                         (_, Some(e)) => v_flex()
                             .size_full()
                             .p_4()
@@ -975,8 +1400,51 @@ impl Shell {
                         }
                         (Some(t), None) => DataTable::new(&t).into_any_element(),
                         _ => div().into_any_element(),
-                    })),
+                    })))),
             )
+    }
+
+    fn render_filter_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ix = self.active;
+        let t = self.tabs.get(ix)?;
+        t.base_sql.as_ref()?;
+        let theme = cx.theme().clone();
+        let order = t.order.first().cloned();
+        let filter = t.filter.clone();
+        Some(
+            h_flex()
+                .h(px(36.))
+                .px_3()
+                .gap_2()
+                .items_center()
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(Icon::new(IconName::ListFilter).size_4().text_color(theme.muted_foreground))
+                .child(div().flex_1().child(Input::new(&filter).appearance(false)))
+                .when_some(order, |d, (col, desc)| {
+                    d.child(
+                        h_flex()
+                            .gap_1()
+                            .px_2()
+                            .h(px(22.))
+                            .items_center()
+                            .rounded_full()
+                            .bg(theme.accent)
+                            .text_xs()
+                            .font_family(crate::theme::MONO)
+                            .child(Icon::new(if desc { IconName::ArrowDown } else { IconName::ArrowUp }).size_3())
+                            .child(col),
+                    )
+                })
+                .child(Button::new("clear-filter").ghost().xsmall().icon(IconName::Eraser).tooltip(self.t("grid.filter_clear")).on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(t) = this.tabs.get_mut(ix) {
+                        t.order.clear();
+                    }
+                    this.clear_filter(ix, cx);
+                })))
+                .into_any_element(),
+        )
     }
 
     fn render_status(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1009,8 +1477,142 @@ impl Shell {
             .child(text)
             .when(truncated, |d| d.child(div().text_color(theme.warning).child(trf(self.lang, "result.truncated", &[&ROW_LIMIT.to_string()]))))
             .child(div().flex_1())
-            .when_some(self.toast.clone(), |d, t| d.child(div().text_color(theme.danger).max_w(px(480.)).truncate().child(t)))
+            .when_some(self.toast.clone(), |d, t| d.child(div().text_color(if self.toast_ok { theme.success } else { theme.danger }).max_w(px(480.)).truncate().child(t)))
             .when_some(conn, |d, c| d.child(h_flex().gap_1p5().items_center().child(div().size(px(6.)).rounded_full().bg(Hsla::from(rgb(c.color)))).child(format!("{} · {}", c.engine.label(), c.name))))
+    }
+}
+
+// ---------- 文件：打开 .sql / 导入 CSV / 导入 DBeaver ----------
+impl Shell {
+    fn pick_file(&mut self, purpose: FilePurpose, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(p) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.picked = Some((purpose, p));
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn import_dbeaver_default(&mut self, cx: &mut Context<Self>) {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let p = std::path::PathBuf::from(home).join("Library/DBeaverData/workspace6/General/.dbeaver/data-sources.json");
+        if p.exists() {
+            self.picked = Some((FilePurpose::Dbeaver, p));
+            cx.notify();
+        } else {
+            self.toast = Some(self.t("import.dbeaver_missing").to_string());
+            self.toast_ok = false;
+            self.pick_file(FilePurpose::Dbeaver, cx);
+        }
+    }
+
+    fn handle_picked(&mut self, purpose: FilePurpose, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.toast = Some(format!("{}: {e}", path.display()));
+                self.toast_ok = false;
+                return;
+            }
+        };
+        match purpose {
+            FilePurpose::OpenSql => {
+                let conn = self.tabs.get(self.active).and_then(|t| t.conn.clone());
+                self.new_tab(conn, &text, window, cx);
+                if let Some(t) = self.tabs.last_mut() {
+                    t.title = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                }
+            }
+            FilePurpose::Dbeaver => match store::import::parse_dbeaver(&text) {
+                Ok(r) => {
+                    let n = r.connections.len();
+                    for c in r.connections {
+                        let _ = self.store.save_connection(&c);
+                        match self.connections.iter_mut().find(|x| x.id == c.id) {
+                            Some(slot) => *slot = c,
+                            None => self.connections.push(c),
+                        }
+                    }
+                    self.toast = Some(trf(self.lang, "import.dbeaver_done", &[&n.to_string(), &r.skipped.len().to_string()]));
+                    self.toast_ok = true;
+                }
+                Err(e) => { self.toast = Some(e); self.toast_ok = false; }
+            },
+            FilePurpose::ImportCsv => {
+                let Some(conn) = self.tab_conn(self.active) else {
+                    self.toast = Some(self.t("import.pick_conn").to_string());
+                    self.toast_ok = false;
+                    return;
+                };
+                let delim = if path.extension().is_some_and(|e| e == "tsv") { '\t' } else { sqlkit::csvimport::detect_delimiter(&text) };
+                match sqlkit::csvimport::parse_csv(&text, delim) {
+                    Ok(parsed) => {
+                        let types = sqlkit::csvimport::infer_types(&parsed);
+                        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "imported".into());
+                        let table = cx.new(|cx| InputState::new(window, cx).default_value(stem));
+                        self.modal = Modal::ImportCsv(Box::new(CsvImport { conn, table, parsed, types, create: true }));
+                    }
+                    Err(e) => { self.toast = Some(e); self.toast_ok = false; }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn run_import(&mut self, cx: &mut Context<Self>) {
+        let Modal::ImportCsv(f) = &self.modal else { return };
+        let Some(cfg) = self.connections.iter().find(|c| c.id == f.conn).cloned() else { return };
+        let need = if f.create { Kind::Ddl } else { Kind::Write };
+        if !cfg.access.allows(need) {
+            self.toast = Some(self.t(if cfg.access == AccessMode::ReadOnly { "blocked.readonly" } else { "blocked.mode" }).to_string());
+            self.toast_ok = false;
+            cx.notify();
+            return;
+        }
+        let d = cfg.engine.dialect();
+        let table = f.table.read(cx).value().to_string();
+        let mapping: Vec<(String, usize, sqlkit::csvimport::Inferred)> = f.parsed.header.iter().enumerate().map(|(i, h)| (h.clone(), i, f.types[i])).collect();
+        let mut stmts = vec![];
+        if f.create {
+            stmts.push(sqlkit::csvimport::create_table_sql(d, &table, &f.parsed.header, &f.types));
+        }
+        stmts.extend(sqlkit::csvimport::build_inserts(d, &table, &mapping, &f.parsed.rows, 500));
+        self.import_rows = f.parsed.rows.len();
+        self.import_conn = Some(f.conn.clone());
+        if let Some(s) = self.sessions.get(&f.conn) {
+            let _ = s.worker.tx.send(Cmd::Batch { tab: 0, statements: stmts });
+        }
+        self.modal = Modal::None;
+        cx.notify();
+    }
+
+    /// 重新读取该连接下所有已展开的节点（导入/改结构之后刷新树）
+    fn refresh_conn(&mut self, conn: &str) {
+        let prefix = format!("{conn}\u{1}");
+        let mut paths: Vec<Vec<String>> = self.expanded.iter().filter_map(|k| k.strip_prefix(&prefix).map(|r| r.split('\u{1}').map(str::to_string).collect())).collect();
+        paths.push(vec![]);
+        for p in paths {
+            self.request_schema(conn, p);
+        }
+    }
+}
+
+// ---------- 格式化 ----------
+impl Shell {
+    fn format_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.get(self.active) else { return };
+        let text = t.editor.read(cx).value().to_string();
+        let out = sqlkit::format::format(&text);
+        if out.is_empty() || out.trim_end() == text.trim_end() {
+            return;
+        }
+        t.editor.update(cx, |e, cx| e.set_value(out.trim_end().to_string(), window, cx));
     }
 }
 
@@ -1026,6 +1628,7 @@ impl Shell {
         let d = t.delegate();
         if d.columns.is_empty() {
             self.toast = Some(self.t("export.empty").to_string());
+            self.toast_ok = false;
             cx.notify();
             return;
         }
@@ -1048,6 +1651,7 @@ impl Shell {
                 });
                 err.map_or_else(|| w.flush(), Err)
             });
+            self.toast_ok = res.is_ok();
             self.toast = Some(match res {
                 Ok(()) => trf(self.lang, "export.done", &[&path.display().to_string()]),
                 Err(e) => e.to_string(),
@@ -1069,6 +1673,10 @@ enum PItem {
     Table(TreeRow),
     History(String),
     Export(core_db::export::Format, bool),
+    Format,
+    OpenSql,
+    ImportCsv,
+    ImportDbeaver,
 }
 
 impl Shell {
@@ -1092,6 +1700,10 @@ impl Shell {
             (IconName::SquareTerminal, t("editor.new_tab"), PItem::NewTab),
             (IconName::Settings, t("settings.title"), PItem::Settings),
             (IconName::SunMoon, t("settings.theme"), PItem::ToggleTheme),
+            (IconName::WandSparkles, t("editor.format"), PItem::Format),
+            (IconName::FileCode, t("editor.open_sql"), PItem::OpenSql),
+            (IconName::FileUp, t("import.csv"), PItem::ImportCsv),
+            (IconName::Import, t("import.dbeaver"), PItem::ImportDbeaver),
         ] {
             if hit(&label) {
                 v.push((icon, label, String::new(), it));
@@ -1147,6 +1759,10 @@ impl Shell {
             PItem::ToggleTheme => self.set_dark(!self.dark, window, cx),
             PItem::Lang(l) => self.set_lang(l, cx),
             PItem::Export(f, copy) => self.export_active(f, copy, cx),
+            PItem::Format => self.format_editor(window, cx),
+            PItem::OpenSql => self.pick_file(FilePurpose::OpenSql, cx),
+            PItem::ImportCsv => self.pick_file(FilePurpose::ImportCsv, cx),
+            PItem::ImportDbeaver => self.import_dbeaver_default(cx),
             PItem::Connect(id) => self.connect(&id, cx),
             PItem::Table(r) => self.open_table(&r, window, cx),
             PItem::History(sql) => {
@@ -1167,20 +1783,21 @@ impl Shell {
             .bg(gpui_kit::black().opacity(0.45))
             .flex()
             .justify_center()
+            .items_start()
             .pt(px(90.))
             .child(
                 div()
                     .id("modal")
                     .occlude()
                     .w(px(w))
-                    .max_h(px(640.))
+                    .max_h(px(700.))
                     .bg(theme.popover)
                     .text_color(theme.popover_foreground)
                     .border_1()
                     .border_color(theme.border)
                     .rounded(px(8.))
                     .shadow_md()
-                    .overflow_hidden()
+                    .overflow_y_scroll()
                     .child(body),
             )
     }
@@ -1214,6 +1831,7 @@ impl Shell {
                 let accesses = vec![(AccessMode::ReadOnly, self.t("access.readonly").to_string()), (AccessMode::ReadWrite, self.t("access.readwrite").to_string()), (AccessMode::Full, self.t("access.full").to_string())];
                 let (url, name, host, port, user, password, database, group) = (f.url.clone(), f.name.clone(), f.host.clone(), f.port.clone(), f.user.clone(), f.password.clone(), f.database.clone(), f.group.clone());
                 let (engine, access, color, msg) = (f.engine, f.access, f.color, f.message.clone());
+                let (ssh_on, ssh_host, ssh_port, ssh_user, ssh_key) = (f.ssh_on, f.ssh_host.clone(), f.ssh_port.clone(), f.ssh_user.clone(), f.ssh_key.clone());
                 let body = v_flex()
                     .p_5()
                     .gap_3()
@@ -1245,6 +1863,28 @@ impl Shell {
                                 }))
                         }))),
                     )
+                    .when(!sqlite, |d| {
+                        let (ssh_on, sh, sp, su, sk) = (ssh_on, ssh_host.clone(), ssh_port.clone(), ssh_user.clone(), ssh_key.clone());
+                        d.child(
+                            v_flex()
+                                .gap_2()
+                                .child(
+                                    h_flex().gap_2().items_center().child(div().text_xs().text_color(theme.muted_foreground).child(self.t("ssh.title"))).child({
+                                        let b = Button::new("ssh-toggle").small().label(self.t("ssh.enable"));
+                                        let b = if ssh_on { b.primary() } else { b.outline() };
+                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                            if let Modal::Conn(f) = &mut this.modal {
+                                                f.ssh_on = !f.ssh_on;
+                                            }
+                                            cx.notify();
+                                        }))
+                                    }),
+                                )
+                                .when(ssh_on, |d| {
+                                    d.child(h_flex().gap_3().child(self.field("ssh.host", &sh, cx)).child(div().w(px(110.)).child(self.field("ssh.port", &sp, cx))).child(self.field("ssh.user", &su, cx))).child(self.field("ssh.key", &sk, cx))
+                                }),
+                        )
+                    })
                     .when_some(msg, |d, (ok, m)| d.child(div().text_sm().text_color(if ok { theme.success } else { theme.danger }).child(m)))
                     .child(
                         h_flex()
@@ -1335,6 +1975,74 @@ impl Shell {
                     }))));
                 Some(self.overlay(cx, 480., body).into_any_element())
             }
+            Modal::ImportCsv(f) => {
+                let theme2 = theme.clone();
+                let types: Vec<String> = f.types.iter().map(|t| format!("{t:?}").to_lowercase()).collect();
+                let header = f.parsed.header.clone();
+                let sample: Vec<Vec<String>> = f.parsed.rows.iter().take(5).cloned().collect();
+                let (n_rows, n_cols, create) = (f.parsed.rows.len(), header.len(), f.create);
+                let table = f.table.clone();
+                let body = v_flex()
+                    .p_5()
+                    .gap_3()
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.t("import.title")))
+                    .child(self.field("import.target", &table, cx))
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(trf(self.lang, "import.preview", &[&n_rows.to_string(), &n_cols.to_string()])))
+                    .child(
+                        v_flex()
+                            .p_2()
+                            .rounded(px(5.))
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.border)
+                            .font_family(crate::theme::MONO)
+                            .text_xs()
+                            .overflow_hidden()
+                            .child(h_flex().gap_3().children(header.iter().zip(&types).map(|(h, t)| h_flex().w(px(110.)).gap_1().overflow_hidden().child(div().font_weight(FontWeight::MEDIUM).child(h.clone())).child(div().text_color(theme2.muted_foreground).child(t.clone())))))
+                            .children(sample.into_iter().map(|r| h_flex().gap_3().text_color(theme2.muted_foreground).children(r.into_iter().map(|c| div().w(px(110.)).truncate().child(c))))),
+                    )
+                    .child({
+                        let b = Button::new("imp-create").small().label(self.t("import.create"));
+                        let b = if create { b.primary() } else { b.outline() };
+                        b.on_click(cx.listener(|this, _, _, cx| {
+                            if let Modal::ImportCsv(f) = &mut this.modal {
+                                f.create = !f.create;
+                            }
+                            cx.notify();
+                        }))
+                    })
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(Button::new("imp-cancel").ghost().small().label(self.t("conn.cancel")).on_click(cx.listener(|this, _, _, cx| {
+                                this.modal = Modal::None;
+                                cx.notify();
+                            })))
+                            .child(Button::new("imp-run").primary().small().label(self.t("import.run")).on_click(cx.listener(|this, _, _, cx| this.run_import(cx)))),
+                    );
+                Some(self.overlay(cx, 640., body).into_any_element())
+            }
+            Modal::EditPreview { tab, sql } => {
+                let (tab, sql) = (*tab, sql.clone());
+                let apply_sql = sql.clone();
+                let body = v_flex()
+                    .p_5()
+                    .gap_3()
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.t("edit.preview_title")))
+                    .child(div().p_3().rounded(px(5.)).bg(theme.background).border_1().border_color(theme.border).font_family(crate::theme::MONO).text_sm().child(sql))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(Button::new("e-cancel").ghost().small().label(self.t("conn.cancel")).on_click(cx.listener(|this, _, _, cx| {
+                                this.modal = Modal::None;
+                                cx.notify();
+                            })))
+                            .child(Button::new("e-apply").primary().small().label(self.t("edit.apply")).on_click(cx.listener(move |this, _, _, cx| this.apply_update(tab, apply_sql.clone(), cx)))),
+                    );
+                Some(self.overlay(cx, 560., body).into_any_element())
+            }
             Modal::Confirm { tab, sql, all } => {
                 let (tab, sql, all) = (*tab, sql.clone(), *all);
                 let body = v_flex()
@@ -1365,7 +2073,22 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        if let Some(ix) = self.pending_filter_clear.take() {
+            if let Some(t) = self.tabs.get(ix) {
+                t.filter.update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            if self.refilter_after_clear.take() == Some(ix) {
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update(cx, |this, cx| this.requery(ix, cx));
+                })
+                .detach();
+            }
+        }
+        if let Some((purpose, path)) = self.picked.take() {
+            self.handle_picked(purpose, path, window, cx);
+        }
         let modal = self.render_modal(window, cx);
+        let detail = self.render_detail(cx);
         div()
             .id("root")
             .key_context("DbBoy")
@@ -1388,13 +2111,18 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &CloseTab, w, cx| this.close_tab(this.active, w, cx)))
             .on_action(cx.listener(|this, _: &OpenPalette, w, cx| this.open_palette(w, cx)))
             .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                if this.edit.is_some() {
+                    this.edit = None;
+                    cx.notify();
+                    return;
+                }
                 if !matches!(this.modal, Modal::None) {
                     this.modal = Modal::None;
                     this.toast = None;
                     cx.notify();
                 }
             }))
-            .child(h_flex().size_full().child(self.render_sidebar(window, cx)).child(v_flex().flex_1().min_w_0().h_full().child(self.render_main(window, cx)).child(self.render_status(cx))))
+            .child(h_flex().size_full().child(self.render_sidebar(window, cx)).child(v_flex().flex_1().min_w_0().h_full().child(h_flex().flex_1().min_h_0().child(div().flex_1().min_w_0().h_full().child(self.render_main(window, cx))).children(detail)).child(self.render_status(cx))))
             .children(modal)
     }
 }
