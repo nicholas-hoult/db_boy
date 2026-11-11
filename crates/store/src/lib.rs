@@ -144,6 +144,15 @@ impl Store {
         self.db.execute("delete from snippets where id=?1", [id]).map(|_| ()).map_err(|e| e.to_string())
     }
 
+    // ---- 命名密钥（AI key 等；同样进钥匙串，不落库）----
+    pub fn set_secret(&self, name: &str, value: &str) -> Result<(), String> {
+        let key = format!("secret:{name}");
+        if value.is_empty() { self.secrets.delete(&key); Ok(()) } else { self.secrets.set(&key, value) }
+    }
+    pub fn secret(&self, name: &str) -> String {
+        self.secrets.get(&format!("secret:{name}")).unwrap_or_default()
+    }
+
     // ---- 设置 ----
     pub fn set_setting(&self, k: &str, v: &str) -> Result<(), String> {
         self.db.execute("insert into settings(k,v) values(?1,?2) on conflict(k) do update set v=excluded.v", params![k, v]).map(|_| ()).map_err(|e| e.to_string())
@@ -212,6 +221,19 @@ mod tests {
         assert_eq!(all.len() as i64, HISTORY_LIMIT);
         assert_eq!(all[0].sql, format!("select {}", HISTORY_LIMIT + 9)); // 最新在前
         assert_eq!(s.history("select 5009", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn named_secrets_live_in_the_secret_store_not_the_database() {
+        let s = store();
+        s.set_secret("ai-api-key", "sk-123").unwrap();
+        assert_eq!(s.secret("ai-api-key"), "sk-123");
+        s.set_setting("ai_model", "gpt-x").unwrap();
+        // 库里任何表都不应出现密钥
+        let dump: String = s.db.query_row("select group_concat(k || '=' || v) from settings", [], |r| r.get(0)).unwrap();
+        assert!(!dump.contains("sk-123"));
+        s.set_secret("ai-api-key", "").unwrap(); // 置空 = 删除
+        assert_eq!(s.secret("ai-api-key"), "");
     }
 
     #[test]

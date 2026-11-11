@@ -36,6 +36,7 @@ pub enum Event {
     Sort { tab: u64, col: usize, dir: u8 },
     BatchDone { tab: u64, result: Result<usize, String> },
     TableDefs { token: u64, result: Result<Vec<sqlkit::diff::TableDef>, String> },
+    Ai(Result<String, String>),
     Dump { file: Option<std::path::PathBuf>, result: Result<drivers::dump::DumpStats, String> },
 }
 

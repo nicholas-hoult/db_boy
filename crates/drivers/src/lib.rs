@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod clickhouse_drv;
 pub mod dump;
 pub mod mysql_drv;

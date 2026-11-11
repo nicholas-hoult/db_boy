@@ -159,8 +159,20 @@ struct CsvImport {
     create: bool,
 }
 
+struct AiState {
+    conn: Option<String>,
+    prompt: Entity<InputState>,
+    endpoint: Entity<InputState>,
+    model: Entity<InputState>,
+    key: Entity<InputState>,
+    show_cfg: bool,
+    busy: bool,
+    error: Option<String>,
+}
+
 enum Modal {
     None,
+    Ai(Box<AiState>),
     Transfer { to: Option<String> },
     Er(Box<ErState>),
     Diff(Box<DiffState>),
@@ -372,6 +384,21 @@ impl Shell {
                 },
                 Event::Sort { tab, col, dir } => self.on_sort(tab, col, dir, cx),
                 Event::TableDefs { token, result } => self.on_defs(token, result, cx),
+                Event::Ai(r) => {
+                    let conn = if let Modal::Ai(a) = &self.modal { a.conn.clone() } else { None };
+                    match r {
+                        Ok(text) => {
+                            self.pending_tabs.push((conn, sqlkit::ai::extract_sql(&text), "AI".into()));
+                            self.modal = Modal::None;
+                        }
+                        Err(e) => {
+                            if let Modal::Ai(a) = &mut self.modal {
+                                a.busy = false;
+                                a.error = Some(e);
+                            }
+                        }
+                    }
+                }
                 Event::Dump { file, result } => match result {
                     Ok(st) => match file {
                         Some(p) => {
@@ -1412,6 +1439,8 @@ impl Shell {
     fn render_tabs(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         h_flex()
+            .id("tab-bar")
+            .overflow_x_scroll()
             .h(px(38.))
             .px_2()
             .gap_1()
@@ -1424,6 +1453,7 @@ impl Shell {
                 let color = t.conn.as_ref().and_then(|c| self.connections.iter().find(|x| x.id == *c)).map(|c| c.color);
                 h_flex()
                     .id(("tab", i))
+                    .flex_shrink_0()
                     .h(px(34.))
                     .px_3()
                     .gap_2()
@@ -2033,6 +2063,99 @@ impl Shell {
     }
 }
 
+// ---------- AI 生成 SQL ----------
+impl Shell {
+    fn open_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let l = self.lang;
+        let conn = self.tab_conn(self.active);
+        let prompt = cx.new(|cx| InputState::new(window, cx).placeholder(tr(l, "ai.prompt")));
+        let endpoint = cx.new(|cx| InputState::new(window, cx).default_value(self.store.setting("ai_endpoint").unwrap_or_else(|| "https://api.openai.com/v1".into())));
+        let model = cx.new(|cx| InputState::new(window, cx).default_value(self.store.setting("ai_model").unwrap_or_else(|| "gpt-4o-mini".into())));
+        let key = cx.new(|cx| InputState::new(window, cx).masked(true).default_value(self.store.secret("ai-api-key")));
+        cx.subscribe_in(&prompt, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.run_ai(cx);
+            }
+        })
+        .detach();
+        let h = prompt.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| h.focus(window, cx));
+        let show_cfg = self.store.secret("ai-api-key").is_empty() && self.store.setting("ai_endpoint").is_none();
+        self.modal = Modal::Ai(Box::new(AiState { conn, prompt, endpoint, model, key, show_cfg, busy: false, error: conn_missing(&self.tab_conn(self.active), l) }));
+        cx.notify();
+    }
+
+    fn run_ai(&mut self, cx: &mut Context<Self>) {
+        let Modal::Ai(a) = &mut self.modal else { return };
+        if a.busy {
+            return;
+        }
+        let question = a.prompt.read(cx).value().to_string();
+        if question.trim().is_empty() {
+            return;
+        }
+        let (endpoint, model, key) = (a.endpoint.read(cx).value().to_string(), a.model.read(cx).value().to_string(), a.key.read(cx).value().to_string());
+        let conn = a.conn.clone();
+        a.busy = true;
+        a.error = None;
+        let _ = self.store.set_setting("ai_endpoint", &endpoint);
+        let _ = self.store.set_setting("ai_model", &model);
+        let _ = self.store.set_secret("ai-api-key", &key);
+        // 表结构：当前标签连接里已读取的表与列
+        let (schema, dialect, readonly) = {
+            let cfg = conn.as_ref().and_then(|c| self.connections.iter().find(|x| x.id == *c));
+            let cat = self.tabs.get(self.active).map(|t| t.catalog.borrow().clone()).unwrap_or_default();
+            let schema: Vec<(String, Vec<String>)> = cat.tables.iter().map(|t| (t.clone(), cat.columns.get(&t.to_lowercase()).cloned().unwrap_or_default())).collect();
+            (schema, cfg.map(|c| c.engine.dialect()).unwrap_or(sqlkit::Dialect::Postgres), cfg.is_some_and(|c| c.access == AccessMode::ReadOnly))
+        };
+        let body = sqlkit::ai::request_body(&model, sqlkit::ai::build_messages(dialect, &schema, &question, readonly));
+        let tx = self.events_tx.clone();
+        std::thread::spawn(move || {
+            let r = drivers::ai::chat(&endpoint, &key, &body).and_then(|text| sqlkit::ai::parse_response(&text));
+            let _ = tx.send(Event::Ai(r));
+        });
+        cx.notify();
+    }
+
+    fn render_ai(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Modal::Ai(a) = &self.modal else { return None };
+        let theme = cx.theme().clone();
+        let (prompt, endpoint, model, key, show_cfg, busy, error) = (a.prompt.clone(), a.endpoint.clone(), a.model.clone(), a.key.clone(), a.show_cfg, a.busy, a.error.clone());
+        let body = v_flex()
+            .p_5()
+            .gap_3()
+            .child(h_flex().gap_2().items_center().child(Icon::new(IconName::Sparkles).size_5().text_color(theme.primary)).child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.t("ai.title"))))
+            .child(Input::new(&prompt))
+            .child(div().text_xs().text_color(theme.muted_foreground).child(self.t("ai.note")))
+            .when_some(error, |d, e| d.child(div().text_sm().text_color(theme.danger).child(e)))
+            .child({
+                let b = Button::new("ai-cfg").ghost().small().icon(if show_cfg { IconName::ChevronDown } else { IconName::ChevronRight }).label(self.t("ai.config"));
+                b.on_click(cx.listener(|this, _, _, cx| {
+                    if let Modal::Ai(a) = &mut this.modal {
+                        a.show_cfg = !a.show_cfg;
+                    }
+                    cx.notify();
+                }))
+            })
+            .when(show_cfg, |d| d.child(self.field("ai.endpoint", &endpoint, cx)).child(h_flex().gap_3().child(self.field("ai.model", &model, cx))).child(self.field("ai.key", &key, cx)))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(Button::new("ai-cancel").ghost().small().label(self.t("conn.cancel")).on_click(cx.listener(|this, _, _, cx| {
+                        this.modal = Modal::None;
+                        cx.notify();
+                    })))
+                    .child(Button::new("ai-go").primary().small().icon(IconName::WandSparkles).label(if busy { self.t("ai.busy") } else { self.t("ai.generate") }).disabled(busy).on_click(cx.listener(|this, _, _, cx| this.run_ai(cx)))),
+            );
+        Some(self.overlay(cx, 640., body).into_any_element())
+    }
+}
+
+fn conn_missing(conn: &Option<String>, l: Lang) -> Option<String> {
+    if conn.is_none() { Some(tr(l, "ai.need_conn").to_string()) } else { None }
+}
+
 // ---------- 整库导出 / 传输 ----------
 impl Shell {
     fn dump_to_file(&mut self, cx: &mut Context<Self>) {
@@ -2231,6 +2354,7 @@ enum PItem {
     DumpFile,
     Transfer,
     EditKeymap,
+    Ai,
 }
 
 impl Shell {
@@ -2258,6 +2382,7 @@ impl Shell {
             (IconName::FileCode, t("editor.open_sql"), PItem::OpenSql),
             (IconName::FileUp, t("import.csv"), PItem::ImportCsv),
             (IconName::Import, t("import.dbeaver"), PItem::ImportDbeaver),
+            (IconName::Sparkles, t("ai.title"), PItem::Ai),
             (IconName::Keyboard, t("keymap.edit"), PItem::EditKeymap),
             (IconName::Network, t("er.title"), PItem::Er),
             (IconName::DatabaseBackup, t("dump.file"), PItem::DumpFile),
@@ -2324,6 +2449,7 @@ impl Shell {
             PItem::ImportCsv => self.pick_file(FilePurpose::ImportCsv, cx),
             PItem::ImportDbeaver => self.import_dbeaver_default(cx),
             PItem::Er => self.open_er(cx),
+            PItem::Ai => self.open_ai(window, cx),
             PItem::EditKeymap => {
                 let p = keymap_path();
                 if !p.exists() {
@@ -2400,6 +2526,7 @@ impl Shell {
         match &self.modal {
             Modal::None => None,
             Modal::Er(_) => self.render_er(cx),
+            Modal::Ai(_) => self.render_ai(cx),
             Modal::Transfer { .. } => self.render_transfer(cx),
             Modal::Diff(_) => self.render_diff(cx),
             Modal::Conn(f) => {

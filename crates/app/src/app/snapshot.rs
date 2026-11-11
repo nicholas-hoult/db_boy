@@ -247,6 +247,52 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
         wait(1500, cx).await;
         shot("21-transferred", cx);
 
+        // 2g. AI：本地假模型服务，走完整流程（提示词里应含当前库的表结构）
+        let (port, srv) = {
+            use std::io::{Read, Write};
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let h = std::thread::spawn(move || {
+                let (mut st, _) = l.accept().unwrap();
+                let (mut buf, mut got) = (vec![0u8; 65536], String::new());
+                loop {
+                    let n = st.read(&mut buf).unwrap();
+                    got.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if let Some(p) = got.find("\r\n\r\n") {
+                        let len: usize = got[..p].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
+                        if got.len() >= p + 4 + len {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let reply = r#"{"choices":[{"message":{"role":"assistant","content":"好的，下面是查询：\n```sql\nSELECT status, COUNT(*) AS n, ROUND(SUM(amount), 2) AS total\nFROM orders\nWHERE amount > 500\nGROUP BY status\nORDER BY total DESC;\n```\n"}}]}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+                st.write_all(resp.as_bytes()).unwrap();
+                got
+            });
+            (port, h)
+        };
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                s.new_tab(Some("demo".into()), "", w, cx);
+                s.open_ai(w, cx);
+                if let Modal::Ai(a) = &s.modal {
+                    a.endpoint.update(cx, |e, cx| e.set_value(format!("http://127.0.0.1:{port}/v1"), w, cx));
+                    a.prompt.update(cx, |e, cx| e.set_value("各状态的订单数量和金额合计，只看金额大于 500 的", w, cx));
+                }
+            })
+        });
+        wait(500, cx).await;
+        shot("22-ai-modal", cx);
+        let _ = shell.update(cx, |s, cx| s.run_ai(cx));
+        wait(1500, cx).await;
+        shot("23-ai-result", cx);
+        let request = srv.join().unwrap();
+        eprintln!("AI 请求包含表结构：{}", request.contains("orders(") && request.contains("customers("));
+
         // 3. 弹层
         let _ = cx.update_window(window, |_, w, cx| shell.update(cx, |s, cx| s.open_conn_form(None, w, cx)));
         wait(500, cx).await;

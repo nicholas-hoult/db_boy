@@ -11,6 +11,7 @@ Rust + GPUI 原生数据库管理器。目标：启动快、内存低、百万�
 - **结果网格**：流式 + 虚拟滚动（上限 100 万行）；点表头排序、过滤栏（都下推给数据库）；右侧行详情；复制；**单表结果可直接改值——先预览 UPDATE 再确认**
 - **数据迁移**：导出 CSV/TSV/JSON/Markdown/INSERT；导入 CSV/TSV（自动推断类型、可自动建表）；整库导出 SQL；复制整库到另一个连接
 - **命令行与 AI 接入**：`dbboy query` 与 `dbboy mcp`（MCP stdio 服务，默认只读；权限 = 服务器模式与连接模式中更严的一个）
+- **AI**：自然语言生成 SQL（OpenAI 兼容接口，含 Ollama 等本地模型；生成的 SQL 只进新标签页，不自动执行）
 - **体验**：命令面板（`⌘K`）；快捷键可在 `keymap.json` 重绑；6 套主题（db_boy 深/浅、Dracula、Tokyo Night、Gruvbox、Catppuccin）；简体中文 / English / 繁體中文 / 日本語 / Español
 
 路线图、对标与已知缺口见私有仓库 `docs/`。

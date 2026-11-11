@@ -4,6 +4,16 @@
 macro_rules! t { ($($k:literal => $v:literal),* $(,)?) => { &[$(($k, $v)),*] }; }
 
 pub const EN: &[(&str, &str)] = t! {
+    "ai.title" => "AI → SQL",
+    "ai.prompt" => "Describe the query you want, e.g. total order amount per country last month",
+    "ai.generate" => "Generate",
+    "ai.config" => "API settings",
+    "ai.endpoint" => "Endpoint (OpenAI-compatible)",
+    "ai.model" => "Model",
+    "ai.key" => "API key (stored in the system keychain; leave empty for local models)",
+    "ai.busy" => "Thinking…",
+    "ai.note" => "The generated SQL is placed in a new tab. It is never run automatically.",
+    "ai.need_conn" => "Connect to a database first so the AI can see its tables.",
     "keymap.edit" => "Edit keyboard shortcuts",
     "keymap.error" => "keymap.json: {0} (defaults restored)",
     "dump.file" => "Export database as SQL",
@@ -141,6 +151,16 @@ pub const EN: &[(&str, &str)] = t! {
 };
 
 pub const ZH_CN: &[(&str, &str)] = t! {
+    "ai.title" => "AI 生成 SQL",
+    "ai.prompt" => "描述你想查什么，例如：上个月每个国家的订单总额",
+    "ai.generate" => "生成",
+    "ai.config" => "API 设置",
+    "ai.endpoint" => "接口地址（OpenAI 兼容）",
+    "ai.model" => "模型",
+    "ai.key" => "API Key（存系统钥匙串；本地模型可留空）",
+    "ai.busy" => "思考中…",
+    "ai.note" => "生成的 SQL 会放进新标签页，不会自动执行。",
+    "ai.need_conn" => "请先连接数据库，这样 AI 才能看到表结构。",
     "keymap.edit" => "编辑快捷键",
     "keymap.error" => "keymap.json：{0}（已恢复默认）",
     "dump.file" => "导出整个库为 SQL",
@@ -278,6 +298,16 @@ pub const ZH_CN: &[(&str, &str)] = t! {
 };
 
 pub const ZH_TW: &[(&str, &str)] = t! {
+    "ai.title" => "AI 產生 SQL",
+    "ai.prompt" => "描述你想查什麼，例如：上個月每個國家的訂單總額",
+    "ai.generate" => "產生",
+    "ai.config" => "API 設定",
+    "ai.endpoint" => "介面位址（相容 OpenAI）",
+    "ai.model" => "模型",
+    "ai.key" => "API Key（存於系統鑰匙圈；本機模型可留空）",
+    "ai.busy" => "思考中…",
+    "ai.note" => "產生的 SQL 會放進新分頁，不會自動執行。",
+    "ai.need_conn" => "請先連線資料庫，AI 才能看到資料表結構。",
     "keymap.edit" => "編輯快速鍵",
     "keymap.error" => "keymap.json：{0}（已恢復預設）",
     "dump.file" => "匯出整個資料庫為 SQL",
@@ -415,6 +445,16 @@ pub const ZH_TW: &[(&str, &str)] = t! {
 };
 
 pub const JA: &[(&str, &str)] = t! {
+    "ai.title" => "AI で SQL を生成",
+    "ai.prompt" => "欲しいクエリを説明してください（例：先月の国別の注文合計）",
+    "ai.generate" => "生成",
+    "ai.config" => "API 設定",
+    "ai.endpoint" => "エンドポイント（OpenAI 互換）",
+    "ai.model" => "モデル",
+    "ai.key" => "API キー（システムのキーチェーンに保存。ローカルモデルなら空でも可）",
+    "ai.busy" => "考え中…",
+    "ai.note" => "生成された SQL は新しいタブに入り、自動では実行されません。",
+    "ai.need_conn" => "先にデータベースへ接続してください。AI がテーブル構造を参照します。",
     "keymap.edit" => "ショートカットを編集",
     "keymap.error" => "keymap.json：{0}（既定値に戻しました）",
     "dump.file" => "データベース全体を SQL でエクスポート",
@@ -552,6 +592,16 @@ pub const JA: &[(&str, &str)] = t! {
 };
 
 pub const ES: &[(&str, &str)] = t! {
+    "ai.title" => "IA → SQL",
+    "ai.prompt" => "Describe la consulta que quieres, p. ej. importe total de pedidos por país el mes pasado",
+    "ai.generate" => "Generar",
+    "ai.config" => "Ajustes de la API",
+    "ai.endpoint" => "Endpoint (compatible con OpenAI)",
+    "ai.model" => "Modelo",
+    "ai.key" => "Clave API (se guarda en el llavero; vacía para modelos locales)",
+    "ai.busy" => "Pensando…",
+    "ai.note" => "El SQL generado se coloca en una pestaña nueva y nunca se ejecuta automáticamente.",
+    "ai.need_conn" => "Conéctate primero a una base de datos para que la IA vea sus tablas.",
     "keymap.edit" => "Editar atajos de teclado",
     "keymap.error" => "keymap.json: {0} (se restauraron los valores por defecto)",
     "dump.file" => "Exportar la base de datos como SQL",

@@ -1,5 +1,6 @@
 //! 纯函数 SQL 工具，无 IO、无 UI 依赖，全部可单测（#1 TRD §3）。
 
+pub mod ai;
 pub mod classify;
 pub mod complete;
 pub mod csvimport;
