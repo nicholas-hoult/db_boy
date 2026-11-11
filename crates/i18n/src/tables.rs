@@ -4,6 +4,8 @@
 macro_rules! t { ($($k:literal => $v:literal),* $(,)?) => { &[$(($k, $v)),*] }; }
 
 pub const EN: &[(&str, &str)] = t! {
+    "keymap.edit" => "Edit keyboard shortcuts",
+    "keymap.error" => "keymap.json: {0} (defaults restored)",
     "dump.file" => "Export database as SQL",
     "dump.transfer" => "Copy database to another connection…",
     "transfer.title" => "Copy database",
@@ -139,6 +141,8 @@ pub const EN: &[(&str, &str)] = t! {
 };
 
 pub const ZH_CN: &[(&str, &str)] = t! {
+    "keymap.edit" => "编辑快捷键",
+    "keymap.error" => "keymap.json：{0}（已恢复默认）",
     "dump.file" => "导出整个库为 SQL",
     "dump.transfer" => "复制整个库到另一个连接…",
     "transfer.title" => "复制整个库",
@@ -274,6 +278,8 @@ pub const ZH_CN: &[(&str, &str)] = t! {
 };
 
 pub const ZH_TW: &[(&str, &str)] = t! {
+    "keymap.edit" => "編輯快速鍵",
+    "keymap.error" => "keymap.json：{0}（已恢復預設）",
     "dump.file" => "匯出整個資料庫為 SQL",
     "dump.transfer" => "複製整個資料庫到另一個連線…",
     "transfer.title" => "複製整個資料庫",
@@ -409,6 +415,8 @@ pub const ZH_TW: &[(&str, &str)] = t! {
 };
 
 pub const JA: &[(&str, &str)] = t! {
+    "keymap.edit" => "ショートカットを編集",
+    "keymap.error" => "keymap.json：{0}（既定値に戻しました）",
     "dump.file" => "データベース全体を SQL でエクスポート",
     "dump.transfer" => "データベース全体を別の接続へコピー…",
     "transfer.title" => "データベースをコピー",
@@ -544,6 +552,8 @@ pub const JA: &[(&str, &str)] = t! {
 };
 
 pub const ES: &[(&str, &str)] = t! {
+    "keymap.edit" => "Editar atajos de teclado",
+    "keymap.error" => "keymap.json: {0} (se restauraron los valores por defecto)",
     "dump.file" => "Exportar la base de datos como SQL",
     "dump.transfer" => "Copiar la base de datos a otra conexión…",
     "transfer.title" => "Copiar base de datos",

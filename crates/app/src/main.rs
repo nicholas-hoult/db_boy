@@ -15,13 +15,13 @@ fn main() {
     gpui_kit::application().with_assets(AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         theme::load_fonts(cx);
-        app::bind_keys(cx);
+        let keymap_error = app::bind_keys(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(size(px(1360.), px(860.)), cx)),
             titlebar: Some(TitlebarOptions { title: Some("db_boy".into()), ..Default::default() }),
             ..Default::default()
         };
-        let (window, shell) = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| app::Shell::new(window, cx))).expect("无法打开窗口");
+        let (window, shell) = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| app::Shell::new(window, cx, keymap_error.clone()))).expect("无法打开窗口");
         cx.activate(true);
         #[cfg(feature = "snapshot")]
         if let Some(dir) = snapshot_dir.clone() {

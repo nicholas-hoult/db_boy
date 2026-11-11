@@ -28,16 +28,33 @@ pub use snapshot::run as snapshot_run;
 
 actions!(db_boy, [RunQuery, RunAll, StopQuery, NewTab, CloseTab, OpenPalette, CloseModal]);
 
-pub fn bind_keys(cx: &mut gpui_kit::App) {
-    cx.bind_keys([
-        KeyBinding::new("cmd-enter", RunQuery, None),
-        KeyBinding::new("cmd-shift-enter", RunAll, None),
-        KeyBinding::new("cmd-.", StopQuery, None),
-        KeyBinding::new("cmd-t", NewTab, None),
-        KeyBinding::new("cmd-w", CloseTab, None),
-        KeyBinding::new("cmd-k", OpenPalette, None),
-        KeyBinding::new("escape", CloseModal, None),
-    ]);
+pub fn keymap_path() -> std::path::PathBuf {
+    store::data_dir().join("keymap.json")
+}
+
+/// 读 keymap.json 绑定快捷键；文件有错就回退默认并返回错误文字（由界面提示）。
+pub fn bind_keys(cx: &mut gpui_kit::App) -> Option<String> {
+    let (map, err) = match std::fs::read_to_string(keymap_path()).map_err(|e| e.to_string()).or_else(|e| if e.contains("No such file") { Ok(String::new()) } else { Err(e) }).and_then(|t| store::keymap::resolve(&t)) {
+        Ok(m) => (m, None),
+        Err(e) => (store::keymap::resolve("").unwrap_or_default(), Some(e)),
+    };
+    let mut binds = vec![];
+    for (action, key) in &map {
+        // KeyBinding 需要 'static 的键位串；只在启动时绑定一次，几个字符串，泄漏无妨
+        let k: &'static str = Box::leak(key.clone().into_boxed_str());
+        match action.as_str() {
+            "RunQuery" => binds.push(KeyBinding::new(k, RunQuery, None)),
+            "RunAll" => binds.push(KeyBinding::new(k, RunAll, None)),
+            "StopQuery" => binds.push(KeyBinding::new(k, StopQuery, None)),
+            "NewTab" => binds.push(KeyBinding::new(k, NewTab, None)),
+            "CloseTab" => binds.push(KeyBinding::new(k, CloseTab, None)),
+            "OpenPalette" => binds.push(KeyBinding::new(k, OpenPalette, None)),
+            "CloseModal" => binds.push(KeyBinding::new(k, CloseModal, None)),
+            _ => {}
+        }
+    }
+    cx.bind_keys(binds);
+    err
 }
 
 const ROW_LIMIT: usize = 1_000_000;
@@ -225,7 +242,7 @@ fn now_ms() -> i64 {
 }
 
 impl Shell {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, keymap_error: Option<String>) -> Self {
         let dir = store::data_dir();
         let store = Store::open(dir.join("db_boy.db").to_str().unwrap_or(":memory:"), Box::new(Keychain)).unwrap_or_else(|_| Store::open(":memory:", Box::new(store::MemorySecrets::default())).unwrap());
         let lang = store
@@ -293,6 +310,10 @@ impl Shell {
             _poll: poll,
         };
         app.new_tab(None, "", window, cx);
+        if let Some(e) = keymap_error {
+            app.toast = Some(trf(lang, "keymap.error", &[&e]));
+            app.toast_ok = false;
+        }
         app
     }
 
@@ -2209,6 +2230,7 @@ enum PItem {
     Explain,
     DumpFile,
     Transfer,
+    EditKeymap,
 }
 
 impl Shell {
@@ -2236,6 +2258,7 @@ impl Shell {
             (IconName::FileCode, t("editor.open_sql"), PItem::OpenSql),
             (IconName::FileUp, t("import.csv"), PItem::ImportCsv),
             (IconName::Import, t("import.dbeaver"), PItem::ImportDbeaver),
+            (IconName::Keyboard, t("keymap.edit"), PItem::EditKeymap),
             (IconName::Network, t("er.title"), PItem::Er),
             (IconName::DatabaseBackup, t("dump.file"), PItem::DumpFile),
             (IconName::DatabaseArrowDown, t("dump.transfer"), PItem::Transfer),
@@ -2301,6 +2324,13 @@ impl Shell {
             PItem::ImportCsv => self.pick_file(FilePurpose::ImportCsv, cx),
             PItem::ImportDbeaver => self.import_dbeaver_default(cx),
             PItem::Er => self.open_er(cx),
+            PItem::EditKeymap => {
+                let p = keymap_path();
+                if !p.exists() {
+                    let _ = std::fs::write(&p, store::keymap::template());
+                }
+                let _ = std::process::Command::new("open").arg(&p).spawn();
+            }
             PItem::DumpFile => self.dump_to_file(cx),
             PItem::Transfer => self.modal = Modal::Transfer { to: None },
             PItem::Diff => self.open_diff(cx),
