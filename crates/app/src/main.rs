@@ -2,16 +2,18 @@
 
 mod app;
 mod grid;
+mod theme;
 mod worker;
 
-use gpui_kit::assets::Assets;
+use gpui_kit::assets::AllAssets;
 use gpui_kit::*;
 
 fn main() {
     #[cfg(feature = "snapshot")]
     let snapshot_dir = std::env::args().skip_while(|a| a != "--snapshot").nth(1).map(std::path::PathBuf::from);
-    gpui_kit::application().with_assets(Assets).run(move |cx| {
+    gpui_kit::application().with_assets(AllAssets).run(move |cx| {
         gpui_kit::init(cx);
+        theme::load_fonts(cx);
         app::bind_keys(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(size(px(1360.), px(860.)), cx)),

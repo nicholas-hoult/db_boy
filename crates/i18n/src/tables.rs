@@ -4,6 +4,11 @@
 macro_rules! t { ($($k:literal => $v:literal),* $(,)?) => { &[$(($k, $v)),*] }; }
 
 pub const EN: &[(&str, &str)] = t! {
+    "export.file" => "Export as {0}",
+    "export.copy" => "Copy as {0}",
+    "export.done" => "Saved: {0}",
+    "export.empty" => "Nothing to export",
+    "editor.run_all" => "Run all",
     "app.name" => "db_boy",
     "sidebar.connections" => "Connections",
     "sidebar.new" => "New connection",
@@ -76,6 +81,11 @@ pub const EN: &[(&str, &str)] = t! {
 };
 
 pub const ZH_CN: &[(&str, &str)] = t! {
+    "export.file" => "导出为 {0}",
+    "export.copy" => "复制为 {0}",
+    "export.done" => "已保存：{0}",
+    "export.empty" => "没有可导出的结果",
+    "editor.run_all" => "执行全部",
     "app.name" => "db_boy",
     "sidebar.connections" => "连接",
     "sidebar.new" => "新建连接",
@@ -148,6 +158,11 @@ pub const ZH_CN: &[(&str, &str)] = t! {
 };
 
 pub const ZH_TW: &[(&str, &str)] = t! {
+    "export.file" => "匯出為 {0}",
+    "export.copy" => "複製為 {0}",
+    "export.done" => "已儲存：{0}",
+    "export.empty" => "沒有可匯出的結果",
+    "editor.run_all" => "執行全部",
     "app.name" => "db_boy",
     "sidebar.connections" => "連線",
     "sidebar.new" => "新增連線",
@@ -220,6 +235,11 @@ pub const ZH_TW: &[(&str, &str)] = t! {
 };
 
 pub const JA: &[(&str, &str)] = t! {
+    "export.file" => "{0} でエクスポート",
+    "export.copy" => "{0} としてコピー",
+    "export.done" => "保存しました：{0}",
+    "export.empty" => "エクスポートする結果がありません",
+    "editor.run_all" => "すべて実行",
     "app.name" => "db_boy",
     "sidebar.connections" => "接続",
     "sidebar.new" => "新しい接続",
@@ -292,6 +312,11 @@ pub const JA: &[(&str, &str)] = t! {
 };
 
 pub const ES: &[(&str, &str)] = t! {
+    "export.file" => "Exportar como {0}",
+    "export.copy" => "Copiar como {0}",
+    "export.done" => "Guardado: {0}",
+    "export.empty" => "Nada que exportar",
+    "editor.run_all" => "Ejecutar todo",
     "app.name" => "db_boy",
     "sidebar.connections" => "Conexiones",
     "sidebar.new" => "Nueva conexión",

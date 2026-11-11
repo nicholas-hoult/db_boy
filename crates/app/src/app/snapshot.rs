@@ -42,7 +42,8 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
         };
         let wait = |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms));
 
-        // 0. 空状态
+        // 0. 空状态（每次从深色 + 简中开始，不受上次运行存下的设置影响）
+        let _ = cx.update_window(window, |_, w, cx| shell.update(cx, |s, cx| s.set_dark(true, w, cx)));
         let _ = shell.update(cx, |s, cx| {
             s.set_lang(Lang::ZhCn, cx);
             cx.notify();
@@ -59,6 +60,7 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
             p.host = "db.internal".into();
             p.color = 0xF0616D;
             p.access = AccessMode::ReadOnly;
+            s.connections.retain(|x| x.id != "demo" && x.id != "prod");
             for c in [c, p] {
                 let _ = s.store.save_connection(&c);
                 s.connections.push(c);
@@ -92,15 +94,19 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
         wait(400, cx).await;
         shot("06-settings", cx);
 
-        // 4. 浅色 + 日文
+        // 4. 关弹窗 → 浅色 + 日文（分两步，保证每步都已重绘）
+        let _ = shell.update(cx, |s, cx| {
+            s.modal = Modal::None;
+            cx.notify();
+        });
+        wait(800, cx).await;
         let _ = cx.update_window(window, |_, w, cx| {
             shell.update(cx, |s, cx| {
-                s.modal = Modal::None;
                 s.set_dark(false, w, cx);
                 s.set_lang(Lang::Ja, cx);
             })
         });
-        wait(600, cx).await;
+        wait(1500, cx).await;
         shot("07-light-ja", cx);
 
         let _ = cx.update(|cx| cx.quit());

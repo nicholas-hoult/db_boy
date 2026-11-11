@@ -4,6 +4,7 @@
 pub mod buffer;
 pub mod config;
 pub mod driver;
+pub mod export;
 pub mod schema;
 pub mod value;
 

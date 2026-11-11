@@ -1,0 +1,6 @@
+[package]
+name = "palette"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "db_boy 配色令牌与对比度校验（纯数据，无 UI 依赖）"

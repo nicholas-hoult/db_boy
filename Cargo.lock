@@ -1242,6 +1242,7 @@ dependencies = [
  "gpui-pre-platform",
  "i18n",
  "image",
+ "palette",
  "sqlkit",
  "store",
 ]
@@ -4786,6 +4787,10 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
 ]
+
+[[package]]
+name = "palette"
+version = "0.1.0"
 
 [[package]]
 name = "parking"

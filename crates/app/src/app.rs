@@ -14,6 +14,7 @@ use gpui_kit::component::{
 use gpui_kit::assets::IconName;
 use gpui_kit::{prelude::FluentBuilder, *};
 use i18n::{Lang, tr, trf};
+use core_db::export::Format;
 use sqlkit::classify::{Kind, classify};
 use store::{HistoryItem, Keychain, Store};
 
@@ -155,7 +156,8 @@ impl Shell {
             .and_then(|c| Lang::from_code(&c))
             .unwrap_or_else(|| Lang::detect(&std::env::var("LANG").unwrap_or_default()));
         let dark = store.setting("theme").map(|t| t != "light").unwrap_or(true);
-        Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, Some(window), cx);
+        let _ = &window;
+        crate::theme::apply(cx, dark);
         let connections = store.list_connections().unwrap_or_default();
         let (events_tx, events_rx) = channel();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr(lang, "sidebar.search")));
@@ -278,7 +280,12 @@ impl Shell {
     fn append_rows(&mut self, tab: u64, rows: Vec<Vec<core_db::Value>>, cx: &mut Context<Self>) {
         if let Some(t) = self.tabs.iter().find(|t| t.id == tab) {
             t.table.update(cx, |table, cx| {
+                let first = table.delegate().buffer.is_empty();
                 table.delegate_mut().buffer.push_rows(rows);
+                if first {
+                    table.delegate_mut().fit_from_sample();
+                    table.refresh_header_layout(cx);
+                }
                 table.refresh(cx);
             });
         }
@@ -463,7 +470,7 @@ impl Shell {
         let empty = tr(lang, "result.empty");
         let table = cx.new(|cx| TableState::new(GridDelegate::new(ROW_LIMIT, empty.into()), window, cx).col_resizable(true).sortable(false).cell_selectable(true).row_header(true));
         let n = self.tabs.len() + 1;
-        self.tabs.push(Tab { id, title: format!("{} {n}", tr(lang, "editor.new_tab")), conn, editor, table, running: false, queue: VecDeque::new(), summary: None, affected: None, error: None, cancelled: false });
+        self.tabs.push(Tab { id, title: n.to_string(), conn, editor, table, running: false, queue: VecDeque::new(), summary: None, affected: None, error: None, cancelled: false });
         self.active = self.tabs.len() - 1;
         cx.notify();
     }
@@ -587,7 +594,8 @@ impl Shell {
     fn set_dark(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.dark = dark;
         let _ = self.store.set_setting("theme", if dark { "dark" } else { "light" });
-        Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, Some(window), cx);
+        let _ = &window;
+        crate::theme::apply(cx, dark);
         cx.notify();
     }
 }
@@ -705,21 +713,52 @@ impl Shell {
                     .pb_2()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(self.t("sidebar.connections")))
+                    .child(h_flex().flex_1().gap_1p5().items_baseline().child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child(self.t("sidebar.connections"))).child(div().text_xs().font_family(crate::theme::MONO).text_color(theme.muted_foreground.opacity(0.7)).child(self.connections.len().to_string())))
                     .child(Button::new("new-conn").icon(IconName::Plus).ghost().small().tooltip(self.t("sidebar.new")).on_click(cx.listener(|this, _, w, cx| this.open_conn_form(None, w, cx)))),
             )
             .child(div().px_3().pb_2().child(Input::new(&self.search).prefix(Icon::new(IconName::Search).small()).cleanable(true)))
             .child(if empty {
                 v_flex()
                     .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .px_6()
-                    .child(Icon::new(IconName::Database).size_8().text_color(theme.muted_foreground))
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(self.t("sidebar.empty")))
-                    .child(div().text_xs().text_color(theme.muted_foreground).text_center().child(self.t("sidebar.empty_hint")))
-                    .child(Button::new("new-conn-empty").primary().small().icon(IconName::Plus).label(self.t("sidebar.new")).on_click(cx.listener(|this, _, w, cx| this.open_conn_form(None, w, cx))))
+                    .px_4()
+                    .pt_6()
+                    .gap_1()
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(self.t("sidebar.empty")))
+                    .child(div().pb_3().text_xs().text_color(theme.muted_foreground).child(self.t("sidebar.empty_hint")))
+                    .child(
+                        h_flex()
+                            .id("empty-new")
+                            .h(px(32.))
+                            .px_2()
+                            .gap_2()
+                            .items_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .bg(theme.primary)
+                            .text_color(theme.primary_foreground)
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(Icon::new(IconName::Plus).size_4())
+                            .child(self.t("sidebar.new"))
+                            .on_click(cx.listener(|this, _, w, cx| this.open_conn_form(None, w, cx))),
+                    )
+                    .child(
+                        h_flex()
+                            .id("empty-palette")
+                            .h(px(32.))
+                            .px_2()
+                            .gap_2()
+                            .items_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .hover(|s| s.bg(theme.sidebar_accent))
+                            .child(Icon::new(IconName::Command).size_4())
+                            .child(div().flex_1().child(self.t("palette.placeholder")))
+                            .child(div().text_xs().child("⌘K"))
+                            .on_click(cx.listener(|this, _, w, cx| this.open_palette(w, cx))),
+                    )
                     .into_any_element()
             } else {
                 uniform_list(
@@ -798,17 +837,18 @@ impl Shell {
                 let color = t.conn.as_ref().and_then(|c| self.connections.iter().find(|x| x.id == *c)).map(|c| c.color);
                 h_flex()
                     .id(("tab", i))
-                    .h(px(30.))
-                    .px_2p5()
+                    .h(px(34.))
+                    .px_3()
                     .gap_2()
                     .items_center()
-                    .rounded_t_md()
                     .cursor_pointer()
                     .text_sm()
-                    .when(active, |d| d.bg(theme.background).border_1().border_b_0().border_color(theme.border).font_weight(FontWeight::MEDIUM))
-                    .when(!active, |d| d.text_color(theme.muted_foreground).hover(|s| s.bg(theme.muted.opacity(0.5))))
+                    .border_t_2()
+                    .border_color(gpui_kit::transparent_black())
+                    .when(active, |d| d.bg(theme.background).border_color(theme.primary).text_color(theme.foreground).font_weight(FontWeight::MEDIUM))
+                    .when(!active, |d| d.text_color(theme.muted_foreground).hover(|s| s.bg(theme.sidebar_accent)))
                     .child(div().size(px(6.)).rounded_full().bg(color.map(|c| Hsla::from(rgb(c))).unwrap_or(theme.muted_foreground.opacity(0.3))))
-                    .child(t.title.clone())
+                    .child(format!("{} {}", self.t("editor.new_tab"), t.title))
                     .when(t.running, |d| d.child(Icon::new(IconName::LoaderCircle).size_3p5()))
                     .child(Button::new(("tabx", i)).icon(IconName::X).ghost().xsmall().on_click(cx.listener(move |this, _, w, cx| this.close_tab(i, w, cx))))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -887,14 +927,14 @@ impl Shell {
             })))
     }
 
-    fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_main(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let tab = self.tabs.get(self.active);
         let (editor, table, err, running) = match tab {
             Some(t) => (Some(t.editor.clone()), Some(t.table.clone()), t.error.clone(), t.running),
             None => (None, None, None, false),
         };
-        let _ = (window, running);
+        let _ = running;
         v_flex()
             .flex_1()
             .min_w_0()
@@ -915,6 +955,24 @@ impl Shell {
                             .child(h_flex().gap_2().items_center().text_color(theme.danger).child(Icon::new(IconName::CircleAlert).size_4()).child(div().font_weight(FontWeight::SEMIBOLD).child(self.t("error.title"))))
                             .child(div().font_family(theme.mono_font_family.clone()).text_sm().text_color(theme.danger).child(e))
                             .into_any_element(),
+                        (Some(t), None) if t.read(cx).delegate().columns.is_empty() && !running => {
+                            let rows: [(&str, &str); 4] = [("⌘↵", self.t("editor.run")), ("⌘⇧↵", self.t("editor.run_all")), ("⌘.", self.t("editor.stop")), ("⌘K", self.t("palette.placeholder"))];
+                            v_flex()
+                                .size_full()
+                                .px_6()
+                                .py_5()
+                                .gap_1()
+                                .child(div().pb_2().text_xs().text_color(theme.muted_foreground).child(self.t("result.empty")))
+                                .children(rows.into_iter().map(|(k, l)| {
+                                    h_flex()
+                                        .gap_3()
+                                        .h(px(26.))
+                                        .items_center()
+                                        .child(div().w(px(64.)).text_sm().font_weight(FontWeight::MEDIUM).text_color(theme.primary).child(k))
+                                        .child(div().text_sm().text_color(theme.muted_foreground).child(l))
+                                }))
+                                .into_any_element()
+                        }
                         (Some(t), None) => DataTable::new(&t).into_any_element(),
                         _ => div().into_any_element(),
                     })),
@@ -946,12 +1004,56 @@ impl Shell {
             .border_t_1()
             .border_color(theme.border)
             .text_xs()
+            .font_family(crate::theme::MONO)
             .text_color(theme.muted_foreground)
             .child(text)
             .when(truncated, |d| d.child(div().text_color(theme.warning).child(trf(self.lang, "result.truncated", &[&ROW_LIMIT.to_string()]))))
             .child(div().flex_1())
             .when_some(self.toast.clone(), |d, t| d.child(div().text_color(theme.danger).max_w(px(480.)).truncate().child(t)))
-            .when_some(conn, |d, c| d.child(format!("{} · {}", c.engine.label(), c.name)))
+            .when_some(conn, |d, c| d.child(h_flex().gap_1p5().items_center().child(div().size(px(6.)).rounded_full().bg(Hsla::from(rgb(c.color)))).child(format!("{} · {}", c.engine.label(), c.name))))
+    }
+}
+
+// ---------- 导出 ----------
+impl Shell {
+    /// 把当前标签的结果导出：写到 ~/Downloads，或复制到剪贴板。流式写文件，不再复制一份 100 万行。
+    fn export_active(&mut self, fmt: Format, to_clipboard: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let dialect = tab.conn.as_ref().and_then(|c| self.connections.iter().find(|x| x.id == *c)).map(|c| c.engine.dialect()).unwrap_or(sqlkit::Dialect::Postgres);
+        let title = tab.title.clone();
+        let table = tab.table.clone();
+        let t = table.read(cx);
+        let d = t.delegate();
+        if d.columns.is_empty() {
+            self.toast = Some(self.t("export.empty").to_string());
+            cx.notify();
+            return;
+        }
+        let cols: Vec<core_db::Column> = d.columns.iter().enumerate().map(|(i, c)| core_db::Column { name: c.name.to_string(), type_name: d.types.get(i).cloned().unwrap_or_default() }).collect();
+        let rows = (0..d.buffer.len()).filter_map(|i| d.buffer.row(i));
+        if to_clipboard {
+            let s = core_db::export::export_string(fmt, dialect, "exported", &cols, rows);
+            cx.write_to_clipboard(ClipboardItem::new_string(s));
+            self.toast = None;
+        } else {
+            let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
+            let path = dir.join(format!("db_boy-{title}-{}.{}", now_ms() / 1000, fmt.ext()));
+            let res = std::fs::File::create(&path).map(std::io::BufWriter::new).and_then(|mut w| {
+                use std::io::Write;
+                let mut err = None;
+                core_db::export::export(fmt, dialect, "exported", &cols, rows, &mut |p| {
+                    if err.is_none() {
+                        err = w.write_all(p.as_bytes()).err();
+                    }
+                });
+                err.map_or_else(|| w.flush(), Err)
+            });
+            self.toast = Some(match res {
+                Ok(()) => trf(self.lang, "export.done", &[&path.display().to_string()]),
+                Err(e) => e.to_string(),
+            });
+        }
+        cx.notify();
     }
 }
 
@@ -966,6 +1068,7 @@ enum PItem {
     Connect(String),
     Table(TreeRow),
     History(String),
+    Export(core_db::export::Format, bool),
 }
 
 impl Shell {
@@ -994,6 +1097,14 @@ impl Shell {
                 v.push((icon, label, String::new(), it));
             }
         }
+        for (fmt, name) in [(Format::Csv, "CSV"), (Format::Tsv, "TSV"), (Format::Json, "JSON"), (Format::Markdown, "Markdown"), (Format::Insert, "INSERT")] {
+            for (copy, key, icon) in [(false, "export.file", IconName::Download), (true, "export.copy", IconName::Copy)] {
+                let label = trf(self.lang, key, &[name]);
+                if hit(&label) || hit(name) {
+                    v.push((icon, label, String::new(), PItem::Export(fmt, copy)));
+                }
+            }
+        }
         for l in Lang::ALL {
             let label = format!("{}: {}", self.t("settings.language"), l.native_name());
             if hit(&label) {
@@ -1020,7 +1131,7 @@ impl Shell {
                 v.push((IconName::RotateCcwClock, h.sql.lines().next().unwrap_or("").to_string(), String::new(), PItem::History(h.sql)));
             }
         }
-        v.truncate(30);
+        v.truncate(40);
         v
     }
 
@@ -1035,6 +1146,7 @@ impl Shell {
             PItem::Settings => self.modal = Modal::Settings,
             PItem::ToggleTheme => self.set_dark(!self.dark, window, cx),
             PItem::Lang(l) => self.set_lang(l, cx),
+            PItem::Export(f, copy) => self.export_active(f, copy, cx),
             PItem::Connect(id) => self.connect(&id, cx),
             PItem::Table(r) => self.open_table(&r, window, cx),
             PItem::History(sql) => {
@@ -1066,8 +1178,8 @@ impl Shell {
                     .text_color(theme.popover_foreground)
                     .border_1()
                     .border_color(theme.border)
-                    .rounded_xl()
-                    .shadow_lg()
+                    .rounded(px(8.))
+                    .shadow_md()
                     .overflow_hidden()
                     .child(body),
             )

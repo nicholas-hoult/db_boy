@@ -3,24 +3,41 @@
 use core_db::{ResultBuffer, Value};
 use gpui_kit::component::table::{Column, TableDelegate, TableState};
 use gpui_kit::component::*;
-use gpui_kit::*;
+use gpui_kit::{prelude::FluentBuilder as _, *};
 
 pub struct GridDelegate {
     pub buffer: ResultBuffer,
     pub columns: Vec<Column>,
     pub numeric: Vec<bool>,
+    pub types: Vec<String>,
     pub empty_text: SharedString,
 }
 
 impl GridDelegate {
     pub fn new(limit: usize, empty_text: SharedString) -> Self {
-        Self { buffer: ResultBuffer::new(limit), columns: vec![], numeric: vec![], empty_text }
+        Self { buffer: ResultBuffer::new(limit), columns: vec![], numeric: vec![], types: vec![], empty_text }
     }
 
     pub fn reset(&mut self, limit: usize) {
         self.buffer = ResultBuffer::new(limit);
         self.columns.clear();
         self.numeric.clear();
+        self.types.clear();
+    }
+
+    /// 首批数据到达后，按前 100 行 + 列名估算列宽（只看样本，不遍历全表）
+    pub fn fit_from_sample(&mut self) {
+        let n = self.buffer.len().min(100);
+        for (ci, col) in self.columns.iter_mut().enumerate() {
+            let ty = self.types.get(ci).map(|t| t.chars().count()).unwrap_or(0);
+            let mut chars = col.name.chars().count() + ty + 2;
+            for r in 0..n {
+                if let Some(v) = self.buffer.cell(r, ci) {
+                    chars = chars.max(v.display().chars().count().min(60));
+                }
+            }
+            col.width = px((chars as f32 * 8.2 + 36.0).clamp(80.0, 460.0));
+        }
     }
 
     pub fn set_columns(&mut self, cols: &[core_db::Column]) {
@@ -29,10 +46,11 @@ impl GridDelegate {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let w = (c.name.chars().count() as f32 * 8.0 + 40.0).clamp(90.0, 280.0);
+                let w = ((c.name.chars().count() + c.type_name.chars().count() + 2) as f32 * 8.0 + 44.0).clamp(96.0, 320.0);
                 Column::new(format!("c{i}"), c.name.clone()).width(px(w)).resizable(true).sortable()
             })
             .collect();
+        self.types = cols.iter().map(|c| c.type_name.to_lowercase()).collect();
         self.numeric = cols.iter().map(|c| matches!(c.type_name.to_lowercase().as_str(), "int" | "int2" | "int4" | "int8" | "integer" | "bigint" | "smallint" | "float4" | "float8" | "real" | "double" | "numeric" | "decimal" | "long" | "longlong" | "short" | "tiny" | "float" | "newdecimal")).collect();
     }
 }
@@ -64,6 +82,17 @@ impl TableDelegate for GridDelegate {
             Some(Value::Bytes(_)) => base.text_color(theme.muted_foreground).child(v.unwrap().display()),
             Some(other) => base.child(truncate(&other.display())),
         }
+    }
+
+    fn render_th(&mut self, col_ix: usize, _w: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
+        let theme = cx.theme();
+        let name = self.columns[col_ix].name.clone();
+        let ty = self.types.get(col_ix).cloned().unwrap_or_default();
+        let right = self.numeric.get(col_ix).copied().unwrap_or(false);
+        let h = div().size_full().flex().items_center().gap_1p5().overflow_hidden().whitespace_nowrap();
+        let _ = right;
+        h.child(div().font_weight(FontWeight::MEDIUM).text_color(theme.foreground).child(name))
+            .when(!ty.is_empty(), |d| d.child(div().text_xs().font_family(crate::theme::MONO).text_color(theme.muted_foreground.opacity(0.75)).child(ty)))
     }
 
     fn render_empty(&mut self, _w: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
