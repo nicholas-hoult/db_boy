@@ -13,6 +13,8 @@ drivers = { path = "../drivers" }
 store = { path = "../store" }
 i18n = { path = "../i18n" }
 palette = { path = "../palette" }
+lsp-types = "0.97"
+anyhow = "1"
 gpui-pre-platform = { version = "=0.3.10", default-features = false, features = ["test-support"], optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 

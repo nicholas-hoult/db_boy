@@ -72,6 +72,7 @@ struct Tab {
     order: Vec<(String, bool)>,
     filter: Entity<InputState>,
     selected: Option<usize>,
+    catalog: std::rc::Rc<std::cell::RefCell<crate::completion::Catalog>>,
     _subs: Vec<Subscription>,
 }
 
@@ -318,7 +319,18 @@ impl Shell {
                 }
                 Event::Schema { conn, path, result } => match result {
                     Ok(nodes) => {
+                        // 表列表到达：表不多时顺手预取各表的列，供补全使用
+                        if path.len() == 1 && nodes.len() <= 200 {
+                            for n in nodes.iter().filter(|n| matches!(n.kind, SchemaKind::Table | SchemaKind::View)) {
+                                let mut p = path.clone();
+                                p.push(n.name.clone());
+                                if !self.children.contains_key(&key_of(&conn, &p)) {
+                                    self.request_schema(&conn, p);
+                                }
+                            }
+                        }
                         self.children.insert(key_of(&conn, &path), nodes);
+                        self.refresh_catalogs();
                         // 只有一个顶层库/schema 时自动展开，少点一下
                         if path.is_empty() {
                             if let Some(first) = self.children.get(&key_of(&conn, &path)).and_then(|v| if v.len() == 1 { v.first().cloned() } else { None }) {
@@ -568,6 +580,10 @@ impl Shell {
                 .placeholder(placeholder)
                 .default_value(sql)
         });
+        let catalog = std::rc::Rc::new(std::cell::RefCell::new(crate::completion::Catalog::default()));
+        editor.update(cx, |state, _| {
+            state.lsp_mut().completion_provider = Some(std::rc::Rc::new(crate::completion::SqlCompletion { catalog: catalog.clone() }));
+        });
         let empty = tr(lang, "result.empty");
         let events = self.events_tx.clone();
         let table = cx.new(|cx| TableState::new(GridDelegate::new(ROW_LIMIT, empty.into(), id, events), window, cx).col_resizable(true).sortable(true).cell_selectable(true).row_header(true));
@@ -598,7 +614,8 @@ impl Shell {
             }
         }));
         let n = self.tabs.len() + 1;
-        self.tabs.push(Tab { id, title: n.to_string(), conn, editor, table, running: false, queue: VecDeque::new(), summary: None, affected: None, error: None, cancelled: false, base_sql: None, order: vec![], filter, selected: None, _subs: subs });
+        self.tabs.push(Tab { id, title: n.to_string(), conn, editor, table, running: false, queue: VecDeque::new(), summary: None, affected: None, error: None, cancelled: false, base_sql: None, order: vec![], filter, selected: None, catalog, _subs: subs });
+        self.refresh_catalogs();
         self.active = self.tabs.len() - 1;
         cx.notify();
     }
@@ -1382,6 +1399,7 @@ impl Shell {
                         if let Some(t) = this.tabs.get_mut(this.active) {
                             t.conn = Some(id2.clone());
                         }
+                        this.refresh_catalogs();
                         cx.notify();
                     }))
             }))
@@ -1910,6 +1928,32 @@ impl Shell {
                     }),
             );
         Some(self.overlay(cx, 680., body).into_any_element())
+    }
+}
+
+// ---------- 补全目录 ----------
+impl Shell {
+    /// 把已读取的表/列缓存整理给每个标签的补全器
+    fn refresh_catalogs(&mut self) {
+        for t in &self.tabs {
+            let Some(conn) = &t.conn else { continue };
+            let prefix = format!("{conn}\u{1}");
+            let mut cat = crate::completion::Catalog::default();
+            for (key, nodes) in &self.children {
+                let Some(rest) = key.strip_prefix(&prefix) else { continue };
+                let parts: Vec<&str> = rest.split('\u{1}').collect();
+                match parts.len() {
+                    1 => cat.tables.extend(nodes.iter().filter(|n| matches!(n.kind, SchemaKind::Table | SchemaKind::View)).map(|n| n.name.clone())),
+                    2 => {
+                        cat.columns.insert(parts[1].to_lowercase(), nodes.iter().filter(|n| n.kind == SchemaKind::Column).map(|n| n.name.clone()).collect());
+                    }
+                    _ => {}
+                }
+            }
+            cat.tables.sort();
+            cat.tables.dedup();
+            *t.catalog.borrow_mut() = cat;
+        }
     }
 }
 

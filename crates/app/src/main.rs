@@ -1,6 +1,7 @@
 //! db_boy：Rust + GPUI 原生数据库管理器（#1）。
 
 mod app;
+mod completion;
 mod grid;
 mod theme;
 mod worker;
