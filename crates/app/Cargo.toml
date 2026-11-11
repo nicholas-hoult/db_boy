@@ -6,7 +6,7 @@ publish.workspace = true
 description = "db_boy 桌面应用（GPUI）"
 
 [dependencies]
-gpui-kit = { git = "https://github.com/longbridge/gpui-kit", rev = "944803984cf0ba3111861d6e1aa9d6265c109ff9" }
+gpui-kit = { git = "https://github.com/longbridge/gpui-kit", rev = "944803984cf0ba3111861d6e1aa9d6265c109ff9", features = ["tree-sitter-sql"] }
 core_db = { path = "../core" }
 sqlkit = { path = "../sqlkit" }
 drivers = { path = "../drivers" }

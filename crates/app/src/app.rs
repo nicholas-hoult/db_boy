@@ -177,7 +177,7 @@ struct TreeRow {
 pub struct Shell {
     store: Store,
     lang: Lang,
-    dark: bool,
+    theme_id: String,
     events_tx: Sender<Event>,
     events_rx: Receiver<Event>,
     connections: Vec<ConnectionConfig>,
@@ -230,9 +230,13 @@ impl Shell {
             .setting("lang")
             .and_then(|c| Lang::from_code(&c))
             .unwrap_or_else(|| Lang::detect(&std::env::var("LANG").unwrap_or_default()));
-        let dark = store.setting("theme").map(|t| t != "light").unwrap_or(true);
+        // 兼容旧版：theme = dark | light；新版：theme_id = 预设 id
+        let theme_id = store
+            .setting("theme_id")
+            .filter(|id| palette::by_id(id).is_some())
+            .unwrap_or_else(|| if store.setting("theme").as_deref() == Some("light") { "db_boy-light".into() } else { "db_boy-dark".into() });
         let _ = &window;
-        crate::theme::apply(cx, dark);
+        crate::theme::apply(cx, palette::by_id(&theme_id).unwrap_or(&palette::DARK));
         let connections = store.list_connections().unwrap_or_default();
         let (events_tx, events_rx) = channel();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr(lang, "sidebar.search")));
@@ -254,7 +258,7 @@ impl Shell {
         let mut app = Self {
             store,
             lang,
-            dark,
+            theme_id,
             events_tx,
             events_rx,
             connections,
@@ -788,12 +792,21 @@ impl Shell {
         cx.notify();
     }
 
-    fn set_dark(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.dark = dark;
-        let _ = self.store.set_setting("theme", if dark { "dark" } else { "light" });
-        let _ = &window;
-        crate::theme::apply(cx, dark);
+    fn set_theme(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(p) = palette::by_id(id) else { return };
+        self.theme_id = id.to_string();
+        let _ = self.store.set_setting("theme_id", id);
+        crate::theme::apply(cx, p);
         cx.notify();
+    }
+
+    /// 深/浅切换：在 db_boy 的两套之间换；当前是别的预设时，按明暗切到对应的 db_boy 主题
+    fn set_dark(&mut self, dark: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        self.set_theme(if dark { "db_boy-dark" } else { "db_boy-light" }, cx);
+    }
+
+    fn is_dark(&self) -> bool {
+        palette::by_id(&self.theme_id).map(|p| p.dark).unwrap_or(true)
     }
 }
 
@@ -2151,7 +2164,7 @@ impl Shell {
                 self.new_tab(conn, "", window, cx)
             }
             PItem::Settings => self.modal = Modal::Settings,
-            PItem::ToggleTheme => self.set_dark(!self.dark, window, cx),
+            PItem::ToggleTheme => self.set_dark(!self.is_dark(), window, cx),
             PItem::Lang(l) => self.set_lang(l, cx),
             PItem::Export(f, copy) => self.export_active(f, copy, cx),
             PItem::Format => self.format_editor(window, cx),
@@ -2367,10 +2380,11 @@ impl Shell {
                         let b = if l == self.lang { b.primary() } else { b.outline() };
                         b.on_click(cx.listener(move |this, _, _, cx| this.set_lang(l, cx)))
                     }))))
-                    .child(v_flex().gap_2().child(div().text_xs().text_color(theme.muted_foreground).child(self.t("settings.theme"))).child(h_flex().gap_1().children([(true, "theme.dark"), (false, "theme.light")].into_iter().map(|(d, k)| {
-                        let b = Button::new(k).small().label(self.t(k));
-                        let b = if d == self.dark { b.primary() } else { b.outline() };
-                        b.on_click(cx.listener(move |this, _, w, cx| this.set_dark(d, w, cx)))
+                    .child(v_flex().gap_2().child(div().text_xs().text_color(theme.muted_foreground).child(self.t("settings.theme"))).child(h_flex().gap_1().flex_wrap().children(palette::PRESETS.iter().enumerate().map(|(i, p)| {
+                        let id = p.id;
+                        let b = Button::new(("theme", i)).small().label(p.name);
+                        let b = if self.theme_id == id { b.primary() } else { b.outline() };
+                        b.on_click(cx.listener(move |this, _, _, cx| this.set_theme(id, cx)))
                     }))))
                     .child(h_flex().justify_end().child(Button::new("close-settings").ghost().small().label("OK").on_click(cx.listener(|this, _, _, cx| {
                         this.modal = Modal::None;

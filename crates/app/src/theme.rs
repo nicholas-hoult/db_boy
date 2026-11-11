@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
-use palette::{DARK, LIGHT, Palette};
+use palette::Palette;
 
 pub const MONO: &str = "JetBrains Mono";
 
@@ -24,10 +24,10 @@ fn c(hex: u32) -> Hsla {
     Rgba { r: ((hex >> 16) & 0xff) as f32 / 255.0, g: ((hex >> 8) & 0xff) as f32 / 255.0, b: (hex & 0xff) as f32 / 255.0, a: 1.0 }.into()
 }
 
-/// 用品牌配色覆盖默认主题（先切到对应明暗，再覆盖颜色）。
-pub fn apply(cx: &mut App, dark: bool) {
-    Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
-    let p: Palette = if dark { DARK } else { LIGHT };
+/// 用某个配色预设覆盖默认主题（先切到对应明暗，再覆盖颜色）。
+pub fn apply(cx: &mut App, p: &Palette) {
+    Theme::change(if p.dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+    let (dark, p) = (p.dark, *p);
     Theme::update(cx, |t| {
         let k = &mut t.colors;
         k.background = c(p.bg);

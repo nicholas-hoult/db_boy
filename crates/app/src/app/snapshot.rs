@@ -247,6 +247,21 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
         wait(1500, cx).await;
         shot("07-light-ja", cx);
 
+        // 5. 其他主题预设
+        let _ = shell.update(cx, |s, cx| {
+            s.set_theme("gruvbox", cx);
+            s.set_lang(Lang::ZhCn, cx);
+        });
+        wait(1200, cx).await;
+        shot("18-gruvbox", cx);
+        let _ = shell.update(cx, |s, cx| {
+            s.set_theme("dracula", cx);
+            s.modal = Modal::Settings;
+            cx.notify();
+        });
+        wait(1200, cx).await;
+        shot("19-settings-dracula", cx);
+
         let _ = cx.update(|cx| cx.quit());
     })
     .detach();

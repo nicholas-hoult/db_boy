@@ -7,6 +7,8 @@
 
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
+    pub id: &'static str,
+    pub name: &'static str,
     pub dark: bool,
     pub bg: u32,          // 主工作区
     pub sidebar: u32,     // 侧栏（比主区更沉）
@@ -28,6 +30,8 @@ pub struct Palette {
 }
 
 pub const DARK: Palette = Palette {
+    id: "db_boy-dark",
+    name: "db_boy Dark",
     dark: true,
     bg: 0x0E1114,
     sidebar: 0x090B0D,
@@ -49,6 +53,8 @@ pub const DARK: Palette = Palette {
 };
 
 pub const LIGHT: Palette = Palette {
+    id: "db_boy-light",
+    name: "db_boy Light",
     dark: false,
     bg: 0xF5F6F7,
     sidebar: 0xEBEDEF,
@@ -67,6 +73,105 @@ pub const LIGHT: Palette = Palette {
     warning: 0xA84E08,
     info: 0x1F6FBF,
     json: 0x0E7C75,
+};
+
+/// 内置主题预设。第一项是默认的 db_boy 深色；其余是流行的社区配色（各自保留自己的强调色）。
+pub const PRESETS: &[Palette] = &[DARK, LIGHT, DRACULA, TOKYO_NIGHT, GRUVBOX, CATPPUCCIN];
+
+pub fn by_id(id: &str) -> Option<&'static Palette> {
+    PRESETS.iter().find(|p| p.id == id)
+}
+
+pub const DRACULA: Palette = Palette {
+    id: "dracula",
+    name: "Dracula",
+    dark: true,
+    bg: 0x282A36,
+    sidebar: 0x21222C,
+    surface: 0x343746,
+    surface_hi: 0x3E4155,
+    border: 0x44475A,
+    text: 0xF8F8F2,
+    text_strong: 0xFFFFFF,
+    muted: 0x9AA5D0,
+    accent: 0xBD93F9,
+    accent_fg: 0x181822,
+    accent_text: 0xBD93F9,
+    accent_tint: 0x3A3556,
+    success: 0x50FA7B,
+    danger: 0xFF6E6E,
+    warning: 0xFFB86C,
+    info: 0x8BE9FD,
+    json: 0x8BE9FD,
+};
+
+pub const TOKYO_NIGHT: Palette = Palette {
+    id: "tokyo-night",
+    name: "Tokyo Night",
+    dark: true,
+    bg: 0x1A1B26,
+    sidebar: 0x16161E,
+    surface: 0x24283B,
+    surface_hi: 0x2F344D,
+    border: 0x3B4261,
+    text: 0xC0CAF5,
+    text_strong: 0xE0E6FF,
+    muted: 0x8991BC,
+    accent: 0x7AA2F7,
+    accent_fg: 0x10131F,
+    accent_text: 0x7AA2F7,
+    accent_tint: 0x1F263F,
+    success: 0x9ECE6A,
+    danger: 0xF7768E,
+    warning: 0xE0AF68,
+    info: 0x7DCFFF,
+    json: 0x73DACA,
+};
+
+pub const GRUVBOX: Palette = Palette {
+    id: "gruvbox",
+    name: "Gruvbox",
+    dark: true,
+    bg: 0x282828,
+    sidebar: 0x1D2021,
+    surface: 0x34302F,
+    surface_hi: 0x423D39,
+    border: 0x504945,
+    text: 0xEBDBB2,
+    text_strong: 0xFBF1C7,
+    muted: 0xB1A390,
+    accent: 0xFABD2F,
+    accent_fg: 0x1D2021,
+    accent_text: 0xFABD2F,
+    accent_tint: 0x393224,
+    success: 0xB8BB26,
+    danger: 0xFB5D4A,
+    warning: 0xFE8019,
+    info: 0x83A598,
+    json: 0x8EC07C,
+};
+
+pub const CATPPUCCIN: Palette = Palette {
+    id: "catppuccin-mocha",
+    name: "Catppuccin Mocha",
+    dark: true,
+    bg: 0x1E1E2E,
+    sidebar: 0x181825,
+    surface: 0x2B2C3D,
+    surface_hi: 0x373950,
+    border: 0x45475A,
+    text: 0xCDD6F4,
+    text_strong: 0xF2F5FF,
+    muted: 0x979DB5,
+    accent: 0xCBA6F7,
+    accent_fg: 0x181825,
+    accent_text: 0xCBA6F7,
+    accent_tint: 0x312B45,
+    success: 0xA6E3A1,
+    danger: 0xF38BA8,
+    warning: 0xFAB387,
+    info: 0x89B4FA,
+    json: 0x94E2D5,
 };
 
 fn lin(c: u8) -> f64 {
@@ -90,8 +195,20 @@ mod tests {
     use super::*;
 
     fn each(f: impl Fn(&Palette, &str)) {
-        f(&DARK, "dark");
-        f(&LIGHT, "light");
+        for p in PRESETS {
+            f(p, p.id);
+        }
+    }
+
+    #[test]
+    fn preset_ids_are_unique_and_lookup_works() {
+        let mut ids: Vec<_> = PRESETS.iter().map(|p| p.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), PRESETS.len());
+        assert_eq!(by_id("dracula").map(|p| p.name), Some("Dracula"));
+        assert!(by_id("nope").is_none());
+        assert_eq!(PRESETS[0].id, "db_boy-dark", "第一项必须是默认主题");
     }
 
     #[test]
