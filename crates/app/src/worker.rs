@@ -68,6 +68,7 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
     let _tunnel = match cfg.ssh.clone() {
         Some(ssh) if !cfg.engine.is_file() => match core_db::Tunnel::start(&ssh, &cfg.host, cfg.port.unwrap_or_else(|| cfg.engine.default_port().unwrap_or(0))) {
             Ok(t) => {
+                cfg.tls_host = cfg.host.clone(); // TLS 证书主机名仍按原主机校验
                 cfg.host = "127.0.0.1".into();
                 cfg.port = Some(t.local_port);
                 Some(t)

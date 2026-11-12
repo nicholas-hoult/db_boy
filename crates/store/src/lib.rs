@@ -196,6 +196,23 @@ mod tests {
         assert_eq!(s.list_connections().unwrap()[0].password, "hunter2");
     }
 
+    /// 为什么测：旧版本存的连接 JSON 没有 ssl 字段；读不出来会让升级后所有连接丢失。同时确认 ssl 设置能存取。
+    #[test]
+    fn ssl_settings_roundtrip_and_old_json_still_loads() {
+        let s = store();
+        let mut c = ConnectionConfig::new("a", "prod", Engine::Postgres);
+        c.ssl_mode = "verify-full".into();
+        c.ssl_root_cert = "/etc/ca.pem".into();
+        s.save_connection(&c).unwrap();
+        let got = &s.list_connections().unwrap()[0];
+        assert_eq!((got.ssl_mode.as_str(), got.ssl_root_cert.as_str()), ("verify-full", "/etc/ca.pem"));
+        let mut v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("ssl_mode");
+        v.as_object_mut().unwrap().remove("ssl_root_cert");
+        let old: ConnectionConfig = serde_json::from_value(v).unwrap();
+        assert_eq!(old.ssl_mode, "");
+    }
+
     #[test]
     fn connections_keep_order_and_update_in_place() {
         let s = store();

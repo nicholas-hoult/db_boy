@@ -14,19 +14,47 @@ const BATCH: usize = 2000;
 pub struct PostgresDriver {
     client: Client,
     cancel: postgres::CancelToken,
-    tls: bool,
+    /// 连接用了 TLS 时保存同一个连接器，取消请求（另开连接）要用同样的方式
+    tls: Option<postgres_native_tls::MakeTlsConnector>,
 }
 
-fn connect_tls(cfg: &postgres::Config) -> Result<Client, String> {
-    let tls = native_tls::TlsConnector::builder().danger_accept_invalid_certs(true).build().map_err(|e| e.to_string())?;
-    cfg.connect(postgres_native_tls::MakeTlsConnector::new(tls)).map_err(|e| e.to_string())
+/// 按 sslmode 策略构造 TLS 连接器。不校验的模式（prefer/require）与 libpq 一致：加密但不验证证书；
+/// verify-ca 校验证书链，verify-full 再校验主机名；给了根证书时只信任该证书。
+fn make_connector(c: &ConnectionConfig, pol: &sqlkit::sslmode::TlsPolicy) -> Result<postgres_native_tls::MakeTlsConnector, String> {
+    let mut b = native_tls::TlsConnector::builder();
+    if !pol.verify_chain {
+        b.danger_accept_invalid_certs(true).danger_accept_invalid_hostnames(true);
+    } else if !pol.verify_host {
+        b.danger_accept_invalid_hostnames(true);
+    }
+    if !c.ssl_root_cert.trim().is_empty() {
+        let pem = std::fs::read(c.ssl_root_cert.trim()).map_err(|e| format!("读取根证书失败 {}：{e}", c.ssl_root_cert))?;
+        let cert = native_tls::Certificate::from_pem(&pem).map_err(|e| format!("根证书不是有效的 PEM：{e}"))?;
+        b.add_root_certificate(cert);
+        if pol.verify_chain {
+            b.disable_built_in_roots(true);
+        }
+    }
+    let tls = b.build().map_err(|e| e.to_string())?;
+    Ok(postgres_native_tls::MakeTlsConnector::new(tls))
 }
 
 impl PostgresDriver {
-    /// `ssl`: disable 走明文；其余先尝试 TLS，失败再回退明文（等同 prefer）。
-    pub fn connect(c: &ConnectionConfig, ssl_mode: &str) -> Result<Self, String> {
+    /// 按 `c.ssl_mode`（libpq 语义，空 = prefer）决定是否加密、是否校验证书，见 `sqlkit::sslmode`。
+    pub fn connect(c: &ConnectionConfig) -> Result<Self, String> {
+        use sqlkit::sslmode::{policy, Attempt};
+        let pol = policy(&c.ssl_mode, !c.ssl_root_cert.trim().is_empty())?;
         let mut cfg = postgres::Config::new();
-        cfg.host(&c.host).port(c.port.unwrap_or(5432));
+        // 经 SSH 隧道时 host 是 127.0.0.1：用原主机名做 TLS 主机名校验，实际连接地址走 hostaddr
+        match (c.tls_host.is_empty(), c.host.parse::<std::net::IpAddr>()) {
+            (false, Ok(ip)) => {
+                cfg.host(&c.tls_host).hostaddr(ip);
+            }
+            _ => {
+                cfg.host(&c.host);
+            }
+        }
+        cfg.port(c.port.unwrap_or(5432));
         if !c.user.is_empty() {
             cfg.user(&c.user);
         }
@@ -37,17 +65,24 @@ impl PostgresDriver {
             cfg.dbname(&c.database);
         }
         cfg.connect_timeout(std::time::Duration::from_secs(10)).application_name("db_boy");
-        let (client, tls) = if ssl_mode == "disable" {
-            (cfg.connect(NoTls).map_err(|e| e.to_string())?, false)
-        } else {
-            match connect_tls(&cfg) {
-                Ok(c) => (c, true),
-                Err(_) if ssl_mode != "require" => (cfg.connect(NoTls).map_err(|e| e.to_string())?, false),
-                Err(e) => return Err(e),
+        let mut last_err = String::new();
+        for attempt in pol.attempts() {
+            let r = match attempt {
+                Attempt::Plain => cfg.connect(NoTls).map(|cl| (cl, None)),
+                Attempt::Tls => {
+                    let conn = make_connector(c, &pol)?;
+                    cfg.connect(conn.clone()).map(|cl| (cl, Some(conn)))
+                }
+            };
+            match r {
+                Ok((client, tls)) => {
+                    let cancel = client.cancel_token();
+                    return Ok(Self { client, cancel, tls });
+                }
+                Err(e) => last_err = e.to_string(),
             }
-        };
-        let cancel = client.cancel_token();
-        Ok(Self { client, cancel, tls })
+        }
+        Err(last_err)
     }
 }
 
@@ -258,13 +293,12 @@ impl Driver for PostgresDriver {
 
     fn cancel_handle(&self) -> CancelHandle {
         let tok = self.cancel.clone();
-        let tls = self.tls;
-        Arc::new(move || {
-            if tls {
-                if let Ok(c) = native_tls::TlsConnector::builder().danger_accept_invalid_certs(true).build() {
-                    let _ = tok.cancel_query(postgres_native_tls::MakeTlsConnector::new(c));
-                }
-            } else {
+        let tls = self.tls.clone();
+        Arc::new(move || match &tls {
+            Some(conn) => {
+                let _ = tok.cancel_query(conn.clone());
+            }
+            None => {
                 let _ = tok.cancel_query(NoTls);
             }
         })
@@ -303,7 +337,7 @@ mod tests {
     fn live_stream_and_schema() {
         let url = std::env::var("DBBOY_TEST_PG_URL").expect("缺少 DBBOY_TEST_PG_URL");
         let cfg = ConnectionConfig::from_url("t", &url).unwrap();
-        let mut d = PostgresDriver::connect(&cfg, "prefer").unwrap();
+        let mut d = PostgresDriver::connect(&cfg).unwrap();
         d.ping().unwrap();
         let mut total = 0;
         d.execute("select g from generate_series(1, 5001) g", &mut |e| {

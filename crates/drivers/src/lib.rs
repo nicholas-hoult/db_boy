@@ -13,7 +13,7 @@ use core_db::{ConnectionConfig, Driver, Engine};
 pub fn open(c: &ConnectionConfig) -> Result<Box<dyn Driver>, String> {
     Ok(match c.engine {
         Engine::Sqlite => Box::new(sqlite::SqliteDriver::open(&c.database)?),
-        Engine::Postgres => Box::new(postgres_drv::PostgresDriver::connect(c, "prefer")?),
+        Engine::Postgres => Box::new(postgres_drv::PostgresDriver::connect(c)?),
         Engine::Mysql => Box::new(mysql_drv::MysqlDriver::connect(c)?),
         Engine::ClickHouse => Box::new(clickhouse_drv::ClickHouseDriver::connect(c)?),
         Engine::Redis => Box::new(redis_drv::RedisDriver::connect(c)?),

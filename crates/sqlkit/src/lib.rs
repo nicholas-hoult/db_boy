@@ -12,6 +12,7 @@ pub mod filequery;
 pub mod format;
 pub mod paging;
 pub mod split;
+pub mod sslmode;
 pub mod target;
 pub mod url;
 

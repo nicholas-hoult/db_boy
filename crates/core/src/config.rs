@@ -118,6 +118,15 @@ pub struct ConnectionConfig {
     /// SSH 隧道（可选）；旧配置里没有这个字段，反序列化为 None
     #[serde(default)]
     pub ssh: Option<crate::ssh::SshConfig>,
+    /// PostgreSQL sslmode（disable/allow/prefer/require/verify-ca/verify-full），空 = prefer
+    #[serde(default)]
+    pub ssl_mode: String,
+    /// PostgreSQL 根证书（PEM 文件路径），用于 verify-ca / verify-full
+    #[serde(default)]
+    pub ssl_root_cert: String,
+    /// 运行期：经 SSH 隧道时 `host` 已被改成 127.0.0.1，这里保存原主机名，TLS 校验证书主机名用它。不落盘。
+    #[serde(skip)]
+    pub tls_host: String,
 }
 
 impl ConnectionConfig {
@@ -135,6 +144,9 @@ impl ConnectionConfig {
             color: 0x6EA8FE,
             access: AccessMode::ReadWrite,
             ssh: None,
+            ssl_mode: String::new(),
+            ssl_root_cert: String::new(),
+            tls_host: String::new(),
         }
     }
 
@@ -154,6 +166,13 @@ impl ConnectionConfig {
         c.user = u.user.unwrap_or_default();
         c.password = u.password.unwrap_or_default();
         c.database = database;
+        for (k, v) in &u.params {
+            match k.as_str() {
+                "sslmode" => c.ssl_mode = v.clone(),
+                "sslrootcert" => c.ssl_root_cert = v.clone(),
+                _ => {}
+            }
+        }
         Ok(c)
     }
 }
@@ -194,6 +213,15 @@ mod tests {
         assert!(Engine::DuckDb.is_file() && Engine::Sqlite.is_file() && !Engine::Redis.is_file());
         let c = ConnectionConfig::from_url("1", "duckdb:///data/a.duckdb").unwrap();
         assert_eq!((c.engine, c.database.as_str()), (Engine::DuckDb, "/data/a.duckdb"));
+    }
+
+    /// 为什么测：URL 里的 sslmode / sslrootcert 丢了，用户写了 verify-full 实际却按 prefer 连接，等于静默降级安全级别。
+    #[test]
+    fn from_url_keeps_ssl_params() {
+        let c = ConnectionConfig::from_url("1", "postgres://u:p@h/db?sslmode=verify-full&sslrootcert=/etc/ca.pem").unwrap();
+        assert_eq!((c.ssl_mode.as_str(), c.ssl_root_cert.as_str()), ("verify-full", "/etc/ca.pem"));
+        let c = ConnectionConfig::from_url("1", "postgres://u:p@h/db").unwrap();
+        assert_eq!(c.ssl_mode, "");
     }
 
     #[test]
