@@ -1481,6 +1481,7 @@ dependencies = [
  "image",
  "lsp-types",
  "palette",
+ "serde_json",
  "sqlkit",
  "store",
 ]

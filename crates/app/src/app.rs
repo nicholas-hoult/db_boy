@@ -1471,17 +1471,41 @@ impl Shell {
             })
     }
 
-    fn render_row(&mut self, i: usize, r: &TreeRow, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_row(&mut self, i: usize, r: &TreeRow, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let row = r.clone();
         let group = SharedString::from(format!("row-{i}"));
         let connecting = matches!(r.state, Some(ConnState::Connecting));
         let failed = matches!(r.state, Some(ConnState::Failed(_)));
         let is_table = !r.is_conn && matches!(r.icon, IconName::Table | IconName::Eye);
+        // 当前标签绑定的连接：行底淡琥珀 + 左侧琥珀竖线，一眼看出"我在操作哪个库"
+        let is_active_conn = r.is_conn && self.tabs.get(self.active).and_then(|t| t.conn.as_deref()) == Some(r.conn.as_str());
+        if r.is_group {
+            // 分组标题：小号灰字 + 计数，不再和连接行同一视觉重量
+            return h_flex()
+                .id(("tree-row", i))
+                .h(px(30.))
+                .mx_1()
+                .mt_1()
+                .px_2()
+                .gap_1p5()
+                .items_end()
+                .pb_1()
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .hover(|s| s.text_color(theme.foreground))
+                .child(Icon::new(if r.expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size_3())
+                .child(div().flex_1().truncate().child(r.label.clone()))
+                .child(div().font_family(crate::theme::MONO).font_weight(FontWeight::NORMAL).text_color(theme.muted_foreground.opacity(0.7)).child(r.detail.clone()))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_node(&row, cx)))
+                .into_any_element();
+        }
         h_flex()
             .id(("tree-row", i))
             .group(group.clone())
-            .h(px(28.))
+            .h(px(if r.is_conn { 32. } else { 28. }))
             .mx_1()
             .pl(px(8. + r.depth as f32 * 14.))
             .pr_1()
@@ -1489,6 +1513,9 @@ impl Shell {
             .items_center()
             .rounded_md()
             .cursor_pointer()
+            .border_l_2()
+            .border_color(if is_active_conn { theme.primary } else { gpui_kit::transparent_black() })
+            .when(is_active_conn, |d| d.bg(theme.list_active))
             .hover(|s| s.bg(theme.sidebar_accent))
             .child(div().w(px(12.)).flex_shrink_0().when(r.expandable, |d| d.child(Icon::new(if r.expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size_3().text_color(theme.muted_foreground))))
             .child(if r.is_conn {
@@ -1498,6 +1525,7 @@ impl Shell {
             })
             .child(div().flex_1().truncate().text_sm().when(r.is_conn, |d| d.font_weight(FontWeight::MEDIUM)).child(r.label.clone()))
             .when(!r.is_conn && !r.detail.is_empty(), |d| d.child(div().text_xs().text_color(theme.muted_foreground).child(r.detail.clone())))
+            .when(r.is_conn && !r.detail.is_empty(), |d| d.child(div().px_1().h(px(16.)).flex().items_center().rounded(px(3.)).bg(theme.muted_foreground.opacity(0.12)).text_color(theme.muted_foreground).text_size(px(10.)).font_family(crate::theme::MONO).child(r.detail.clone())))
             .when(connecting, |d| d.child(Icon::new(IconName::LoaderCircle).size_3p5().text_color(theme.muted_foreground)))
             .when(is_table && !r.is_conn, |d| {
                 let (conn, table) = (r.conn.clone(), r.label.clone());
@@ -1527,6 +1555,7 @@ impl Shell {
                     this.toggle_node(&row, cx);
                 }
             }))
+            .into_any_element()
     }
 
     fn render_tabs(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1544,27 +1573,39 @@ impl Shell {
             .children(self.tabs.iter().enumerate().map(|(i, t)| {
                 let active = i == self.active;
                 let color = t.conn.as_ref().and_then(|c| self.connections.iter().find(|x| x.id == *c)).map(|c| c.color);
+                let group = SharedString::from(format!("tabg-{i}"));
+                let title = if t.title.chars().all(|c| c.is_ascii_digit()) { format!("{} {}", self.t("editor.new_tab"), t.title) } else { t.title.clone() };
                 h_flex()
-                    .id(("tab", i))
+                    .items_end()
                     .flex_shrink_0()
-                    .h(px(34.))
-                    .px_3()
-                    .gap_2()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_sm()
-                    .border_t_2()
-                    .border_color(gpui_kit::transparent_black())
-                    .when(active, |d| d.bg(theme.background).border_color(theme.primary).text_color(theme.foreground).font_weight(FontWeight::MEDIUM))
-                    .when(!active, |d| d.text_color(theme.muted_foreground).hover(|s| s.bg(theme.sidebar_accent)))
-                    .child(div().size(px(6.)).rounded_full().bg(color.map(|c| Hsla::from(rgb(c))).unwrap_or(theme.muted_foreground.opacity(0.3))))
-                    .child(if t.title.chars().all(|c| c.is_ascii_digit()) { format!("{} {}", self.t("editor.new_tab"), t.title) } else { t.title.clone() })
-                    .when(t.running, |d| d.child(Icon::new(IconName::LoaderCircle).size_3p5()))
-                    .child(Button::new(("tabx", i)).icon(IconName::X).ghost().xsmall().on_click(cx.listener(move |this, _, w, cx| this.close_tab(i, w, cx))))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active = i;
-                        cx.notify();
-                    }))
+                    .child(
+                        h_flex()
+                            .id(("tab", i))
+                            .group(group.clone())
+                            .flex_shrink_0()
+                            .h(px(34.))
+                            .pl_3()
+                            .pr_1()
+                            .gap_2()
+                            .items_center()
+                            .rounded_t(px(6.))
+                            .cursor_pointer()
+                            .text_sm()
+                            .border_t_2()
+                            .border_color(gpui_kit::transparent_black())
+                            .when(active, |d| d.bg(theme.background).border_color(theme.primary).text_color(theme.foreground).font_weight(FontWeight::MEDIUM))
+                            .when(!active, |d| d.text_color(theme.muted_foreground).hover(|s| s.bg(theme.sidebar_accent).text_color(theme.foreground)))
+                            .child(div().size(px(6.)).rounded_full().bg(color.map(|c| Hsla::from(rgb(c))).unwrap_or(theme.muted_foreground.opacity(0.3))))
+                            .child(title)
+                            .when(t.running, |d| d.child(Icon::new(IconName::LoaderCircle).size_3p5()))
+                            .child(div().when(!active, |d| d.invisible().group_hover(group.clone(), |s| s.visible())).child(Button::new(("tabx", i)).icon(IconName::X).ghost().xsmall().on_click(cx.listener(move |this, _, w, cx| this.close_tab(i, w, cx)))))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.active = i;
+                                cx.notify();
+                            })),
+                    )
+                    // 相邻两个未选中的标签之间的细分隔线
+                    .child(div().w(px(1.)).h(px(14.)).mb(px(10.)).bg(if active || i + 1 == self.active { gpui_kit::transparent_black() } else { theme.border }))
             }))
             .child(Button::new("add-tab").icon(IconName::Plus).ghost().small().mb_0p5().on_click(cx.listener(|this, _, w, cx| {
                 let conn = this.tabs.get(this.active).and_then(|t| t.conn.clone());
@@ -1613,8 +1654,9 @@ impl Shell {
                     .cursor_pointer()
                     .text_xs()
                     .border_1()
-                    .border_color(if on { Hsla::from(rgb(color)) } else { theme.border })
-                    .when(on, |d| d.bg(Hsla::from(rgb(color)).opacity(0.12)))
+                    .border_color(if on { Hsla::from(rgb(color)).opacity(0.7) } else { gpui_kit::transparent_black() })
+                    .when(on, |d| d.bg(Hsla::from(rgb(color)).opacity(0.14)).text_color(theme.foreground).font_weight(FontWeight::MEDIUM))
+                    .when(!on, |d| d.text_color(theme.muted_foreground).hover(|s| s.bg(theme.sidebar_accent).text_color(theme.foreground)))
                     .child(div().size(px(6.)).rounded_full().bg(Hsla::from(rgb(color))))
                     .child(name)
                     .when(access == AccessMode::ReadOnly, |d| d.child(Icon::new(IconName::Lock).size_3()))
@@ -1660,7 +1702,7 @@ impl Shell {
             .child(self.render_toolbar(cx))
             .child(
                 v_resizable("split")
-                    .child(resizable_panel().size(px(300.)).size_range(px(120.)..px(900.)).child(match editor {
+                    .child(resizable_panel().size(px(240.)).size_range(px(120.)..px(900.)).child(match editor {
                         Some(e) => Editor::new(&e).bordered(false).p_0().h_full().font_family(theme.mono_font_family.clone()).text_size(theme.mono_font_size).into_any_element(),
                         None => div().into_any_element(),
                     }))
@@ -1685,12 +1727,12 @@ impl Shell {
                                         .gap_3()
                                         .h(px(26.))
                                         .items_center()
-                                        .child(div().w(px(64.)).text_sm().font_weight(FontWeight::MEDIUM).text_color(theme.primary).child(k))
+                                        .child(h_flex().w(px(76.)).child(div().px_1p5().h(px(22.)).flex().items_center().rounded(px(4.)).border_1().border_color(theme.border).bg(theme.muted).font_family(crate::theme::MONO).text_xs().font_weight(FontWeight::MEDIUM).text_color(theme.primary).child(k)))
                                         .child(div().text_sm().text_color(theme.muted_foreground).child(l))
                                 }))
                                 .into_any_element()
                         }
-                        (Some(t), None) => DataTable::new(&t).into_any_element(),
+                        (Some(t), None) => DataTable::new(&t).stripe(true).into_any_element(),
                         _ => div().into_any_element(),
                     })))),
             )
