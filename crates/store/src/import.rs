@@ -6,6 +6,14 @@
 use core_db::{AccessMode, ConnectionConfig, Engine, SshConfig};
 use serde_json::Value as J;
 
+/// 从其他客户端带过来的一个编辑器标签页。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedTab {
+    pub title: String,
+    pub conn: Option<String>,
+    pub sql: String,
+}
+
 #[derive(Debug, Default)]
 pub struct ImportResult {
     pub connections: Vec<ConnectionConfig>,
@@ -13,6 +21,41 @@ pub struct ImportResult {
     pub needs_password: Vec<String>,
     /// 暂不支持的连接（名称 + 原因）
     pub skipped: Vec<String>,
+    /// 会话：打开的标签页（空 SQL 与重复的已去掉）、当前标签在 `tabs` 里的位置、执行历史、已保存的 SQL 文件（名称, SQL）
+    pub tabs: Vec<ImportedTab>,
+    pub active_tab: Option<usize>,
+    pub history: Vec<crate::HistoryItem>,
+    pub snippets: Vec<(String, String)>,
+}
+
+/// 把 `2026-10-15T17:26:06.123Z` 这种 UTC 时间转成毫秒时间戳；格式不认识返回 None。
+pub fn iso_to_ms(s: &str) -> Option<i64> {
+    let s = s.trim().strip_suffix('Z')?;
+    let (date, time) = s.split_once('T')?;
+    let mut d = date.split('-');
+    let (y, mo, da): (i64, i64, i64) = (d.next()?.parse().ok()?, d.next()?.parse().ok()?, d.next()?.parse().ok()?);
+    if d.next().is_some() || !(1..=12).contains(&mo) || !(1..=31).contains(&da) {
+        return None;
+    }
+    let (hms, frac) = match time.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (time, ""),
+    };
+    let mut t = hms.split(':');
+    let (h, mi, se): (i64, i64, i64) = (t.next()?.parse().ok()?, t.next()?.parse().ok()?, t.next()?.parse().ok()?);
+    if t.next().is_some() || h > 23 || mi > 59 || se > 60 {
+        return None;
+    }
+    // 小数位按"秒的小数"取前 3 位并右补零：".12" 是 120 毫秒，不是 12 毫秒
+    let ms: i64 = if frac.is_empty() { 0 } else { format!("{:0<3}", &frac[..frac.len().min(3)]).parse().ok()? };
+    // 公历日期 → 自 1970-01-01 起的天数（Howard Hinnant 的 days_from_civil）
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + da - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(((days * 24 + h) * 60 + mi) * 60_000 + se * 1000 + ms)
 }
 
 fn engine_of(provider: &str, driver: &str, url: &str) -> Option<Engine> {
@@ -120,6 +163,53 @@ pub fn parse_dbx(db_path: &std::path::Path) -> Result<ImportResult, String> {
     result
 }
 
+/// 读取 DBX 的会话数据（打开的标签页、历史、已保存 SQL）。这些表在旧版本里可能不存在，缺了就当没有。
+fn read_dbx_session(db: &rusqlite::Connection, res: &mut ImportResult) {
+    use crate::session::MAX_TABS;
+    // ---- 打开的标签页：app_state.open_tabs（JSON）----
+    if let Ok(json) = db.query_row("select value_json from app_state where key = 'open_tabs'", [], |r| r.get::<_, String>(0)) {
+        if let Ok(v) = serde_json::from_str::<J>(&json) {
+            let active_id = s(&v, "activeTabId");
+            let mut seen: std::collections::HashSet<(Option<String>, String)> = Default::default();
+            for t in v.get("tabs").and_then(|t| t.as_array()).into_iter().flatten() {
+                let sql = s(t, "sql");
+                if sql.trim().is_empty() {
+                    continue;
+                }
+                let conn = Some(s(t, "connectionId")).filter(|c| !c.is_empty()).map(|c| format!("dbx-{c}"));
+                if !seen.insert((conn.clone(), sql.clone())) {
+                    continue;
+                }
+                if res.tabs.len() >= MAX_TABS {
+                    break;
+                }
+                if !active_id.is_empty() && s(t, "id") == active_id {
+                    res.active_tab = Some(res.tabs.len());
+                }
+                let title = Some(s(t, "title")).filter(|x| !x.trim().is_empty()).unwrap_or_else(|| "DBX".into());
+                res.tabs.push(ImportedTab { title, conn, sql });
+            }
+        }
+    }
+    // ---- 执行历史 ----
+    if let Ok(mut st) = db.prepare("select connection_id, sql_text, executed_at, execution_time_ms, success, affected_rows from history order by executed_at") {
+        let rows = st.query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, Option<i64>>(4)?, r.get::<_, Option<i64>>(5)?)));
+        for (conn, sql, at, ms, ok, affected) in rows.into_iter().flatten().flatten() {
+            let (Some(sql), Some(at)) = (sql.filter(|q| !q.trim().is_empty()), at.as_deref().and_then(iso_to_ms)) else { continue };
+            res.history.push(crate::HistoryItem { id: 0, conn_id: conn.filter(|c| !c.is_empty()).map(|c| format!("dbx-{c}")).unwrap_or_default(), sql, at_ms: at, elapsed_ms: ms.unwrap_or(0), rows: affected.unwrap_or(0), ok: ok.unwrap_or(1) != 0 });
+        }
+    }
+    // ---- 已保存的 SQL 文件 → 片段 ----
+    if let Ok(mut st) = db.prepare("select name, sql_text from saved_sql_files order by order_index, name") {
+        let rows = st.query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)));
+        for (name, sql) in rows.into_iter().flatten().flatten() {
+            if let (Some(name), Some(sql)) = (name, sql.filter(|q| !q.trim().is_empty())) {
+                res.snippets.push((name, sql));
+            }
+        }
+    }
+}
+
 fn read_dbx(path: &std::path::Path) -> Result<ImportResult, String> {
     let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
     let rows: Vec<(String, String)> = db
@@ -139,6 +229,7 @@ fn read_dbx(path: &std::path::Path) -> Result<ImportResult, String> {
         }
     }
     let mut res = ImportResult::default();
+    read_dbx_session(&db, &mut res);
     for (id, json) in rows {
         let c: J = match serde_json::from_str(&json) {
             Ok(c) => c,
@@ -211,6 +302,118 @@ mod tests {
         db.execute("insert into connection_secrets values('m1','password','from-secrets','encrypted-blob')", []).unwrap();
         db.execute("insert into connection_secrets values('p2','password','','only-encrypted')", []).unwrap();
         p
+    }
+
+    /// 在假 DBX 库里加上会话相关的表和数据（结构与真实 DBX 一致：app_state.open_tabs 是 JSON）。
+    fn fake_dbx_with_session(tag: &str) -> std::path::PathBuf {
+        let p = fake_dbx(tag);
+        let db = rusqlite::Connection::open(&p).unwrap();
+        db.execute_batch(
+            "create table app_state(key text primary key, value_json text not null);
+             create table history(id text primary key, connection_id text, connection_name text, database text, sql_text text, executed_at text, execution_time_ms integer, success integer, error text, activity_kind text, operation text, target text, affected_rows integer, source text);
+             create table saved_sql_files(id text primary key, connection_id text, folder_id text, name text, database_name text, sql_text text, order_index integer);",
+        )
+        .unwrap();
+        let tabs = r#"{"tabs":[
+            {"id":"t1","title":"orders","connectionId":"s1","database":"main","sql":"select 1","mode":"query"},
+            {"id":"t2","title":"orders again","connectionId":"s1","database":"main","sql":"select 1","mode":"data"},
+            {"id":"t3","title":"blank","connectionId":"s1","sql":"   ","mode":"query"},
+            {"id":"t4","title":"loose","connectionId":"","sql":"select 2","mode":"query"}
+          ],"activeTabId":"t4","groups":[],"focusedGroupId":"g"}"#;
+        db.execute("insert into app_state values('open_tabs', ?1)", [tabs]).unwrap();
+        db.execute("insert into app_state values('editor_settings', '{}')", []).unwrap();
+        let h = |id: &str, conn: &str, sql: &str, at: &str, ms: i64, ok: i64, rows: Option<i64>| {
+            db.execute("insert into history(id,connection_id,sql_text,executed_at,execution_time_ms,success,affected_rows,source) values(?1,?2,?3,?4,?5,?6,?7,'sql')", rusqlite::params![id, conn, sql, at, ms, ok, rows]).unwrap();
+        };
+        h("h1", "s1", "select 1", "2026-10-15T17:26:06.123Z", 12, 1, Some(1));
+        h("h2", "s1", "selec 1", "2026-10-15T17:26:10.000Z", 3, 0, None);
+        h("h3", "s1", "   ", "2026-10-15T17:27:00.000Z", 1, 1, None);
+        db.execute("insert into saved_sql_files values('f1','s1',null,'query_1.sql','main','select 3',0)", []).unwrap();
+        db.execute("insert into saved_sql_files values('f2','s1',null,'empty.sql','main','  ',1)", []).unwrap();
+        p
+    }
+
+    /// 为什么测：转错一位，导入的历史会排到错误的时间，和本机新产生的历史顺序混在一起。期望值由 Python calendar.timegm 独立算出。
+    #[test]
+    fn iso_timestamps_convert_to_epoch_ms() {
+        assert_eq!(iso_to_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(iso_to_ms("2026-10-15T17:26:06.123Z"), Some(1792085166123));
+        assert_eq!(iso_to_ms("2026-10-15T17:26:06Z"), Some(1792085166000));
+        assert_eq!(iso_to_ms("2000-02-29T00:00:00.000Z"), Some(951782400000), "闰日");
+        assert_eq!(iso_to_ms("2026-10-15T17:26:06.12Z"), Some(1792085166120), "小数位不足 3 位要补齐，不能当成 12 毫秒");
+        assert_eq!(iso_to_ms("not a date"), None);
+        assert_eq!(iso_to_ms("2026-13-40T00:00:00Z"), None);
+        assert_eq!(iso_to_ms(""), None);
+    }
+
+    /// 为什么测：标签页是用户的"工作现场"。丢了连接绑定，标签会在错误的库上执行；空标签和重复标签会把标签栏塞满。
+    #[test]
+    fn dbx_open_tabs_become_session_tabs_bound_to_imported_connections() {
+        let r = parse_dbx(&fake_dbx_with_session("tabs")).unwrap();
+        assert_eq!(
+            r.tabs,
+            vec![
+                ImportedTab { title: "orders".into(), conn: Some("dbx-s1".into()), sql: "select 1".into() },
+                ImportedTab { title: "loose".into(), conn: None, sql: "select 2".into() },
+            ],
+            "空 SQL 的标签和 (连接, SQL) 重复的标签要去掉"
+        );
+        assert_eq!(r.active_tab, Some(1), "当前标签要指向去重后的位置");
+    }
+
+    #[test]
+    fn dbx_history_keeps_time_duration_and_result_and_skips_blank_sql() {
+        let r = parse_dbx(&fake_dbx_with_session("hist")).unwrap();
+        assert_eq!(r.history.len(), 2);
+        let a = r.history.iter().find(|h| h.sql == "select 1").unwrap();
+        assert_eq!((a.conn_id.as_str(), a.at_ms, a.elapsed_ms, a.rows, a.ok), ("dbx-s1", 1792085166123, 12, 1, true));
+        let b = r.history.iter().find(|h| h.sql == "selec 1").unwrap();
+        assert_eq!((b.rows, b.ok), (0, false));
+    }
+
+    #[test]
+    fn dbx_saved_sql_files_become_snippets() {
+        let r = parse_dbx(&fake_dbx_with_session("snip")).unwrap();
+        assert_eq!(r.snippets, vec![("query_1.sql".to_string(), "select 3".to_string())]);
+    }
+
+    /// 为什么测：旧版本 DBX 没有这些表。会话读不到不能让连接导入失败。
+    #[test]
+    fn missing_session_tables_do_not_break_connection_import() {
+        let r = parse_dbx(&fake_dbx("nosession")).unwrap();
+        assert_eq!(r.connections.len(), 4);
+        assert!(r.tabs.is_empty() && r.history.is_empty() && r.snippets.is_empty() && r.active_tab.is_none());
+    }
+
+    /// 为什么测：DBX 的会话里可能有成千上万字符的 SQL 和上百个标签，不设上限会拖慢导入和之后每次启动。
+    #[test]
+    fn imported_tabs_are_capped() {
+        let p = fake_dbx("cap");
+        let db = rusqlite::Connection::open(&p).unwrap();
+        db.execute_batch("create table app_state(key text primary key, value_json text not null)").unwrap();
+        let tabs: Vec<String> = (0..80).map(|i| format!(r#"{{"id":"t{i}","title":"t{i}","connectionId":"s1","sql":"select {i}"}}"#)).collect();
+        db.execute("insert into app_state values('open_tabs', ?1)", [format!(r#"{{"tabs":[{}],"activeTabId":"t79"}}"#, tabs.join(","))]).unwrap();
+        drop(db);
+        let r = parse_dbx(&p).unwrap();
+        assert_eq!(r.tabs.len(), crate::session::MAX_TABS);
+        assert_eq!(r.active_tab, None, "当前标签被截掉时不指向任何标签");
+    }
+
+    /// 用本机真实的 DBX 库验证（默认忽略；`cargo test -p store real_dbx -- --ignored --nocapture`）。
+    /// 只打印数量，不打印任何 SQL、连接名或凭据。
+    #[test]
+    #[ignore]
+    fn real_dbx_session_counts() {
+        let p = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("Library/Application Support/com.dbx.app/dbx.db");
+        if !p.exists() {
+            println!("本机没有 DBX 库，跳过");
+            return;
+        }
+        let r = parse_dbx(&p).unwrap();
+        let bound = r.tabs.iter().filter(|t| t.conn.is_some()).count();
+        let known = r.tabs.iter().filter(|t| t.conn.as_ref().is_some_and(|c| r.connections.iter().any(|x| &x.id == c))).count();
+        println!("REAL connections={} tabs={} (绑定连接={} 其中连接在本次导入里={}) active={:?} history={} snippets={}", r.connections.len(), r.tabs.len(), bound, known, r.active_tab, r.history.len(), r.snippets.len());
+        assert!(known == bound, "有标签绑定的连接不在导入的连接里：会话会指向不存在的连接");
     }
 
     /// 为什么测：DBX 的数据是用户真实的生产库配置。导入错了会表现为连到错误的主机，或把生产库当成可写。

@@ -123,13 +123,42 @@ impl Store {
     }
 
     pub fn history(&self, search: &str, limit: i64) -> Result<Vec<HistoryItem>, String> {
-        let mut st = self.db.prepare("select id,conn_id,sql,at_ms,elapsed_ms,rows,ok from history where sql like '%' || ?1 || '%' order by id desc limit ?2").map_err(|e| e.to_string())?;
+        let mut st = self.db.prepare("select id,conn_id,sql,at_ms,elapsed_ms,rows,ok from history where sql like '%' || ?1 || '%' order by at_ms desc, id desc limit ?2").map_err(|e| e.to_string())?;
         let v = st
             .query_map(params![search, limit], |r| Ok(HistoryItem { id: r.get(0)?, conn_id: r.get(1)?, sql: r.get(2)?, at_ms: r.get(3)?, elapsed_ms: r.get(4)?, rows: r.get(5)?, ok: r.get(6)? }))
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
         Ok(v)
+    }
+
+    /// 批量导入历史（来自其他客户端）：同一连接、同一 SQL、同一时间的记录已存在就跳过，所以重复导入不会翻倍。返回新增条数。
+    pub fn import_history(&self, items: &[HistoryItem]) -> Result<usize, String> {
+        let mut added = 0;
+        for h in items {
+            let exists: bool = self.db.query_row("select exists(select 1 from history where conn_id=?1 and sql=?2 and at_ms=?3)", params![h.conn_id, h.sql, h.at_ms], |r| r.get(0)).map_err(|e| e.to_string())?;
+            if exists {
+                continue;
+            }
+            self.db.execute("insert into history(conn_id,sql,at_ms,elapsed_ms,rows,ok) values(?1,?2,?3,?4,?5,?6)", params![h.conn_id, h.sql, h.at_ms, h.elapsed_ms, h.rows, h.ok]).map_err(|e| e.to_string())?;
+            added += 1;
+        }
+        // 与 add_history 一致：只保留最近 HISTORY_LIMIT 条
+        self.db.execute("delete from history where id <= (select max(id) from history) - ?1", [HISTORY_LIMIT]).map_err(|e| e.to_string())?;
+        Ok(added)
+    }
+
+    /// 批量导入片段：名称和 SQL 都相同的已存在就跳过。返回新增条数。
+    pub fn import_snippets(&self, items: &[(String, String)]) -> Result<usize, String> {
+        let mut added = 0;
+        for (name, sql) in items {
+            let exists: bool = self.db.query_row("select exists(select 1 from snippets where name=?1 and sql=?2)", params![name, sql], |r| r.get(0)).map_err(|e| e.to_string())?;
+            if !exists {
+                self.save_snippet(name, sql)?;
+                added += 1;
+            }
+        }
+        Ok(added)
     }
 
     // ---- 片段 ----
@@ -211,6 +240,41 @@ mod tests {
         v.as_object_mut().unwrap().remove("ssl_root_cert");
         let old: ConnectionConfig = serde_json::from_value(v).unwrap();
         assert_eq!(old.ssl_mode, "");
+    }
+
+    fn hist(conn: &str, sql: &str, at: i64) -> HistoryItem {
+        HistoryItem { id: 0, conn_id: conn.into(), sql: sql.into(), at_ms: at, elapsed_ms: 5, rows: 1, ok: true }
+    }
+
+    /// 为什么测：重复点"从 DBX 导入"不能让历史翻倍；导入的是更早的记录，必须按时间排，不能因为后插入就排到最新。
+    #[test]
+    fn imported_history_is_deduplicated_and_ordered_by_time() {
+        let s = store();
+        s.add_history(&hist("c1", "select now", 2_000)).unwrap();
+        let batch = vec![hist("dbx-a", "select old", 1_000), hist("dbx-a", "select older", 500)];
+        assert_eq!(s.import_history(&batch).unwrap(), 2);
+        assert_eq!(s.import_history(&batch).unwrap(), 0, "再导一次不新增");
+        let h = s.history("", 10).unwrap();
+        assert_eq!(h.iter().map(|x| x.sql.as_str()).collect::<Vec<_>>(), ["select now", "select old", "select older"], "按时间倒序，而不是按插入顺序");
+        assert_eq!((h[1].conn_id.as_str(), h[1].elapsed_ms, h[1].ok), ("dbx-a", 5, true));
+    }
+
+    /// 同一条 SQL 在不同连接、不同时间执行是不同的历史，不能被误当成重复。
+    #[test]
+    fn history_dedup_distinguishes_connection_and_time() {
+        let s = store();
+        let batch = vec![hist("a", "select 1", 1), hist("b", "select 1", 1), hist("a", "select 1", 2)];
+        assert_eq!(s.import_history(&batch).unwrap(), 3);
+    }
+
+    #[test]
+    fn imported_snippets_are_deduplicated_by_name_and_sql() {
+        let s = store();
+        s.save_snippet("mine", "select 1").unwrap();
+        let batch = vec![("mine".to_string(), "select 1".to_string()), ("mine".to_string(), "select 2".to_string()), ("other".to_string(), "select 1".to_string())];
+        assert_eq!(s.import_snippets(&batch).unwrap(), 2, "同名同 SQL 的跳过，同名不同 SQL 的保留");
+        assert_eq!(s.import_snippets(&batch).unwrap(), 0);
+        assert_eq!(s.snippets().unwrap().len(), 3);
     }
 
     #[test]

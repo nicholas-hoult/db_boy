@@ -1694,7 +1694,60 @@ impl Shell {
             })))
     }
 
-    fn render_main(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 没有任何连接时的欢迎页：几个直接可点的起步入口，替代"空编辑器 + 小字提示"。
+    fn render_welcome(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let cards: [(IconName, &'static str, PItem, bool); 4] = [
+            (IconName::Plus, "sidebar.new", PItem::NewConn, true),
+            (IconName::Import, "import.dbx", PItem::ImportDbx, false),
+            (IconName::Import, "import.dbeaver", PItem::ImportDbeaver, false),
+            (IconName::FileSearch, "duck.open", PItem::DuckFile, false),
+        ];
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .gap_6()
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().size(px(56.)).flex().items_center().justify_center().rounded(px(14.)).bg(theme.list_active).border_1().border_color(theme.primary.opacity(0.35)).child(Icon::new(IconName::Database).size(px(28.)).text_color(theme.primary)))
+                    .child(div().pt_2().text_2xl().font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child(self.t("welcome.title")))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(self.t("welcome.subtitle"))),
+            )
+            .child(v_flex().w(px(360.)).gap_2().children(cards.into_iter().enumerate().map(|(i, (icon, key, item, primary))| {
+                h_flex()
+                    .id(("welcome-card", i))
+                    .h(px(44.))
+                    .px_3()
+                    .gap_3()
+                    .items_center()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(primary, |d| d.bg(theme.primary).text_color(theme.primary_foreground).hover(|s| s.bg(theme.primary.opacity(0.9))))
+                    .when(!primary, |d| d.border_1().border_color(theme.border).bg(theme.muted).text_color(theme.foreground).hover(|s| s.bg(theme.accent).border_color(theme.primary.opacity(0.5))))
+                    .child(Icon::new(icon).size_4())
+                    .child(div().flex_1().child(self.t(key)))
+                    .on_click(cx.listener(move |this, _, w, cx| this.run_pitem(item.clone(), w, cx)))
+            })))
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(self.t("welcome.hint")))
+                    .child(h_flex().gap_1p5().items_center().text_xs().text_color(theme.muted_foreground).child(div().px_1p5().h(px(20.)).flex().items_center().rounded(px(4.)).border_1().border_color(theme.border).font_family(crate::theme::MONO).text_color(theme.primary).child("⌘K")).child(self.t("palette.placeholder"))),
+            )
+            .into_any_element()
+    }
+
+    fn render_main(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.connections.is_empty() {
+            return v_flex().flex_1().min_w_0().h_full().child(self.render_tabs(cx)).child(self.render_welcome(cx)).into_any_element();
+        }
         let theme = cx.theme().clone();
         let tab = self.tabs.get(self.active);
         let (editor, table, err, running) = match tab {
@@ -1745,6 +1798,7 @@ impl Shell {
                         _ => div().into_any_element(),
                     })))),
             )
+            .into_any_element()
     }
 
     fn render_filter_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1870,7 +1924,7 @@ impl Shell {
     }
 
     /// 把导入的连接存进本地存储并加入列表（同 id 的更新，不重复）；返回提示文字
-    fn apply_import(&mut self, r: store::import::ImportResult) -> String {
+    fn apply_import(&mut self, r: store::import::ImportResult, cx: &App) -> String {
         let n = r.connections.len();
         let (skipped, need_pw) = (r.skipped.len(), r.needs_password.clone());
         for c in r.connections {
@@ -1888,6 +1942,22 @@ impl Shell {
             }
         }
         let mut msg = trf(self.lang, "import.dbeaver_done", &[&n.to_string(), &skipped.to_string()]);
+        // 会话：标签页、历史、已保存的 SQL（DBeaver 没有这些，三项都为 0 时不提示）
+        let hist = self.store.import_history(&r.history).unwrap_or(0);
+        let snips = self.store.import_snippets(&r.snippets).unwrap_or(0);
+        let open: std::collections::HashSet<(Option<String>, String)> = self.tabs.iter().map(|t| (t.conn.clone(), t.editor.read(cx).value().to_string())).collect();
+        let mut tabs = 0;
+        for t in r.tabs {
+            if open.contains(&(t.conn.clone(), t.sql.clone())) {
+                continue; // 已经开着同样内容的标签，重复导入不再多开
+            }
+            self.pending_tabs.push((t.conn, t.sql, t.title));
+            tabs += 1;
+        }
+        if tabs + hist + snips > 0 {
+            msg.push_str(" · ");
+            msg.push_str(&trf(self.lang, "import.session_done", &[&tabs.to_string(), &hist.to_string(), &snips.to_string()]));
+        }
         if !need_pw.is_empty() {
             msg.push_str(" · ");
             msg.push_str(&trf(self.lang, "import.need_password", &[&need_pw.len().to_string(), &need_pw.join("、")]));
@@ -1927,7 +1997,7 @@ impl Shell {
         if matches!(purpose, FilePurpose::Dbx) {
             match store::import::parse_dbx(&path) {
                 Ok(r) => {
-                    self.toast = Some(self.apply_import(r));
+                    self.toast = Some(self.apply_import(r, cx));
                     self.toast_ok = true;
                 }
                 Err(e) => {
@@ -1956,7 +2026,7 @@ impl Shell {
             }
             FilePurpose::Dbeaver => match store::import::parse_dbeaver(&text) {
                 Ok(r) => {
-                    self.toast = Some(self.apply_import(r));
+                    self.toast = Some(self.apply_import(r, cx));
                     self.toast_ok = true;
                 }
                 Err(e) => {
