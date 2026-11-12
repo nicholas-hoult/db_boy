@@ -4,6 +4,9 @@
 macro_rules! t { ($($k:literal => $v:literal),* $(,)?) => { &[$(($k, $v)),*] }; }
 
 pub const EN: &[(&str, &str)] = t! {
+    "import.dbx" => "Import connections from DBX",
+    "import.dbx_missing" => "DBX database not found — pick dbx.db",
+    "import.need_password" => "{0} connections need their passwords re-entered: {1}",
     "ai.title" => "AI → SQL",
     "ai.prompt" => "Describe the query you want, e.g. total order amount per country last month",
     "ai.generate" => "Generate",
@@ -151,6 +154,9 @@ pub const EN: &[(&str, &str)] = t! {
 };
 
 pub const ZH_CN: &[(&str, &str)] = t! {
+    "import.dbx" => "从 DBX 导入连接",
+    "import.dbx_missing" => "没有找到 DBX 的数据库，请手动选择 dbx.db",
+    "import.need_password" => "{0} 个连接需要重新填写密码：{1}",
     "ai.title" => "AI 生成 SQL",
     "ai.prompt" => "描述你想查什么，例如：上个月每个国家的订单总额",
     "ai.generate" => "生成",
@@ -298,6 +304,9 @@ pub const ZH_CN: &[(&str, &str)] = t! {
 };
 
 pub const ZH_TW: &[(&str, &str)] = t! {
+    "import.dbx" => "從 DBX 匯入連線",
+    "import.dbx_missing" => "找不到 DBX 的資料庫，請手動選擇 dbx.db",
+    "import.need_password" => "{0} 個連線需要重新填寫密碼：{1}",
     "ai.title" => "AI 產生 SQL",
     "ai.prompt" => "描述你想查什麼，例如：上個月每個國家的訂單總額",
     "ai.generate" => "產生",
@@ -445,6 +454,9 @@ pub const ZH_TW: &[(&str, &str)] = t! {
 };
 
 pub const JA: &[(&str, &str)] = t! {
+    "import.dbx" => "DBX から接続をインポート",
+    "import.dbx_missing" => "DBX のデータベースが見つかりません。dbx.db を選択してください",
+    "import.need_password" => "{0} 件の接続はパスワードの再入力が必要です：{1}",
     "ai.title" => "AI で SQL を生成",
     "ai.prompt" => "欲しいクエリを説明してください（例：先月の国別の注文合計）",
     "ai.generate" => "生成",
@@ -592,6 +604,9 @@ pub const JA: &[(&str, &str)] = t! {
 };
 
 pub const ES: &[(&str, &str)] = t! {
+    "import.dbx" => "Importar conexiones de DBX",
+    "import.dbx_missing" => "No se encontró la base de datos de DBX; elige dbx.db",
+    "import.need_password" => "{0} conexiones requieren volver a introducir la contraseña: {1}",
     "ai.title" => "IA → SQL",
     "ai.prompt" => "Describe la consulta que quieres, p. ej. importe total de pedidos por país el mes pasado",
     "ai.generate" => "Generar",

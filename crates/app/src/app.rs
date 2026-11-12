@@ -124,6 +124,7 @@ struct ConnForm {
 
 #[derive(Clone, Copy)]
 enum FilePurpose {
+    Dbx,
     OpenSql,
     ImportCsv,
     Dbeaver,
@@ -1711,7 +1712,60 @@ impl Shell {
         }
     }
 
+    fn import_dbx_default(&mut self, cx: &mut Context<Self>) {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let p = std::path::PathBuf::from(home).join("Library/Application Support/com.dbx.app/dbx.db");
+        if p.exists() {
+            self.picked = Some((FilePurpose::Dbx, p));
+            cx.notify();
+        } else {
+            self.toast = Some(self.t("import.dbx_missing").to_string());
+            self.toast_ok = false;
+            self.pick_file(FilePurpose::Dbx, cx);
+        }
+    }
+
+    /// 把导入的连接存进本地存储并加入列表（同 id 的更新，不重复）；返回提示文字
+    fn apply_import(&mut self, r: store::import::ImportResult) -> String {
+        let n = r.connections.len();
+        let (skipped, need_pw) = (r.skipped.len(), r.needs_password.clone());
+        for c in r.connections {
+            // 重复导入时保留已经补填过的密码
+            let mut c = c;
+            if c.password.is_empty() {
+                if let Some(old) = self.connections.iter().find(|x| x.id == c.id) {
+                    c.password = old.password.clone();
+                }
+            }
+            let _ = self.store.save_connection(&c);
+            match self.connections.iter_mut().find(|x| x.id == c.id) {
+                Some(slot) => *slot = c,
+                None => self.connections.push(c),
+            }
+        }
+        let mut msg = trf(self.lang, "import.dbeaver_done", &[&n.to_string(), &skipped.to_string()]);
+        if !need_pw.is_empty() {
+            msg.push_str(" · ");
+            msg.push_str(&trf(self.lang, "import.need_password", &[&need_pw.len().to_string(), &need_pw.join("、")]));
+        }
+        msg
+    }
+
     fn handle_picked(&mut self, purpose: FilePurpose, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(purpose, FilePurpose::Dbx) {
+            match store::import::parse_dbx(&path) {
+                Ok(r) => {
+                    self.toast = Some(self.apply_import(r));
+                    self.toast_ok = true;
+                }
+                Err(e) => {
+                    self.toast = Some(e);
+                    self.toast_ok = false;
+                }
+            }
+            cx.notify();
+            return;
+        }
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) => {
@@ -1730,19 +1784,15 @@ impl Shell {
             }
             FilePurpose::Dbeaver => match store::import::parse_dbeaver(&text) {
                 Ok(r) => {
-                    let n = r.connections.len();
-                    for c in r.connections {
-                        let _ = self.store.save_connection(&c);
-                        match self.connections.iter_mut().find(|x| x.id == c.id) {
-                            Some(slot) => *slot = c,
-                            None => self.connections.push(c),
-                        }
-                    }
-                    self.toast = Some(trf(self.lang, "import.dbeaver_done", &[&n.to_string(), &r.skipped.len().to_string()]));
+                    self.toast = Some(self.apply_import(r));
                     self.toast_ok = true;
                 }
-                Err(e) => { self.toast = Some(e); self.toast_ok = false; }
+                Err(e) => {
+                    self.toast = Some(e);
+                    self.toast_ok = false;
+                }
             },
+            FilePurpose::Dbx => {}
             FilePurpose::ImportCsv => {
                 let Some(conn) = self.tab_conn(self.active) else {
                     self.toast = Some(self.t("import.pick_conn").to_string());
@@ -2348,6 +2398,7 @@ enum PItem {
     OpenSql,
     ImportCsv,
     ImportDbeaver,
+    ImportDbx,
     Er,
     Diff,
     Explain,
@@ -2381,6 +2432,7 @@ impl Shell {
             (IconName::WandSparkles, t("editor.format"), PItem::Format),
             (IconName::FileCode, t("editor.open_sql"), PItem::OpenSql),
             (IconName::FileUp, t("import.csv"), PItem::ImportCsv),
+            (IconName::Import, t("import.dbx"), PItem::ImportDbx),
             (IconName::Import, t("import.dbeaver"), PItem::ImportDbeaver),
             (IconName::Sparkles, t("ai.title"), PItem::Ai),
             (IconName::Keyboard, t("keymap.edit"), PItem::EditKeymap),
@@ -2448,6 +2500,7 @@ impl Shell {
             PItem::OpenSql => self.pick_file(FilePurpose::OpenSql, cx),
             PItem::ImportCsv => self.pick_file(FilePurpose::ImportCsv, cx),
             PItem::ImportDbeaver => self.import_dbeaver_default(cx),
+            PItem::ImportDbx => self.import_dbx_default(cx),
             PItem::Er => self.open_er(cx),
             PItem::Ai => self.open_ai(window, cx),
             PItem::EditKeymap => {
