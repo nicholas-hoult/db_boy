@@ -296,6 +296,16 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
         let request = srv.join().unwrap();
         eprintln!("AI 请求包含表结构：{}", request.contains("orders(") && request.contains("customers("));
 
+        // 2h. DuckDB：直接查询一个 CSV 文件（自动建内存连接并执行）
+        let duck_csv = dir.join("sales 2026.csv");
+        std::fs::write(&duck_csv, "region,units,price,day\nEast,12,9.5,2026-11-01\nWest,7,12.25,2026-11-02\nEast,30,9.5,2026-11-03\nNorth,4,20,2026-11-03\n").expect("写 CSV");
+        let _ = shell.update(cx, |s, cx| {
+            s.picked = Some((super::FilePurpose::DuckFile, duck_csv.clone()));
+            cx.notify();
+        });
+        wait(4000, cx).await;
+        shot("24-duckdb-file", cx);
+
         // 3. 弹层
         let _ = cx.update_window(window, |_, w, cx| shell.update(cx, |s, cx| s.open_conn_form(None, w, cx)));
         wait(500, cx).await;

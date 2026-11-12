@@ -8,6 +8,7 @@ pub enum Engine {
     Mysql,
     ClickHouse,
     Redis,
+    DuckDb,
 }
 
 impl Engine {
@@ -17,8 +18,14 @@ impl Engine {
             Engine::Postgres => Dialect::Postgres,
             Engine::Mysql => Dialect::Mysql,
             // ClickHouse 接受标准双引号标识符；Redis 没有 SQL，方言不会被用到
-            Engine::ClickHouse | Engine::Redis => Dialect::Postgres,
+            // DuckDB 与 Postgres 一样用双引号标识符
+            Engine::ClickHouse | Engine::Redis | Engine::DuckDb => Dialect::Postgres,
         }
+    }
+
+    /// 是否用本地文件（没有主机/端口）
+    pub fn is_file(self) -> bool {
+        matches!(self, Engine::Sqlite | Engine::DuckDb)
     }
 
     /// 是否用 SQL 查询（Redis 用命令行）
@@ -33,12 +40,13 @@ impl Engine {
             Engine::Mysql => "MySQL",
             Engine::ClickHouse => "ClickHouse",
             Engine::Redis => "Redis",
+            Engine::DuckDb => "DuckDB",
         }
     }
 
     pub fn default_port(self) -> Option<u16> {
         match self {
-            Engine::Sqlite => None,
+            Engine::Sqlite | Engine::DuckDb => None,
             Engine::Postgres => Some(5432),
             Engine::Mysql => Some(3306),
             Engine::ClickHouse => Some(8123),
@@ -51,6 +59,7 @@ impl Engine {
             "postgres" | "postgresql" => Some(Engine::Postgres),
             "mysql" | "mariadb" => Some(Engine::Mysql),
             "sqlite" | "sqlite3" => Some(Engine::Sqlite),
+            "duckdb" => Some(Engine::DuckDb),
             "clickhouse" | "clickhouse+http" | "ch" => Some(Engine::ClickHouse),
             "redis" | "rediss" | "valkey" => Some(Engine::Redis),
             _ => None,
@@ -136,7 +145,7 @@ impl ConnectionConfig {
         let host = u.host.clone().unwrap_or_default();
         let database = u.database.clone().unwrap_or_default();
         let name = match engine {
-            Engine::Sqlite => database.rsplit('/').next().unwrap_or("sqlite").to_string(),
+            e if e.is_file() => database.rsplit('/').next().unwrap_or("file").to_string(),
             _ => format!("{}{}", if host.is_empty() { "db" } else { &host }, if database.is_empty() { String::new() } else { format!("/{database}") }),
         };
         let mut c = Self::new(id, name, engine);
@@ -182,6 +191,9 @@ mod tests {
         let c = ConnectionConfig::from_url("1", "clickhouse://default@ch.local/analytics").unwrap();
         assert_eq!((c.engine, c.port, c.database.as_str()), (Engine::ClickHouse, Some(8123), "analytics"));
         assert!(Engine::ClickHouse.is_sql() && !Engine::Redis.is_sql());
+        assert!(Engine::DuckDb.is_file() && Engine::Sqlite.is_file() && !Engine::Redis.is_file());
+        let c = ConnectionConfig::from_url("1", "duckdb:///data/a.duckdb").unwrap();
+        assert_eq!((c.engine, c.database.as_str()), (Engine::DuckDb, "/data/a.duckdb"));
     }
 
     #[test]

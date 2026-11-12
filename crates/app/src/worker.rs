@@ -66,7 +66,7 @@ pub fn test(cfg: ConnectionConfig, events: Sender<Event>) {
 fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
     // SSH 隧道：连接目标改写成本地转发端口；隧道对象在本线程结束时 Drop（杀 ssh 进程）
     let _tunnel = match cfg.ssh.clone() {
-        Some(ssh) if cfg.engine != core_db::Engine::Sqlite => match core_db::Tunnel::start(&ssh, &cfg.host, cfg.port.unwrap_or_else(|| cfg.engine.default_port().unwrap_or(0))) {
+        Some(ssh) if !cfg.engine.is_file() => match core_db::Tunnel::start(&ssh, &cfg.host, cfg.port.unwrap_or_else(|| cfg.engine.default_port().unwrap_or(0))) {
             Ok(t) => {
                 cfg.host = "127.0.0.1".into();
                 cfg.port = Some(t.local_port);
@@ -127,7 +127,7 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
                 let mut done = 0usize;
                 let mut result = Ok(0);
                 // 一批放进一个事务：快（只 fsync 一次），且中途失败整批回滚，不留半截数据
-                let tx = !statements.is_empty() && matches!(cfg.engine, core_db::Engine::Sqlite | core_db::Engine::Postgres | core_db::Engine::Mysql);
+                let tx = !statements.is_empty() && matches!(cfg.engine, core_db::Engine::Sqlite | core_db::Engine::DuckDb | core_db::Engine::Postgres | core_db::Engine::Mysql);
                 if tx {
                     let _ = driver.execute("BEGIN", &mut |_| true);
                 }

@@ -4,6 +4,8 @@
 macro_rules! t { ($($k:literal => $v:literal),* $(,)?) => { &[$(($k, $v)),*] }; }
 
 pub const EN: &[(&str, &str)] = t! {
+    "duck.open" => "Query a data file with DuckDB (CSV / Parquet / JSON)…",
+    "duck.unsupported" => "Unsupported file type (use .csv .tsv .parquet .json .jsonl)",
     "export.xlsx" => "Export as Excel (XLSX)",
     "snippets.save" => "Save current statement as snippet",
     "snippets.saved" => "Snippet saved",
@@ -159,6 +161,8 @@ pub const EN: &[(&str, &str)] = t! {
 };
 
 pub const ZH_CN: &[(&str, &str)] = t! {
+    "duck.open" => "用 DuckDB 查询数据文件（CSV / Parquet / JSON）…",
+    "duck.unsupported" => "不支持的文件类型（支持 .csv .tsv .parquet .json .jsonl）",
     "export.xlsx" => "导出为 Excel（XLSX）",
     "snippets.save" => "把当前语句存为片段",
     "snippets.saved" => "片段已保存",
@@ -314,6 +318,8 @@ pub const ZH_CN: &[(&str, &str)] = t! {
 };
 
 pub const ZH_TW: &[(&str, &str)] = t! {
+    "duck.open" => "用 DuckDB 查詢資料檔案（CSV / Parquet / JSON）…",
+    "duck.unsupported" => "不支援的檔案類型（支援 .csv .tsv .parquet .json .jsonl）",
     "export.xlsx" => "匯出為 Excel（XLSX）",
     "snippets.save" => "把目前語句存為片段",
     "snippets.saved" => "片段已儲存",
@@ -469,6 +475,8 @@ pub const ZH_TW: &[(&str, &str)] = t! {
 };
 
 pub const JA: &[(&str, &str)] = t! {
+    "duck.open" => "DuckDB でデータファイルをクエリ（CSV / Parquet / JSON）…",
+    "duck.unsupported" => "未対応のファイル形式です（.csv .tsv .parquet .json .jsonl）",
     "export.xlsx" => "Excel（XLSX）でエクスポート",
     "snippets.save" => "現在の文をスニペットとして保存",
     "snippets.saved" => "スニペットを保存しました",
@@ -624,6 +632,8 @@ pub const JA: &[(&str, &str)] = t! {
 };
 
 pub const ES: &[(&str, &str)] = t! {
+    "duck.open" => "Consultar un archivo de datos con DuckDB (CSV / Parquet / JSON)…",
+    "duck.unsupported" => "Tipo de archivo no admitido (.csv .tsv .parquet .json .jsonl)",
     "export.xlsx" => "Exportar como Excel (XLSX)",
     "snippets.save" => "Guardar la sentencia actual como fragmento",
     "snippets.saved" => "Fragmento guardado",

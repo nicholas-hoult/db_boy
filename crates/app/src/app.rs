@@ -124,6 +124,7 @@ struct ConnForm {
 
 #[derive(Clone, Copy)]
 enum FilePurpose {
+    DuckFile,
     Dbx,
     OpenSql,
     ImportCsv,
@@ -234,6 +235,7 @@ pub struct Shell {
     next_token: u64,
     pending_tabs: Vec<(Option<String>, String, String)>,
     explain_next: bool,
+    autorun: Option<String>,
     transfer_stats: Option<drivers::dump::DumpStats>,
     picked: Option<(FilePurpose, std::path::PathBuf)>,
     import_rows: usize,
@@ -317,6 +319,7 @@ impl Shell {
             next_token: 1,
             pending_tabs: vec![],
             explain_next: false,
+            autorun: None,
             transfer_stats: None,
             picked: None,
             import_rows: 0,
@@ -355,7 +358,11 @@ impl Shell {
                         s.worker.cancel = Some(cancel);
                         let _ = s.worker.tx.send(Cmd::Schema { path: vec![] });
                     }
-                    self.expanded.insert(conn);
+                    self.expanded.insert(conn.clone());
+                    if self.autorun.as_deref() == Some(conn.as_str()) {
+                        self.autorun = None;
+                        self.run(false, true, cx);
+                    }
                 }
                 Event::ConnectFailed { conn, error } => {
                     if let Some(s) = self.sessions.get_mut(&conn) {
@@ -946,7 +953,7 @@ impl Shell {
 
     fn schema_path_of(cfg: &ConnectionConfig, t: &sqlkit::target::TableRef) -> Vec<String> {
         let schema = t.schema.clone().unwrap_or_else(|| match cfg.engine {
-            Engine::Sqlite => "main".into(),
+            Engine::Sqlite | Engine::DuckDb => "main".into(),
             Engine::Postgres => "public".into(),
             Engine::Mysql => cfg.database.clone(),
             Engine::ClickHouse => if cfg.database.is_empty() { "default".into() } else { cfg.database.clone() },
@@ -1294,7 +1301,7 @@ impl Shell {
         c.group = v(&f.group);
         c.color = f.color;
         c.access = f.access;
-        if f.ssh_on && f.engine != Engine::Sqlite {
+        if f.ssh_on && !f.engine.is_file() {
             let mut sc = core_db::SshConfig::new(v(&f.ssh_host));
             sc.port = v(&f.ssh_port).parse().unwrap_or(22);
             sc.user = v(&f.ssh_user);
@@ -1302,7 +1309,7 @@ impl Shell {
             c.ssh = Some(sc);
         }
         if c.name.trim().is_empty() {
-            c.name = if f.engine == Engine::Sqlite { c.database.rsplit('/').next().unwrap_or("sqlite").to_string() } else { c.host.clone() };
+            c.name = if f.engine.is_file() { c.database.rsplit('/').next().unwrap_or("sqlite").to_string() } else { c.host.clone() };
         }
         c
     }
@@ -1795,6 +1802,34 @@ impl Shell {
     }
 
     fn handle_picked(&mut self, purpose: FilePurpose, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(purpose, FilePurpose::DuckFile) {
+            let Some(q) = sqlkit::filequery::file_query(&path.to_string_lossy()) else {
+                self.toast = Some(self.t("duck.unsupported").to_string());
+                self.toast_ok = false;
+                cx.notify();
+                return;
+            };
+            let id = "duckdb-mem";
+            if !self.connections.iter().any(|c| c.id == id) {
+                let mut c = ConnectionConfig::new(id, "DuckDB (memory)", Engine::DuckDb);
+                c.database = ":memory:".into();
+                c.color = 0xF5C518;
+                let _ = self.store.save_connection(&c);
+                self.connections.push(c);
+            }
+            self.connect(id, cx);
+            self.new_tab(Some(id.into()), &q, window, cx);
+            if let Some(t) = self.tabs.last_mut() {
+                t.title = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            }
+            if matches!(self.sessions.get(id).map(|s| &s.state), Some(ConnState::Ready)) {
+                self.run(false, true, cx);
+            } else {
+                self.autorun = Some(id.into());
+            }
+            cx.notify();
+            return;
+        }
         if matches!(purpose, FilePurpose::Dbx) {
             match store::import::parse_dbx(&path) {
                 Ok(r) => {
@@ -1835,7 +1870,7 @@ impl Shell {
                     self.toast_ok = false;
                 }
             },
-            FilePurpose::Dbx => {}
+            FilePurpose::Dbx | FilePurpose::DuckFile => {}
             FilePurpose::ImportCsv => {
                 let Some(conn) = self.tab_conn(self.active) else {
                     self.toast = Some(self.t("import.pick_conn").to_string());
@@ -1905,7 +1940,7 @@ impl Shell {
 impl Shell {
     fn default_schema(cfg: &ConnectionConfig) -> String {
         match cfg.engine {
-            Engine::Sqlite => "main".into(),
+            Engine::Sqlite | Engine::DuckDb => "main".into(),
             Engine::Postgres => "public".into(),
             Engine::Mysql => cfg.database.clone(),
             Engine::ClickHouse => if cfg.database.is_empty() { "default".into() } else { cfg.database.clone() },
@@ -2481,6 +2516,7 @@ enum PItem {
     ImportCsv,
     ImportDbeaver,
     ImportDbx,
+    DuckFile,
     Er,
     Diff,
     Explain,
@@ -2516,6 +2552,7 @@ impl Shell {
             (IconName::WandSparkles, t("editor.format"), PItem::Format),
             (IconName::FileCode, t("editor.open_sql"), PItem::OpenSql),
             (IconName::FileUp, t("import.csv"), PItem::ImportCsv),
+            (IconName::FileSearch, t("duck.open"), PItem::DuckFile),
             (IconName::Import, t("import.dbx"), PItem::ImportDbx),
             (IconName::Import, t("import.dbeaver"), PItem::ImportDbeaver),
             (IconName::Sparkles, t("ai.title"), PItem::Ai),
@@ -2598,6 +2635,7 @@ impl Shell {
             PItem::ImportCsv => self.pick_file(FilePurpose::ImportCsv, cx),
             PItem::ImportDbeaver => self.import_dbeaver_default(cx),
             PItem::ImportDbx => self.import_dbx_default(cx),
+            PItem::DuckFile => self.pick_file(FilePurpose::DuckFile, cx),
             PItem::Er => self.open_er(cx),
             PItem::Ai => self.open_ai(window, cx),
             PItem::Snippet(sql) => {
@@ -2696,8 +2734,8 @@ impl Shell {
             Modal::Diff(_) => self.render_diff(cx),
             Modal::Conn(f) => {
                 let editing = f.editing.is_some();
-                let sqlite = f.engine == Engine::Sqlite;
-                let engines: Vec<(Engine, String)> = [Engine::Postgres, Engine::Mysql, Engine::Sqlite, Engine::ClickHouse, Engine::Redis].into_iter().map(|e| (e, e.label().to_string())).collect();
+                let sqlite = f.engine.is_file();
+                let engines: Vec<(Engine, String)> = [Engine::Postgres, Engine::Mysql, Engine::Sqlite, Engine::DuckDb, Engine::ClickHouse, Engine::Redis].into_iter().map(|e| (e, e.label().to_string())).collect();
                 let accesses = vec![(AccessMode::ReadOnly, self.t("access.readonly").to_string()), (AccessMode::ReadWrite, self.t("access.readwrite").to_string()), (AccessMode::Full, self.t("access.full").to_string())];
                 let (url, name, host, port, user, password, database, group) = (f.url.clone(), f.name.clone(), f.host.clone(), f.port.clone(), f.user.clone(), f.password.clone(), f.database.clone(), f.group.clone());
                 let (engine, access, color, msg) = (f.engine, f.access, f.color, f.message.clone());

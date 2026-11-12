@@ -1,5 +1,6 @@
 pub mod ai;
 pub mod clickhouse_drv;
+pub mod duckdb_drv;
 pub mod dump;
 pub mod mysql_drv;
 pub mod postgres_drv;
@@ -16,5 +17,6 @@ pub fn open(c: &ConnectionConfig) -> Result<Box<dyn Driver>, String> {
         Engine::Mysql => Box::new(mysql_drv::MysqlDriver::connect(c)?),
         Engine::ClickHouse => Box::new(clickhouse_drv::ClickHouseDriver::connect(c)?),
         Engine::Redis => Box::new(redis_drv::RedisDriver::connect(c)?),
+        Engine::DuckDb => Box::new(duckdb_drv::DuckDbDriver::open(&c.database)?),
     })
 }

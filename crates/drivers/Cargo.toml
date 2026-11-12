@@ -15,3 +15,4 @@ postgres-native-tls = "0.5"
 redis = "1.8.1"
 ureq = "3.5.1"
 serde_json = "1.0.154"
+duckdb = { version = "1.20000.1", features = ["bundled"] }
