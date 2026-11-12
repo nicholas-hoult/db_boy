@@ -5,6 +5,7 @@ pub mod buffer;
 pub mod config;
 pub mod driver;
 pub mod export;
+pub mod reconnect;
 pub mod redis_cmd;
 pub mod schema;
 pub mod tabledef;

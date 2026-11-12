@@ -37,6 +37,7 @@ pub enum Event {
     BatchDone { tab: u64, result: Result<usize, String> },
     TableDefs { token: u64, result: Result<Vec<sqlkit::diff::TableDef>, String> },
     Ai(Result<String, String>),
+    Reconnected,
     Dump { file: Option<std::path::PathBuf>, result: Result<drivers::dump::DumpStats, String> },
 }
 
@@ -152,18 +153,33 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
                 let mut sent: usize = 0;
                 let mut truncated = false;
                 let ev = events.clone();
-                let result = driver.execute(&sql, &mut |e| match e {
+                let mut run_once = |driver: &mut Box<dyn Driver>, sent: &mut usize, truncated: &mut bool| {
+                    driver.execute(&sql, &mut |e| match e {
                     ExecEvent::Columns(columns) => ev.send(Event::Columns { tab, columns }).is_ok(),
                     ExecEvent::Rows(mut rows) => {
-                        if sent + rows.len() > limit {
-                            rows.truncate(limit - sent);
-                            truncated = true;
+                        if *sent + rows.len() > limit {
+                            rows.truncate(limit - *sent);
+                            *truncated = true;
                         }
-                        sent += rows.len();
+                        *sent += rows.len();
                         let ok = ev.send(Event::Rows { tab, rows }).is_ok();
-                        ok && !truncated
+                        ok && !*truncated
                     }
-                });
+                    })
+                };
+                let mut result = run_once(&mut driver, &mut sent, &mut truncated);
+                // 断线：只对读语句、且还没有返回过任何行时，重连并重试一次（写语句重试可能造成重复数据）
+                if let Err(e) = &result {
+                    let kind = if cfg.engine == core_db::Engine::Redis { core_db::redis_cmd::redis_kind(&sql) } else { sqlkit::classify::classify(&sql) };
+                    if core_db::reconnect::is_connection_lost(e) && core_db::reconnect::safe_to_retry(kind) && sent == 0 {
+                        if let Ok(mut d) = drivers::open(&cfg) {
+                            let _ = events.send(Event::Connected { conn: cfg.id.clone(), cancel: d.cancel_handle() });
+                            let _ = events.send(Event::Reconnected);
+                            result = run_once(&mut d, &mut sent, &mut truncated);
+                            driver = d;
+                        }
+                    }
+                }
                 let _ = events.send(Event::Done { tab, result, elapsed_ms: started.elapsed().as_millis() as u64, truncated });
             }
         }

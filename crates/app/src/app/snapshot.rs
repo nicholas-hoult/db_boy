@@ -73,10 +73,12 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
             let mut c = ConnectionConfig::new("demo", "演示库 demo.db", Engine::Sqlite);
             c.database = db.clone();
             c.color = 0x34C38F;
+            c.group = "开发".into();
             let mut p = ConnectionConfig::new("prod", "生产 · orders-db", Engine::Postgres);
             p.host = "db.internal".into();
             p.color = 0xF0616D;
             p.access = AccessMode::ReadOnly;
+            p.group = "生产".into();
             s.connections.retain(|x| x.id != "demo" && x.id != "prod");
             let mut c3 = ConnectionConfig::new("demo3", "空库 demo3", Engine::Sqlite);
             c3.database = dir_for_demo3.clone();
@@ -86,6 +88,7 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
             let mut c2 = ConnectionConfig::new("demo2", "演示库 2", Engine::Sqlite);
             c2.database = db2.clone();
             c2.color = 0x4C8DFF;
+            c2.group = "开发".into();
             s.connections.retain(|x| x.id != "demo2");
             for c in [c, p, c2] {
                 let _ = s.store.save_connection(&c);

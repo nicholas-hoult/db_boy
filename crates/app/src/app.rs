@@ -203,6 +203,8 @@ struct TreeRow {
     color: u32,
     state: Option<ConnState>,
     pk: bool,
+    /// 分组标题行
+    is_group: bool,
 }
 
 pub struct Shell {
@@ -214,6 +216,7 @@ pub struct Shell {
     connections: Vec<ConnectionConfig>,
     sessions: HashMap<String, Session>,
     expanded: HashSet<String>,
+    collapsed_groups: HashSet<String>,
     children: HashMap<String, Vec<SchemaNode>>,
     tabs: Vec<Tab>,
     active: usize,
@@ -296,6 +299,7 @@ impl Shell {
             connections,
             sessions: HashMap::new(),
             expanded: HashSet::new(),
+            collapsed_groups: HashSet::new(),
             children: HashMap::new(),
             tabs: vec![],
             active: 0,
@@ -385,6 +389,10 @@ impl Shell {
                 },
                 Event::Sort { tab, col, dir } => self.on_sort(tab, col, dir, cx),
                 Event::TableDefs { token, result } => self.on_defs(token, result, cx),
+                Event::Reconnected => {
+                    self.toast = Some(self.t("reconnected").to_string());
+                    self.toast_ok = true;
+                }
                 Event::Ai(r) => {
                     let conn = if let Modal::Ai(a) = &self.modal { a.conn.clone() } else { None };
                     match r {
@@ -549,6 +557,13 @@ impl Shell {
     }
 
     fn toggle_node(&mut self, row: &TreeRow, cx: &mut Context<Self>) {
+        if row.is_group {
+            if !self.collapsed_groups.remove(&row.label) {
+                self.collapsed_groups.insert(row.label.clone());
+            }
+            cx.notify();
+            return;
+        }
         if row.is_conn {
             if self.sessions.get(&row.conn).is_none_or(|s| matches!(s.state, ConnState::Failed(_))) {
                 self.sessions.remove(&row.conn);
@@ -569,37 +584,64 @@ impl Shell {
         cx.notify();
     }
 
+    /// 一个连接（及其已展开的子节点）；被搜索过滤掉则返回空
+    fn conn_block(&self, c: &ConnectionConfig, base: usize, filter: &str) -> Vec<TreeRow> {
+        let sess = self.sessions.get(&c.id).map(|s| s.state.clone());
+        let expanded = self.expanded.contains(&c.id) && matches!(sess, Some(ConnState::Ready));
+        let name_hit = filter.is_empty() || c.name.to_lowercase().contains(filter);
+        let mut sub = vec![];
+        if expanded {
+            self.push_children(c, &[], base + 1, filter, &mut sub);
+        }
+        if !name_hit && sub.is_empty() && !filter.is_empty() {
+            return vec![];
+        }
+        let mut out = vec![TreeRow {
+            key: c.id.clone(),
+            depth: base,
+            label: c.name.clone(),
+            detail: c.engine.label().to_string(),
+            icon: IconName::Database,
+            conn: c.id.clone(),
+            path: vec![],
+            expandable: true,
+            expanded,
+            is_conn: true,
+            color: c.color,
+            state: sess,
+            pk: false,
+            is_group: false,
+        }];
+        out.extend(sub);
+        out
+    }
+
     fn rows(&self) -> Vec<TreeRow> {
         let filter = self.search_text().to_lowercase();
         let mut out = vec![];
+        // 没有分组的连接在前，然后是各个分组（按首次出现的顺序）
+        for c in self.connections.iter().filter(|c| c.group.trim().is_empty()) {
+            out.extend(self.conn_block(c, 0, &filter));
+        }
+        let mut groups: Vec<&str> = vec![];
         for c in &self.connections {
-            let sess = self.sessions.get(&c.id).map(|s| s.state.clone());
-            let ck = c.id.clone();
-            let expanded = self.expanded.contains(&ck) && matches!(sess, Some(ConnState::Ready));
-            let name_hit = filter.is_empty() || c.name.to_lowercase().contains(&filter);
-            let mut sub = vec![];
-            if expanded {
-                self.push_children(c, &[], 1, &filter, &mut sub);
+            let g = c.group.trim();
+            if !g.is_empty() && !groups.contains(&g) {
+                groups.push(g);
             }
-            if !name_hit && sub.is_empty() && !filter.is_empty() {
+        }
+        for g in groups {
+            let blocks: Vec<TreeRow> = self.connections.iter().filter(|c| c.group.trim() == g).flat_map(|c| self.conn_block(c, 1, &filter)).collect();
+            if blocks.is_empty() && !filter.is_empty() {
                 continue;
             }
-            out.push(TreeRow {
-                key: ck,
-                depth: 0,
-                label: c.name.clone(),
-                detail: c.engine.label().to_string(),
-                icon: IconName::Database,
-                conn: c.id.clone(),
-                path: vec![],
-                expandable: true,
-                expanded,
-                is_conn: true,
-                color: c.color,
-                state: sess,
-                pk: false,
-            });
-            out.extend(sub);
+            let count = self.connections.iter().filter(|c| c.group.trim() == g).count();
+            // 搜索时自动展开分组，方便看到命中项
+            let expanded = !self.collapsed_groups.contains(g) || !filter.is_empty();
+            out.push(TreeRow { key: format!("group\u{2}{g}"), depth: 0, label: g.to_string(), detail: count.to_string(), icon: IconName::Folder, conn: String::new(), path: vec![], expandable: true, expanded, is_conn: false, color: 0, state: None, pk: false, is_group: true });
+            if expanded {
+                out.extend(blocks);
+            }
         }
         out
     }
@@ -642,6 +684,7 @@ impl Shell {
                 color: 0,
                 state: None,
                 pk: n.primary_key,
+                is_group: false,
             });
             out.extend(sub);
         }
@@ -1799,8 +1842,14 @@ impl Shell {
                     self.toast_ok = false;
                     return;
                 };
-                let delim = if path.extension().is_some_and(|e| e == "tsv") { '\t' } else { sqlkit::csvimport::detect_delimiter(&text) };
-                match sqlkit::csvimport::parse_csv(&text, delim) {
+                let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                let parsed = if matches!(ext.as_str(), "json" | "jsonl" | "ndjson") {
+                    sqlkit::csvimport::parse_json_rows(&text)
+                } else {
+                    let delim = if ext == "tsv" { '\t' } else { sqlkit::csvimport::detect_delimiter(&text) };
+                    sqlkit::csvimport::parse_csv(&text, delim)
+                };
+                match parsed {
                     Ok(parsed) => {
                         let types = sqlkit::csvimport::infer_types(&parsed);
                         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "imported".into());
@@ -2406,6 +2455,8 @@ enum PItem {
     Transfer,
     EditKeymap,
     Ai,
+    SaveSnippet,
+    Snippet(String),
 }
 
 impl Shell {
@@ -2435,6 +2486,7 @@ impl Shell {
             (IconName::Import, t("import.dbx"), PItem::ImportDbx),
             (IconName::Import, t("import.dbeaver"), PItem::ImportDbeaver),
             (IconName::Sparkles, t("ai.title"), PItem::Ai),
+            (IconName::BookmarkPlus, t("snippets.save"), PItem::SaveSnippet),
             (IconName::Keyboard, t("keymap.edit"), PItem::EditKeymap),
             (IconName::Network, t("er.title"), PItem::Er),
             (IconName::DatabaseBackup, t("dump.file"), PItem::DumpFile),
@@ -2475,6 +2527,11 @@ impl Shell {
                 }
             }
         }
+        for sn in self.store.snippets().unwrap_or_default() {
+            if hit(&sn.name) || (!ql.is_empty() && hit(&sn.sql)) {
+                v.push((IconName::Bookmark, format!("{} · {}", t("snippets.item"), sn.name), String::new(), PItem::Snippet(sn.sql)));
+            }
+        }
         if !ql.is_empty() {
             for h in self.store.history(q, 8).unwrap_or_default() {
                 v.push((IconName::RotateCcwClock, h.sql.lines().next().unwrap_or("").to_string(), String::new(), PItem::History(h.sql)));
@@ -2503,6 +2560,21 @@ impl Shell {
             PItem::ImportDbx => self.import_dbx_default(cx),
             PItem::Er => self.open_er(cx),
             PItem::Ai => self.open_ai(window, cx),
+            PItem::Snippet(sql) => {
+                let conn = self.tabs.get(self.active).and_then(|t| t.conn.clone());
+                self.new_tab(conn, &sql, window, cx)
+            }
+            PItem::SaveSnippet => {
+                let Some(t) = self.tabs.get(self.active) else { return };
+                let text = t.editor.read(cx).value().to_string();
+                let stmt = sqlkit::split::split(&text).into_iter().next().map(|s| s.text).unwrap_or_default();
+                if !stmt.trim().is_empty() {
+                    let name: String = stmt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect();
+                    let _ = self.store.save_snippet(&name, &stmt);
+                    self.toast = Some(self.t("snippets.saved").to_string());
+                    self.toast_ok = true;
+                }
+            }
             PItem::EditKeymap => {
                 let p = keymap_path();
                 if !p.exists() {
@@ -2600,7 +2672,7 @@ impl Shell {
                     })))
                     .child(self.field("conn.name", &name, cx))
                     .when(!sqlite, |d| d.child(h_flex().gap_3().child(self.field("conn.host", &host, cx)).child(div().w(px(110.)).child(self.field("conn.port", &port, cx)))).child(h_flex().gap_3().child(self.field("conn.user", &user, cx)).child(self.field("conn.password", &password, cx))))
-                    .child(h_flex().gap_3().child(self.field(if sqlite { "conn.file" } else { "conn.database" }, &database, cx)).when(!sqlite, |d| d.child(self.field("conn.group", &group, cx))))
+                    .child(h_flex().gap_3().child(self.field(if sqlite { "conn.file" } else { "conn.database" }, &database, cx)).child(self.field("conn.group", &group, cx)))
                     .child(v_flex().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child(self.t("conn.access"))).child(self.seg("acc", accesses, access, cx, |f, v| f.access = v)))
                     .child(
                         v_flex().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child(self.t("conn.color"))).child(h_flex().gap_2().children(COLORS.iter().enumerate().map(|(i, c)| {

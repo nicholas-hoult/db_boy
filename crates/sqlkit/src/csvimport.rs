@@ -119,6 +119,44 @@ pub fn parse_csv(text: &str, delim: char) -> Result<CsvTable, String> {
     Ok(CsvTable { header, rows })
 }
 
+/// JSON 导入：顶层是对象数组（或 JSON Lines）。列 = 所有对象出现过的键（按首次出现顺序），
+/// 缺失的键留空（导入时即 NULL）；嵌套对象/数组保留为 JSON 文本。
+pub fn parse_json_rows(text: &str) -> Result<CsvTable, String> {
+    use serde_json::Value as J;
+    let t = text.trim_start_matches('\u{feff}').trim();
+    if t.is_empty() {
+        return Err("文件是空的".into());
+    }
+    let items: Vec<J> = match serde_json::from_str::<J>(t) {
+        Ok(J::Array(a)) => a,
+        Ok(J::Object(o)) => vec![J::Object(o)],
+        Ok(_) => return Err("JSON 顶层必须是对象数组".into()),
+        // 不是单个 JSON 文档：按 JSON Lines 逐行解析
+        Err(_) => t.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str::<J>(l).map_err(|e| format!("无法解析：{e}"))).collect::<Result<_, _>>()?,
+    };
+    let mut header: Vec<String> = vec![];
+    for it in &items {
+        let J::Object(o) = it else { return Err("数组里的每一项都必须是对象".into()) };
+        for k in o.keys() {
+            if !header.contains(k) {
+                header.push(k.clone());
+            }
+        }
+    }
+    if header.is_empty() {
+        return Err("没有找到任何字段".into());
+    }
+    let cell = |v: Option<&J>| match v {
+        None | Some(J::Null) => String::new(),
+        Some(J::String(s)) => s.clone(),
+        Some(J::Bool(b)) => b.to_string(),
+        Some(J::Number(n)) => n.to_string(),
+        Some(other) => other.to_string(),
+    };
+    let rows = items.iter().map(|it| header.iter().map(|k| cell(it.get(k))).collect()).collect();
+    Ok(CsvTable { header, rows })
+}
+
 fn looks_int(v: &str) -> bool {
     let d = v.strip_prefix('-').unwrap_or(v);
     !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()) && (d.len() == 1 || !d.starts_with('0')) && v.parse::<i64>().is_ok()
@@ -265,6 +303,32 @@ mod tests {
         assert_eq!(create_table_sql(Dialect::Postgres, "t", &h, &t), "CREATE TABLE IF NOT EXISTS \"t\" (\n  \"id\" BIGINT,\n  \"price\" DOUBLE PRECISION,\n  \"ok\" BOOLEAN,\n  \"name\" TEXT\n)");
         assert!(create_table_sql(Dialect::Mysql, "t", &h, &t).contains("`ok` TINYINT(1)"));
         assert!(create_table_sql(Dialect::Sqlite, "t", &h, &t).contains("\"price\" REAL"));
+    }
+
+    #[test]
+    fn json_array_of_objects_becomes_a_table_with_union_of_keys() {
+        let t = parse_json_rows(r#"[{"id":1,"name":"Ada","tags":["a","b"]},{"id":2,"extra":true},{"id":3,"name":null}]"#).unwrap();
+        assert_eq!(t.header, ["id", "name", "tags", "extra"]);
+        assert_eq!(t.rows[0], ["1", "Ada", "[\"a\",\"b\"]", ""]);
+        assert_eq!(t.rows[1], ["2", "", "", "true"]);
+        assert_eq!(t.rows[2][1], "", "null 变成空（导入时是 NULL）");
+        assert_eq!(infer_types(&t)[0], Inferred::Int);
+    }
+
+    #[test]
+    fn json_lines_and_single_object_are_accepted() {
+        let t = parse_json_rows("{\"a\":1}\n{\"a\":2,\"b\":\"x\"}\n").unwrap();
+        assert_eq!((t.header.clone(), t.rows.len()), (vec!["a".to_string(), "b".to_string()], 2));
+        assert_eq!(parse_json_rows(r#"{"only":"one"}"#).unwrap().rows.len(), 1);
+    }
+
+    #[test]
+    fn json_errors_are_clear() {
+        assert!(parse_json_rows("").is_err());
+        assert!(parse_json_rows("[1,2,3]").unwrap_err().contains("对象"));
+        assert!(parse_json_rows("42").is_err());
+        assert!(parse_json_rows("[{}]").is_err());
+        assert!(parse_json_rows("{oops\n{also oops").is_err());
     }
 
     #[test]

@@ -4,6 +4,10 @@
 macro_rules! t { ($($k:literal => $v:literal),* $(,)?) => { &[$(($k, $v)),*] }; }
 
 pub const EN: &[(&str, &str)] = t! {
+    "snippets.save" => "Save current statement as snippet",
+    "snippets.saved" => "Snippet saved",
+    "snippets.item" => "Snippet",
+    "reconnected" => "Connection lost — reconnected and retried",
     "import.dbx" => "Import connections from DBX",
     "import.dbx_missing" => "DBX database not found — pick dbx.db",
     "import.need_password" => "{0} connections need their passwords re-entered: {1}",
@@ -154,6 +158,10 @@ pub const EN: &[(&str, &str)] = t! {
 };
 
 pub const ZH_CN: &[(&str, &str)] = t! {
+    "snippets.save" => "把当前语句存为片段",
+    "snippets.saved" => "片段已保存",
+    "snippets.item" => "片段",
+    "reconnected" => "连接断开了，已自动重连并重试",
     "import.dbx" => "从 DBX 导入连接",
     "import.dbx_missing" => "没有找到 DBX 的数据库，请手动选择 dbx.db",
     "import.need_password" => "{0} 个连接需要重新填写密码：{1}",
@@ -304,6 +312,10 @@ pub const ZH_CN: &[(&str, &str)] = t! {
 };
 
 pub const ZH_TW: &[(&str, &str)] = t! {
+    "snippets.save" => "把目前語句存為片段",
+    "snippets.saved" => "片段已儲存",
+    "snippets.item" => "片段",
+    "reconnected" => "連線中斷，已自動重新連線並重試",
     "import.dbx" => "從 DBX 匯入連線",
     "import.dbx_missing" => "找不到 DBX 的資料庫，請手動選擇 dbx.db",
     "import.need_password" => "{0} 個連線需要重新填寫密碼：{1}",
@@ -454,6 +466,10 @@ pub const ZH_TW: &[(&str, &str)] = t! {
 };
 
 pub const JA: &[(&str, &str)] = t! {
+    "snippets.save" => "現在の文をスニペットとして保存",
+    "snippets.saved" => "スニペットを保存しました",
+    "snippets.item" => "スニペット",
+    "reconnected" => "接続が切れたため、自動で再接続して再実行しました",
     "import.dbx" => "DBX から接続をインポート",
     "import.dbx_missing" => "DBX のデータベースが見つかりません。dbx.db を選択してください",
     "import.need_password" => "{0} 件の接続はパスワードの再入力が必要です：{1}",
@@ -604,6 +620,10 @@ pub const JA: &[(&str, &str)] = t! {
 };
 
 pub const ES: &[(&str, &str)] = t! {
+    "snippets.save" => "Guardar la sentencia actual como fragmento",
+    "snippets.saved" => "Fragmento guardado",
+    "snippets.item" => "Fragmento",
+    "reconnected" => "Conexión perdida: reconectado y reintentado",
     "import.dbx" => "Importar conexiones de DBX",
     "import.dbx_missing" => "No se encontró la base de datos de DBX; elige dbx.db",
     "import.need_password" => "{0} conexiones requieren volver a introducir la contraseña: {1}",
