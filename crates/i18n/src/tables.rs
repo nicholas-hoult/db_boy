@@ -4,6 +4,7 @@
 macro_rules! t { ($($k:literal => $v:literal),* $(,)?) => { &[$(($k, $v)),*] }; }
 
 pub const EN: &[(&str, &str)] = t! {
+    "export.xlsx" => "Export as Excel (XLSX)",
     "snippets.save" => "Save current statement as snippet",
     "snippets.saved" => "Snippet saved",
     "snippets.item" => "Snippet",
@@ -158,6 +159,7 @@ pub const EN: &[(&str, &str)] = t! {
 };
 
 pub const ZH_CN: &[(&str, &str)] = t! {
+    "export.xlsx" => "导出为 Excel（XLSX）",
     "snippets.save" => "把当前语句存为片段",
     "snippets.saved" => "片段已保存",
     "snippets.item" => "片段",
@@ -312,6 +314,7 @@ pub const ZH_CN: &[(&str, &str)] = t! {
 };
 
 pub const ZH_TW: &[(&str, &str)] = t! {
+    "export.xlsx" => "匯出為 Excel（XLSX）",
     "snippets.save" => "把目前語句存為片段",
     "snippets.saved" => "片段已儲存",
     "snippets.item" => "片段",
@@ -466,6 +469,7 @@ pub const ZH_TW: &[(&str, &str)] = t! {
 };
 
 pub const JA: &[(&str, &str)] = t! {
+    "export.xlsx" => "Excel（XLSX）でエクスポート",
     "snippets.save" => "現在の文をスニペットとして保存",
     "snippets.saved" => "スニペットを保存しました",
     "snippets.item" => "スニペット",
@@ -620,6 +624,7 @@ pub const JA: &[(&str, &str)] = t! {
 };
 
 pub const ES: &[(&str, &str)] = t! {
+    "export.xlsx" => "Exportar como Excel (XLSX)",
     "snippets.save" => "Guardar la sentencia actual como fragmento",
     "snippets.saved" => "Fragmento guardado",
     "snippets.item" => "Fragmento",

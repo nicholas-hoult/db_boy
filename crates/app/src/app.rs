@@ -2373,6 +2373,38 @@ impl Shell {
     }
 }
 
+// ---------- XLSX 导出 ----------
+impl Shell {
+    fn export_xlsx(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let title = tab.title.clone();
+        let table = tab.table.clone();
+        let t = table.read(cx);
+        let d = t.delegate();
+        if d.columns.is_empty() {
+            self.toast = Some(self.t("export.empty").to_string());
+            self.toast_ok = false;
+            cx.notify();
+            return;
+        }
+        let cols: Vec<core_db::Column> = d.columns.iter().enumerate().map(|(i, c)| core_db::Column { name: c.name.to_string(), type_name: d.types.get(i).cloned().unwrap_or_default() }).collect();
+        let rows = (0..d.buffer.len()).filter_map(|i| d.buffer.row(i));
+        let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
+        let path = dir.join(format!("db_boy-{title}-{}.xlsx", now_ms() / 1000));
+        match core_db::xlsx::write_xlsx(&path, &format!("db_boy {title}"), &cols, rows) {
+            Ok(_) => {
+                self.toast = Some(trf(self.lang, "export.done", &[&path.display().to_string()]));
+                self.toast_ok = true;
+            }
+            Err(e) => {
+                self.toast = Some(e);
+                self.toast_ok = false;
+            }
+        }
+        cx.notify();
+    }
+}
+
 // ---------- 格式化 ----------
 impl Shell {
     fn format_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2443,6 +2475,7 @@ enum PItem {
     Table(TreeRow),
     History(String),
     Export(core_db::export::Format, bool),
+    ExportXlsx,
     Format,
     OpenSql,
     ImportCsv,
@@ -2506,6 +2539,12 @@ impl Shell {
                 }
             }
         }
+        {
+            let label = t("export.xlsx");
+            if hit(&label) || hit("xlsx") || hit("excel") {
+                v.push((IconName::FileSpreadsheet, label, String::new(), PItem::ExportXlsx));
+            }
+        }
         for l in Lang::ALL {
             let label = format!("{}: {}", self.t("settings.language"), l.native_name());
             if hit(&label) {
@@ -2553,6 +2592,7 @@ impl Shell {
             PItem::ToggleTheme => self.set_dark(!self.is_dark(), window, cx),
             PItem::Lang(l) => self.set_lang(l, cx),
             PItem::Export(f, copy) => self.export_active(f, copy, cx),
+            PItem::ExportXlsx => self.export_xlsx(cx),
             PItem::Format => self.format_editor(window, cx),
             PItem::OpenSql => self.pick_file(FilePurpose::OpenSql, cx),
             PItem::ImportCsv => self.pick_file(FilePurpose::ImportCsv, cx),

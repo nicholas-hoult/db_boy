@@ -11,6 +11,7 @@ pub mod schema;
 pub mod tabledef;
 pub mod ssh;
 pub mod value;
+pub mod xlsx;
 
 pub use buffer::ResultBuffer;
 pub use ssh::{SshConfig, Tunnel};
