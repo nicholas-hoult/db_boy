@@ -6,3 +6,11 @@ members = ["crates/sqlkit", "crates/core", "crates/drivers", "crates/store", "cr
 edition = "2024"
 version = "0.1.0"
 publish = false
+
+# 性能实测专用：优化级别同 release，仅让 Metal 层允许离屏读回（gpui 只在 debug_assertions 下放开），
+# 否则 release 下 render_to_image 会触发 Metal 断言。不用于发布。
+[profile.perf]
+inherits = "release"
+
+[profile.perf.package.gpui-pre-apple]
+debug-assertions = true
