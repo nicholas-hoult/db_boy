@@ -64,6 +64,20 @@ impl Lang {
 }
 
 /// 取译文；缺失时回退英文，再缺失返回键名本身。
+/// 数字按语言加千分位：中日英 `1,234,567`，西班牙语 `1.234.567`。
+pub fn fmt_count(lang: Lang, n: u64) -> String {
+    let sep = if lang == Lang::Es { '.' } else { ',' };
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(sep);
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub fn tr(lang: Lang, key: &'static str) -> &'static str {
     let find = |l: Lang| l.table().iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
     find(lang).or_else(|| find(Lang::En)).unwrap_or(key)
@@ -134,5 +148,17 @@ mod tests {
     fn fallback_and_format() {
         assert_eq!(tr(Lang::Ja, "no.such.key"), "no.such.key");
         assert_eq!(trf(Lang::En, "status.rows", &["1,000", "12"]), "1,000 rows · 12 ms");
+    }
+
+    /// 为什么测：状态栏的行数（上限 100 万）不加分隔符很难一眼读出量级；分隔符写错会让 1000000 变成 1,00,000 之类。
+    #[test]
+    fn counts_get_thousands_separators() {
+        assert_eq!(fmt_count(Lang::En, 0), "0");
+        assert_eq!(fmt_count(Lang::En, 999), "999");
+        assert_eq!(fmt_count(Lang::En, 1000), "1,000");
+        assert_eq!(fmt_count(Lang::ZhCn, 1_000_000), "1,000,000");
+        assert_eq!(fmt_count(Lang::Ja, 12_345), "12,345");
+        assert_eq!(fmt_count(Lang::Es, 1_234_567), "1.234.567");
+        assert_eq!(fmt_count(Lang::En, 100_000), "100,000");
     }
 }

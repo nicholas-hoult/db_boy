@@ -1651,7 +1651,7 @@ impl Shell {
             })
             .child(Button::new("run-all").outline().small().icon(IconName::ListVideo).tooltip(self.t("editor.run_selection")).on_click(cx.listener(|this, _, _, cx| this.run(true, false, cx))))
             .child(div().w(px(1.)).h(px(18.)).bg(theme.border))
-            .children(chips.into_iter().map(|(id, name, color, access)| {
+            .child(h_flex().id("toolbar-chips").flex_1().min_w_0().gap_2().items_center().overflow_x_scroll().children(chips.into_iter().map(|(id, name, color, access)| {
                 let on = active_conn.as_deref() == Some(id.as_str());
                 let id2 = id.clone();
                 h_flex()
@@ -1677,8 +1677,7 @@ impl Shell {
                         this.refresh_catalogs();
                         cx.notify();
                     }))
-            }))
-            .child(div().flex_1())
+            })))
             .child(Button::new("format").ghost().small().icon(IconName::WandSparkles).tooltip(self.t("editor.format")).on_click(cx.listener(|this, _, w, cx| this.format_editor(w, cx))))
             .child(Button::new("detail-toggle").ghost().small().icon(IconName::PanelRight).tooltip(self.t("detail.toggle")).on_click(cx.listener(|this, _, _, cx| {
                 this.detail_open = !this.detail_open;
@@ -1798,7 +1797,7 @@ impl Shell {
             Some(t) if t.error.is_some() => self.t("error.title").to_string(),
             Some(t) => match (t.summary, t.affected) {
                 (_, Some(n)) if t.summary.is_some() && t.table.read(cx).delegate().columns.is_empty() => trf(self.lang, "result.affected", &[&n.to_string()]),
-                (Some((rows, ms, _)), _) => trf(self.lang, "status.rows", &[&rows.to_string(), &ms.to_string()]),
+                (Some((rows, ms, _)), _) => trf(self.lang, "status.rows", &[&i18n::fmt_count(self.lang, rows as u64), &ms.to_string()]),
                 _ => self.t("status.ready").to_string(),
             },
             None => self.t("status.ready").to_string(),
@@ -1817,7 +1816,7 @@ impl Shell {
             .font_family(crate::theme::MONO)
             .text_color(theme.muted_foreground)
             .child(text)
-            .when(truncated, |d| d.child(div().text_color(theme.warning).child(trf(self.lang, "result.truncated", &[&ROW_LIMIT.to_string()]))))
+            .when(truncated, |d| d.child(div().text_color(theme.warning).child(trf(self.lang, "result.truncated", &[&i18n::fmt_count(self.lang, ROW_LIMIT as u64)]))))
             .child(div().flex_1())
             .when_some(self.toast.clone(), |d, t| {
                 let id = SharedString::from(format!("toast-{t}"));
@@ -3055,7 +3054,8 @@ impl Shell {
                             .child(div().text_xs().text_color(theme.muted_foreground).child(hint))
                             .on_click(cx.listener(move |this, _, w, cx| this.run_pitem(it.clone(), w, cx)))
                     })))
-                    .when(empty, |d| d.child(div().p_6().text_center().text_sm().text_color(theme.muted_foreground).child(self.t("palette.no_match"))));
+                    .when(empty, |d| d.child(div().p_6().text_center().text_sm().text_color(theme.muted_foreground).child(self.t("palette.no_match"))))
+                    .child(div().h(px(30.)).px_3().flex().items_center().border_t_1().border_color(theme.border).text_xs().text_color(theme.muted_foreground).child(self.t("palette.hint")));
                 Some(self.overlay(cx, 620., body).into_any_element())
             }
             Modal::History(items) => {
