@@ -67,6 +67,41 @@ pub fn format_timestamp(unit: &TimeUnit, v: i64) -> String {
     if frac == 0 { format!("{date} {t}") } else { format!("{date} {t}.{}", format!("{frac:0width$}", width = ps.ilog10() as usize).trim_end_matches('0')) }
 }
 
+/// Arrow 内部类型名 → 用户熟悉的 SQL 类型名（`Utf8` → varchar，`Int64` → bigint，`Date32` → date …）
+pub fn friendly_type(arrow: &str) -> String {
+    let a = arrow.trim();
+    let t = match a {
+        "Utf8" | "LargeUtf8" | "Utf8View" => "varchar",
+        "Int8" => "tinyint",
+        "Int16" => "smallint",
+        "Int32" => "integer",
+        "Int64" => "bigint",
+        "UInt8" => "utinyint",
+        "UInt16" => "usmallint",
+        "UInt32" => "uinteger",
+        "UInt64" => "ubigint",
+        "Float16" | "Float32" => "float",
+        "Float64" => "double",
+        "Boolean" => "boolean",
+        "Date32" | "Date64" => "date",
+        "Binary" | "LargeBinary" | "FixedSizeBinary" => "blob",
+        "Null" => "null",
+        _ if a.starts_with("Timestamp") => "timestamp",
+        _ if a.starts_with("Time") => "time",
+        _ if a.starts_with("Interval") => "interval",
+        _ if a.starts_with("Decimal") => {
+            // Decimal128(18, 3) → decimal(18,3)
+            let inner = a.split_once('(').and_then(|(_, r)| r.strip_suffix(')')).unwrap_or("").replace(' ', "");
+            return if inner.is_empty() { "decimal".into() } else { format!("decimal({inner})") };
+        }
+        _ if a.starts_with("List") || a.starts_with("LargeList") || a.starts_with("FixedSizeList") => "list",
+        _ if a.starts_with("Struct") => "struct",
+        _ if a.starts_with("Map") => "map",
+        _ => return a.to_ascii_lowercase(),
+    };
+    t.to_string()
+}
+
 pub fn to_value(v: ValueRef) -> Value {
     match v {
         ValueRef::Null => Value::Null,
@@ -134,7 +169,7 @@ impl Driver for DuckDbDriver {
             Some(s) => {
                 let n = s.column_count();
                 null_cols = (0..n).map(|i| matches!(s.column_type(i), duckdb::arrow::datatypes::DataType::Null)).collect();
-                (n, (0..n).map(|i| Column { name: s.column_name(i).map(|x| x.to_string()).unwrap_or_default(), type_name: format!("{:?}", s.column_type(i)).to_lowercase() }).collect())
+                (n, (0..n).map(|i| Column { name: s.column_name(i).map(|x| x.to_string()).unwrap_or_default(), type_name: friendly_type(&format!("{:?}", s.column_type(i))) }).collect())
             }
             None => (0, vec![]),
         };
@@ -193,6 +228,17 @@ mod tests {
         assert_eq!(format_date(11_016), "2000-02-29");
         assert_eq!(format_date(-719_162), "0001-01-01");
         assert_eq!(format_date(2_932_896), "9999-12-31");
+    }
+
+    #[test]
+    fn arrow_types_get_sql_names() {
+        for (a, b) in [("Utf8", "varchar"), ("Int64", "bigint"), ("Int32", "integer"), ("UInt8", "utinyint"), ("Float64", "double"), ("Date32", "date"), ("Boolean", "boolean"), ("Binary", "blob"), ("Null", "null")] {
+            assert_eq!(friendly_type(a), b);
+        }
+        assert_eq!(friendly_type("Timestamp(Microsecond, None)"), "timestamp");
+        assert_eq!(friendly_type("Decimal128(18, 3)"), "decimal(18,3)");
+        assert_eq!(friendly_type("List(Field { name: \"item\" })"), "list");
+        assert_eq!(friendly_type("SomethingNew"), "somethingnew", "不认识的类型原样小写，不要吞掉");
     }
 
     #[test]

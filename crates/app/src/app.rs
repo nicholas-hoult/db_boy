@@ -26,7 +26,7 @@ mod snapshot;
 #[cfg(feature = "snapshot")]
 pub use snapshot::run as snapshot_run;
 
-actions!(db_boy, [RunQuery, RunAll, StopQuery, NewTab, CloseTab, OpenPalette, CloseModal]);
+actions!(db_boy, [RunQuery, RunAll, StopQuery, NewTab, CloseTab, OpenPalette, CloseModal, PaletteUp, PaletteDown]);
 
 pub fn keymap_path() -> std::path::PathBuf {
     store::data_dir().join("keymap.json")
@@ -53,6 +53,9 @@ pub fn bind_keys(cx: &mut gpui_kit::App) -> Option<String> {
             _ => {}
         }
     }
+    // 命令面板内的上下选择（固定，不走 keymap.json；只在面板的 key context 里生效，不影响编辑器光标）
+    binds.push(KeyBinding::new("up", PaletteUp, Some("DbBoyPalette")));
+    binds.push(KeyBinding::new("down", PaletteDown, Some("DbBoyPalette")));
     cx.bind_keys(binds);
     err
 }
@@ -236,6 +239,12 @@ pub struct Shell {
     pending_tabs: Vec<(Option<String>, String, String)>,
     explain_next: bool,
     autorun: Option<String>,
+    palette_sel: usize,
+    palette_scroll: ScrollHandle,
+    toast_seen: Option<(String, std::time::Instant)>,
+    last_session: String,
+    last_session_check: std::time::Instant,
+    lang_refresh: bool,
     transfer_stats: Option<drivers::dump::DumpStats>,
     picked: Option<(FilePurpose, std::path::PathBuf)>,
     import_rows: usize,
@@ -320,6 +329,12 @@ impl Shell {
             pending_tabs: vec![],
             explain_next: false,
             autorun: None,
+            palette_sel: 0,
+            palette_scroll: ScrollHandle::new(),
+            toast_seen: None,
+            last_session: String::new(),
+            last_session_check: std::time::Instant::now(),
+            lang_refresh: false,
             transfer_stats: None,
             picked: None,
             import_rows: 0,
@@ -329,7 +344,14 @@ impl Shell {
             focus: cx.focus_handle(),
             _poll: poll,
         };
-        app.new_tab(None, "", window, cx);
+        if !app.restore_session(window, cx) {
+            app.new_tab(None, "", window, cx);
+        }
+        cx.on_app_quit(|this: &mut Self, cx| {
+            this.save_session(cx);
+            async {}
+        })
+        .detach();
         if let Some(e) = keymap_error {
             app.toast = Some(trf(lang, "keymap.error", &[&e]));
             app.toast_ok = false;
@@ -344,6 +366,25 @@ impl Shell {
     // ---------- 事件 ----------
     fn drain(&mut self, cx: &mut Context<Self>) {
         let mut dirty = false;
+        // 提示自动消失：成功 6 秒，错误 15 秒（给用户时间读）
+        match self.toast.clone() {
+            Some(t) => {
+                if self.toast_seen.as_ref().is_none_or(|(s, _)| *s != t) {
+                    self.toast_seen = Some((t, std::time::Instant::now()));
+                } else if let Some((_, at)) = &self.toast_seen {
+                    if at.elapsed() > Duration::from_secs(if self.toast_ok { 6 } else { 15 }) {
+                        self.toast = None;
+                        self.toast_seen = None;
+                        dirty = true;
+                    }
+                }
+            }
+            None => self.toast_seen = None,
+        }
+        if self.last_session_check.elapsed() > Duration::from_secs(10) {
+            self.last_session_check = std::time::Instant::now();
+            self.save_session(cx);
+        }
         let mut pending_rows: HashMap<u64, Vec<Vec<core_db::Value>>> = HashMap::new();
         let mut events = vec![];
         while let Ok(e) = self.events_rx.try_recv() {
@@ -920,6 +961,7 @@ impl Shell {
 
     fn set_lang(&mut self, lang: Lang, cx: &mut Context<Self>) {
         self.lang = lang;
+        self.lang_refresh = true;
         let _ = self.store.set_setting("lang", lang.code());
         cx.notify();
     }
@@ -2382,6 +2424,68 @@ impl Shell {
     }
 }
 
+// ---------- 会话恢复 ----------
+impl Shell {
+    /// 把打开的标签页存起来，下次启动还原；内容没变就不写库
+    fn save_session(&mut self, cx: &mut Context<Self>) {
+        let sess = store::session::Session {
+            tabs: self.tabs.iter().map(|t| store::session::SessionTab { title: t.title.clone(), conn: t.conn.clone(), sql: t.editor.read(cx).value().to_string() }).collect(),
+            active: self.active,
+        };
+        let enc = store::session::encode(&sess);
+        if enc != self.last_session {
+            let _ = self.store.set_setting("session", &enc);
+            self.last_session = enc;
+        }
+    }
+
+    fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let sess = store::session::decode(&self.store.setting("session").unwrap_or_default());
+        if sess.tabs.is_empty() || store::session::is_trivial(&sess) {
+            return false;
+        }
+        for t in &sess.tabs {
+            let conn = t.conn.clone().filter(|c| self.connections.iter().any(|x| x.id == *c));
+            if let Some(c) = &conn {
+                self.connect(c, cx);
+            }
+            self.new_tab(conn, &t.sql, window, cx);
+            if let Some(tab) = self.tabs.last_mut() {
+                tab.title = t.title.clone();
+            }
+        }
+        self.active = sess.active.min(self.tabs.len() - 1);
+        true
+    }
+}
+
+// ---------- 命令面板键盘操作 ----------
+impl Shell {
+    fn palette_query(&self, cx: &App) -> String {
+        match &self.modal {
+            Modal::Palette(i) => i.read(cx).value().to_string(),
+            _ => String::new(),
+        }
+    }
+
+    fn palette_move(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let n = self.palette_items(&self.palette_query(cx)).len();
+        if n == 0 {
+            return;
+        }
+        self.palette_sel = (self.palette_sel as i32 + delta).rem_euclid(n as i32) as usize; // 首尾循环
+        self.palette_scroll.scroll_to_item(self.palette_sel);
+        cx.notify();
+    }
+
+    fn palette_run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.palette_items(&self.palette_query(cx));
+        if let Some((_, _, _, it)) = items.into_iter().nth(self.palette_sel) {
+            self.run_pitem(it, window, cx);
+        }
+    }
+}
+
 // ---------- 补全目录 ----------
 impl Shell {
     /// 把已读取的表/列缓存整理给每个标签的补全器
@@ -2533,6 +2637,16 @@ impl Shell {
         let ph = self.t("palette.placeholder");
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
         cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { .. } => this.palette_run_selected(window, cx),
+            InputEvent::Change => {
+                this.palette_sel = 0;
+                this.palette_scroll.scroll_to_item(0);
+            }
+            _ => {}
+        })
+        .detach();
+        self.palette_sel = 0;
         let h = input.read(cx).focus_handle(cx);
         self.modal = Modal::Palette(input);
         window.defer(cx, move |window, cx| h.focus(window, cx));
@@ -2819,9 +2933,12 @@ impl Shell {
                 let q = input.read(cx).value().to_string();
                 let items = self.palette_items(&q);
                 let empty = items.is_empty();
+                let sel = self.palette_sel.min(items.len().saturating_sub(1));
+                let scroll = self.palette_scroll.clone();
                 let body = v_flex()
+                    .key_context("DbBoyPalette")
                     .child(div().p_2().border_b_1().border_color(theme.border).child(Input::new(&input).appearance(false)))
-                    .child(v_flex().p_1().max_h(px(420.)).id("palette-list").overflow_y_scroll().children(items.into_iter().enumerate().map(|(i, (icon, label, hint, it))| {
+                    .child(v_flex().p_1().max_h(px(420.)).id("palette-list").overflow_y_scroll().track_scroll(&scroll).children(items.into_iter().enumerate().map(|(i, (icon, label, hint, it))| {
                         h_flex()
                             .id(("pal", i))
                             .h(px(34.))
@@ -2830,6 +2947,7 @@ impl Shell {
                             .items_center()
                             .rounded_md()
                             .cursor_pointer()
+                            .when(i == sel, |d| d.bg(theme.accent))
                             .hover(|s| s.bg(theme.accent))
                             .child(Icon::new(icon).size_4().text_color(theme.muted_foreground))
                             .child(div().flex_1().truncate().text_sm().child(label))
@@ -2993,6 +3111,14 @@ impl Render for Shell {
                 .detach();
             }
         }
+        if std::mem::take(&mut self.lang_refresh) {
+            let l = self.lang;
+            self.search.update(cx, |s, cx| s.set_placeholder(tr(l, "sidebar.search"), window, cx));
+            for t in &self.tabs {
+                t.editor.update(cx, |e, cx| e.set_placeholder(tr(l, "editor.placeholder"), window, cx));
+                t.filter.update(cx, |f, cx| f.set_placeholder(tr(l, "grid.filter"), window, cx));
+            }
+        }
         for (conn, text, title) in std::mem::take(&mut self.pending_tabs) {
             self.new_tab(conn, &text, window, cx);
             if let Some(t) = self.tabs.last_mut() {
@@ -3025,6 +3151,8 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &CloseTab, w, cx| this.close_tab(this.active, w, cx)))
             .on_action(cx.listener(|this, _: &OpenPalette, w, cx| this.open_palette(w, cx)))
+            .on_action(cx.listener(|this, _: &PaletteUp, _, cx| this.palette_move(-1, cx)))
+            .on_action(cx.listener(|this, _: &PaletteDown, _, cx| this.palette_move(1, cx)))
             .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
                 if this.edit.is_some() {
                     this.edit = None;

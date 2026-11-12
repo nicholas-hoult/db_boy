@@ -37,7 +37,83 @@ fn make_demo_db2(path: &str) {
     }
 }
 
+/// 性能实测（`DBBOY_PERF=1`）：流式加载 100 万行，测加载期间/空闲/滚到中间与末尾的帧耗时与内存。
+fn perf(window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut gpui_kit::App) {
+    use std::time::Instant;
+    cx.spawn(async move |cx| {
+        let frame = |cx: &mut AsyncApp| -> f64 {
+            let t = Instant::now();
+            let _ = cx.update_window(window, |_, w, _| w.render_to_image());
+            t.elapsed().as_secs_f64() * 1000.0
+        };
+        let rss = || -> u64 {
+            let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().unwrap_or(0) / 1024
+        };
+        let _ = shell.update(cx, |s, cx| {
+            let mut c = ConnectionConfig::new("perf", "perf", Engine::Sqlite);
+            c.database = ":memory:".into();
+            s.connections.push(c);
+            s.connect("perf", cx);
+        });
+        cx.background_executor().timer(Duration::from_millis(1500)).await;
+        let idle_before = frame(cx);
+        let rss0 = rss();
+        let sql = "with recursive c(x) as (select 1 union all select x+1 from c where x<1000000) select x as id, 'Customer ' || x as name, x*1.5 as amount, case when x%7=0 then null else 'note '||x end as note, '2026-11-12' as day from c";
+        let t0 = Instant::now();
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                s.new_tab(Some("perf".into()), sql, w, cx);
+                s.run(false, true, cx);
+            })
+        });
+        let mut during: Vec<f64> = vec![];
+        let mut peak_rss = 0;
+        let rows = loop {
+            cx.background_executor().timer(Duration::from_millis(200)).await;
+            during.push(frame(cx));
+            peak_rss = peak_rss.max(rss());
+            let st = shell.update(cx, |s, cx| {
+                let t = &s.tabs[s.active];
+                (t.running, t.table.read(cx).delegate().buffer.len())
+            });
+            if !st.0 {
+                break st.1;
+            }
+            if t0.elapsed().as_secs() > 120 {
+                break 0;
+            }
+        };
+        let load_ms = t0.elapsed().as_millis();
+        let rss_loaded = rss();
+        let idle_after = (0..5).map(|_| frame(cx)).sum::<f64>() / 5.0;
+        let mut at = |row: usize, cx: &mut AsyncApp| -> f64 {
+            let _ = shell.update(cx, |s, cx| {
+                let t = s.tabs[s.active].table.clone();
+                t.update(cx, |t, cx| t.scroll_to_row(row, cx));
+            });
+            let mut v = vec![];
+            for _ in 0..5 {
+                v.push(frame(cx));
+            }
+            v.iter().sum::<f64>() / v.len() as f64
+        };
+        let mid = at(rows / 2, cx);
+        let end = at(rows.saturating_sub(1), cx);
+        let top = at(0, cx);
+        let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+        let max = during.iter().cloned().fold(0.0, f64::max);
+        eprintln!("PERF rows={rows} 加载总耗时={load_ms}ms 内存: 空闲={rss0}MB 加载中峰值={peak_rss}MB 加载后={rss_loaded}MB");
+        eprintln!("PERF 帧耗时(ms): 空闲(无数据)={idle_before:.1} 加载期间 平均={:.1} 最大={max:.1} | 加载后空闲={idle_after:.1} | 滚到中间={mid:.1} 末尾={end:.1} 顶部={top:.1}", avg(&during));
+        let _ = cx.update(|cx| cx.quit());
+    })
+    .detach();
+}
+
 pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut gpui_kit::App) {
+    if std::env::var("DBBOY_PERF").is_ok() {
+        return perf(window, shell, cx);
+    }
     cx.spawn(async move |cx| {
         std::fs::create_dir_all(&dir).expect("建不了截图目录");
         let db = dir.join("demo.db").to_string_lossy().to_string();

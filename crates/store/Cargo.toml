@@ -8,5 +8,6 @@ description = "db_boy 本地持久化：连接、历史、片段、设置；密�
 [dependencies]
 core_db = { path = "../core" }
 rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 keyring = { version = "3", features = ["apple-native"] }

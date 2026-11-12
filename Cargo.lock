@@ -6914,6 +6914,7 @@ dependencies = [
  "core_db",
  "keyring",
  "rusqlite",
+ "serde",
  "serde_json",
 ]
 

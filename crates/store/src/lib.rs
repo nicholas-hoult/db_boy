@@ -2,6 +2,7 @@
 
 pub mod import;
 pub mod keymap;
+pub mod session;
 
 use core_db::{AccessMode, ConnectionConfig, Engine};
 use rusqlite::{Connection, params};
