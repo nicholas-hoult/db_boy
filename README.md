@@ -22,6 +22,7 @@ Rust + GPUI 原生数据库管理器。目标：启动快、内存低、百万�
 cargo run -p db_boy                      # 启动
 cargo test --workspace                   # 全部单测
 cargo run -p dbboy -- mcp --mode readonly   # MCP 服务（连接取自应用已保存的连接）
+scripts/bundle.sh                        # 打包 target/release/db_boy.app 与 db_boy.dmg（含 dbboy 命令行）
 cargo run -p db_boy --features snapshot -- --snapshot <目录>   # 离屏渲染多张 PNG 自查界面
 cargo run --release -p drivers --example bench -- 1000000      # 数据层基准
 ```
