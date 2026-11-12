@@ -1533,9 +1533,9 @@ impl Shell {
             } else {
                 Icon::new(r.icon).size_3p5().text_color(if r.pk { theme.warning } else { theme.muted_foreground }).into_any_element()
             })
-            .child(div().flex_1().truncate().text_sm().when(r.is_conn, |d| d.font_weight(FontWeight::MEDIUM)).child(r.label.clone()))
+            .child(div().flex_1().min_w_0().truncate().text_sm().when(r.is_conn, |d| d.font_weight(FontWeight::MEDIUM)).child(r.label.clone()))
             .when(!r.is_conn && !r.detail.is_empty(), |d| d.child(div().text_xs().text_color(theme.muted_foreground).child(r.detail.clone())))
-            .when(r.is_conn && !r.detail.is_empty(), |d| d.child(div().px_1().h(px(16.)).flex().items_center().rounded(px(3.)).bg(theme.muted_foreground.opacity(0.12)).text_color(theme.muted_foreground).text_size(px(10.)).font_family(crate::theme::MONO).child(r.detail.clone())))
+            .when(r.is_conn && !r.detail.is_empty(), |d| d.child(div().px_1().h(px(16.)).flex_shrink_0().flex().items_center().rounded(px(3.)).bg(theme.muted_foreground.opacity(0.12)).text_color(theme.muted_foreground).text_size(px(10.)).font_family(crate::theme::MONO).child(r.detail.clone())))
             .when(connecting, |d| d.child(Icon::new(IconName::LoaderCircle).size_3p5().text_color(theme.muted_foreground)))
             .when(is_table && !r.is_conn, |d| {
                 let (conn, table) = (r.conn.clone(), r.label.clone());
@@ -1578,8 +1578,7 @@ impl Shell {
             .gap_1()
             .items_end()
             .flex_shrink_0()
-            .border_b_1()
-            .border_color(theme.border)
+            .bg(theme.sidebar)
             .children(self.tabs.iter().enumerate().map(|(i, t)| {
                 let active = i == self.active;
                 let color = t.conn.as_ref().and_then(|c| self.connections.iter().find(|x| x.id == *c)).map(|c| c.color);
@@ -1743,7 +1742,7 @@ impl Shell {
                                 }))
                                 .into_any_element()
                         }
-                        (Some(t), None) => DataTable::new(&t).stripe(true).into_any_element(),
+                        (Some(t), None) => DataTable::new(&t).stripe(true).bordered(false).into_any_element(),
                         _ => div().into_any_element(),
                     })))),
             )
@@ -1763,8 +1762,6 @@ impl Shell {
                 .gap_2()
                 .items_center()
                 .flex_shrink_0()
-                .border_b_1()
-                .border_color(theme.border)
                 .child(Icon::new(IconName::ListFilter).size_4().text_color(theme.muted_foreground))
                 .child(div().flex_1().child(Input::new(&filter).appearance(false)))
                 .when_some(order, |d, (col, desc)| {

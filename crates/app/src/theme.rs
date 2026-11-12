@@ -137,7 +137,7 @@ pub fn apply(cx: &mut App, p: &Palette) {
         k.table_hover = c(p.surface);
         k.table_active = c(p.accent_tint);
         k.table_active_border = c(p.accent);
-        k.table_row_border = c(p.border).opacity(0.6);
+        k.table_row_border = c(p.border).opacity(0.3);
         k.table_foot = c(p.sidebar);
         k.table_foot_foreground = c(p.muted);
 
