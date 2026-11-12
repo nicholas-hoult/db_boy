@@ -32,6 +32,20 @@ pub fn policy(mode: &str, has_root_cert: bool) -> Result<TlsPolicy, String> {
     }
 }
 
+/// 界面上可选的 sslmode，顺序即显示顺序。
+pub const MODES: [&str; 6] = ["prefer", "disable", "allow", "require", "verify-ca", "verify-full"];
+
+/// 把配置里存的字符串对应到 `MODES` 里的某一项（空或不认识的按 prefer，大小写/空白不敏感）。
+pub fn canonical(mode: &str) -> &'static str {
+    let m = mode.trim().to_ascii_lowercase();
+    MODES.iter().copied().find(|x| *x == m).unwrap_or("prefer")
+}
+
+/// 该模式下是否需要/可以填根证书（表单据此显示证书路径输入框）。
+pub fn uses_root_cert(mode: &str) -> bool {
+    matches!(canonical(mode), "require" | "verify-ca" | "verify-full")
+}
+
 /// 连接尝试的方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attempt {
@@ -123,5 +137,23 @@ mod tests {
         for m in ["require", "verify-ca", "verify-full"] {
             assert_eq!(at(m), [Attempt::Tls], "{m} 只能走 TLS");
         }
+    }
+
+    /// 为什么测：表单的当前选中项靠它还原；映射错了，编辑已有连接时按钮高亮的是别的模式，保存就会悄悄改掉安全级别。
+    #[test]
+    fn canonical_maps_stored_value_to_a_listed_mode() {
+        assert_eq!(canonical(""), "prefer");
+        assert_eq!(canonical("garbage"), "prefer");
+        assert_eq!(canonical(" VERIFY-FULL "), "verify-full");
+        for m in MODES {
+            assert_eq!(canonical(m), m);
+            assert!(policy(m, false).is_ok(), "{m} 必须是 policy 认识的模式");
+        }
+    }
+
+    #[test]
+    fn root_cert_input_only_for_modes_that_can_use_it() {
+        assert!(!uses_root_cert("prefer") && !uses_root_cert("disable") && !uses_root_cert("allow"));
+        assert!(uses_root_cert("require") && uses_root_cert("verify-ca") && uses_root_cert("verify-full"));
     }
 }

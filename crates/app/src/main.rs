@@ -18,7 +18,8 @@ fn main() {
         let keymap_error = app::bind_keys(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(size(px(1360.), px(860.)), cx)),
-            titlebar: Some(TitlebarOptions { title: Some("db_boy".into()), ..Default::default() }),
+            // 标题栏与内容一体：系统标题栏透明、内容铺到窗口顶，红绿灯落在侧栏顶部；顶部一条 38px 的区域既是侧栏标题也是拖动窗口的把手
+            titlebar: Some(TitlebarOptions { title: Some("db_boy".into()), appears_transparent: true, traffic_light_position: Some(point(px(14.), px(13.))) }),
             ..Default::default()
         };
         let (window, shell) = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| app::Shell::new(window, cx, keymap_error.clone()))).expect("无法打开窗口");

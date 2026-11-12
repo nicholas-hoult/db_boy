@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use gpui_kit::component::highlighter::{HighlightTheme, ThemeStyle};
+use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use palette::Palette;
@@ -176,6 +176,7 @@ pub fn apply(cx: &mut App, p: &Palette) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::component::highlighter::ThemeStyle;
 
     fn color_of(s: Option<ThemeStyle>) -> Option<Hsla> {
         s.and_then(|s| HighlightStyle::from(s).color)

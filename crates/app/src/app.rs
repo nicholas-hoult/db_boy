@@ -122,6 +122,8 @@ struct ConnForm {
     ssh_port: Entity<InputState>,
     ssh_user: Entity<InputState>,
     ssh_key: Entity<InputState>,
+    ssl_mode: &'static str,
+    ssl_root_cert: Entity<InputState>,
     message: Option<(bool, String)>,
 }
 
@@ -1306,6 +1308,7 @@ impl Shell {
         let ssh_port = mk(window, cx, "ssh.port", ssh.as_ref().map(|s| s.port.to_string()).unwrap_or_else(|| "22".into()));
         let ssh_user = mk(window, cx, "ssh.user", ssh.as_ref().map(|s| s.user.clone()).unwrap_or_default());
         let ssh_key = mk(window, cx, "ssh.key", ssh.as_ref().and_then(|s| s.key_path.clone()).unwrap_or_default());
+        let ssl_root_cert = mk(window, cx, "ssl.root_cert", c.ssl_root_cert.clone());
         // 粘贴 URL → 自动填充其余字段
         cx.subscribe_in(&url, window, |this, state, ev: &InputEvent, window, cx| {
             if !matches!(ev, InputEvent::Change) {
@@ -1322,12 +1325,14 @@ impl Shell {
                     set(&f.user, cfg.user.clone(), window, cx);
                     set(&f.password, cfg.password.clone(), window, cx);
                     set(&f.database, cfg.database.clone(), window, cx);
+                    f.ssl_mode = sqlkit::sslmode::canonical(&cfg.ssl_mode);
+                    set(&f.ssl_root_cert, cfg.ssl_root_cert.clone(), window, cx);
                     cx.notify();
                 }
             }
         })
         .detach();
-        self.modal = Modal::Conn(Box::new(ConnForm { editing, engine: c.engine, access: c.access, color: if existing.is_some() { c.color } else { COLORS[self.connections.len() % COLORS.len()] }, url, name, host, port, user, password, database, group, ssh_on: ssh.is_some(), ssh_host, ssh_port, ssh_user, ssh_key, message: None }));
+        self.modal = Modal::Conn(Box::new(ConnForm { editing, engine: c.engine, access: c.access, color: if existing.is_some() { c.color } else { COLORS[self.connections.len() % COLORS.len()] }, url, name, host, port, user, password, database, group, ssh_on: ssh.is_some(), ssh_host, ssh_port, ssh_user, ssh_key, ssl_mode: sqlkit::sslmode::canonical(&c.ssl_mode), ssl_root_cert, message: None }));
         cx.notify();
     }
 
@@ -1349,6 +1354,10 @@ impl Shell {
             sc.user = v(&f.ssh_user);
             sc.key_path = Some(v(&f.ssh_key)).filter(|k| !k.is_empty());
             c.ssh = Some(sc);
+        }
+        if f.engine == Engine::Postgres {
+            c.ssl_mode = f.ssl_mode.to_string();
+            c.ssl_root_cert = if sqlkit::sslmode::uses_root_cert(f.ssl_mode) { v(&f.ssl_root_cert).trim().to_string() } else { String::new() };
         }
         if c.name.trim().is_empty() {
             c.name = if f.engine.is_file() { c.database.rsplit('/').next().unwrap_or("sqlite").to_string() } else { c.host.clone() };
@@ -1399,17 +1408,18 @@ impl Shell {
         let theme = cx.theme().clone();
         let empty = self.connections.is_empty();
         v_flex()
-            .w(px(288.))
-            .h_full()
-            .flex_shrink_0()
+            .size_full()
             .bg(theme.sidebar)
             .border_r_1()
             .border_color(theme.border)
             .child(
                 h_flex()
-                    .px_3()
-                    .pt_3()
-                    .pb_2()
+                    .window_control_area(WindowControlArea::Drag)
+                    .h(px(38.))
+                    .flex_shrink_0()
+                    // macOS：左侧留出红绿灯的位置（14px 起、约 52px 宽）
+                    .pl(px(if cfg!(target_os = "macos") { 78. } else { 12. }))
+                    .pr_2()
                     .gap_2()
                     .items_center()
                     .child(h_flex().flex_1().gap_1p5().items_baseline().child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child(self.t("sidebar.connections"))).child(div().text_xs().font_family(crate::theme::MONO).text_color(theme.muted_foreground.opacity(0.7)).child(self.connections.len().to_string())))
@@ -1611,6 +1621,7 @@ impl Shell {
                 let conn = this.tabs.get(this.active).and_then(|t| t.conn.clone());
                 this.new_tab(conn, "", w, cx)
             })))
+            .child(div().flex_1().h_full().min_w(px(48.)).window_control_area(WindowControlArea::Drag))
     }
 
     fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1811,7 +1822,10 @@ impl Shell {
             .child(text)
             .when(truncated, |d| d.child(div().text_color(theme.warning).child(trf(self.lang, "result.truncated", &[&ROW_LIMIT.to_string()]))))
             .child(div().flex_1())
-            .when_some(self.toast.clone(), |d, t| d.child(div().text_color(if self.toast_ok { theme.success } else { theme.danger }).max_w(px(480.)).truncate().child(t)))
+            .when_some(self.toast.clone(), |d, t| {
+                let id = SharedString::from(format!("toast-{t}"));
+                d.child(div().text_color(if self.toast_ok { theme.success } else { theme.danger }).max_w(px(480.)).truncate().child(t).with_animation(id, Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), |d, t| d.opacity(t)))
+            })
             .when_some(conn, |d, c| d.child(h_flex().gap_1p5().items_center().child(div().size(px(6.)).rounded_full().bg(Hsla::from(rgb(c.color)))).child(format!("{} · {}", c.engine.label(), c.name))))
     }
 }
@@ -2835,6 +2849,21 @@ impl Shell {
 
     fn overlay(&self, cx: &mut Context<Self>, w: f32, body: impl IntoElement) -> impl IntoElement {
         let theme = cx.theme().clone();
+        // 打开时：遮罩淡入、面板淡入并从下方 10px 滑到位（约 160ms，先快后慢）。元素 id 固定，弹窗关闭后状态释放，下次打开重新播放。
+        let panel = div()
+            .id("modal")
+            .occlude()
+            .w(px(w))
+            .max_h(px(700.))
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .border_1()
+            .border_color(theme.border)
+            .rounded(px(10.))
+            .shadow_lg()
+            .overflow_y_scroll()
+            .child(body)
+            .with_animation("modal-in", Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()), |d, t| d.opacity(0.4 + 0.6 * t).mt(px(10. * (1. - t))));
         div()
             .absolute()
             .size_full()
@@ -2845,21 +2874,42 @@ impl Shell {
             .justify_center()
             .items_start()
             .pt(px(90.))
-            .child(
-                div()
-                    .id("modal")
-                    .occlude()
-                    .w(px(w))
-                    .max_h(px(700.))
-                    .bg(theme.popover)
-                    .text_color(theme.popover_foreground)
-                    .border_1()
-                    .border_color(theme.border)
-                    .rounded(px(8.))
-                    .shadow_md()
-                    .overflow_y_scroll()
-                    .child(body),
-            )
+            .child(panel)
+            .with_animation("overlay-in", Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()), |d, t| d.opacity(t))
+    }
+
+    /// 带固定底栏的弹窗：内容区可滚动、底栏（按钮）始终可见；最大高度随窗口，小窗口也不会把按钮挤出去。
+    fn overlay_with_footer(&self, window: &Window, cx: &mut Context<Self>, w: f32, body: impl IntoElement, footer: impl IntoElement) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let max_h = (window.viewport_size().height - px(110.)).max(px(320.)).min(px(760.));
+        let panel = v_flex()
+            .id("modal")
+            .occlude()
+            .w(px(w))
+            .max_h(max_h)
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .border_1()
+            .border_color(theme.border)
+            .rounded(px(10.))
+            .shadow_lg()
+            .overflow_hidden()
+            // 不能用 flex_1：外层高度是自动的，flex-basis 为 0 会把内容区压成 0 高
+            .child(div().id("modal-body").min_h_0().overflow_y_scroll().child(body))
+            .child(footer)
+            .with_animation("modal-in", Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()), |d, t| d.opacity(0.4 + 0.6 * t).mt(px(10. * (1. - t))));
+        div()
+            .absolute()
+            .size_full()
+            .top_0()
+            .left_0()
+            .bg(gpui_kit::black().opacity(0.45))
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(60.))
+            .child(panel)
+            .with_animation("overlay-in", Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()), |d, t| d.opacity(t))
     }
 
     fn field(&self, label: &'static str, input: &Entity<InputState>, cx: &App) -> impl IntoElement {
@@ -2881,7 +2931,6 @@ impl Shell {
 
     fn render_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme().clone();
-        let _ = window;
         match &self.modal {
             Modal::None => None,
             Modal::Er(_) => self.render_er(cx),
@@ -2896,6 +2945,8 @@ impl Shell {
                 let (url, name, host, port, user, password, database, group) = (f.url.clone(), f.name.clone(), f.host.clone(), f.port.clone(), f.user.clone(), f.password.clone(), f.database.clone(), f.group.clone());
                 let (engine, access, color, msg) = (f.engine, f.access, f.color, f.message.clone());
                 let (ssh_on, ssh_host, ssh_port, ssh_user, ssh_key) = (f.ssh_on, f.ssh_host.clone(), f.ssh_port.clone(), f.ssh_user.clone(), f.ssh_key.clone());
+                let (ssl_mode, ssl_root_cert) = (f.ssl_mode, f.ssl_root_cert.clone());
+                let ssl_modes: Vec<(&'static str, String)> = sqlkit::sslmode::MODES.iter().map(|m| (*m, m.to_string())).collect();
                 let body = v_flex()
                     .p_5()
                     .gap_3()
@@ -2927,6 +2978,15 @@ impl Shell {
                                 }))
                         }))),
                     )
+                    .when(engine == Engine::Postgres, |d| {
+                        d.child(
+                            v_flex()
+                                .gap_2()
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(self.t("ssl.title")))
+                                .child(self.seg("ssl", ssl_modes, ssl_mode, cx, |f, v| f.ssl_mode = v))
+                                .when(sqlkit::sslmode::uses_root_cert(ssl_mode), |d| d.child(self.field("ssl.root_cert", &ssl_root_cert, cx))),
+                        )
+                    })
                     .when(!sqlite, |d| {
                         let (ssh_on, sh, sp, su, sk) = (ssh_on, ssh_host.clone(), ssh_port.clone(), ssh_user.clone(), ssh_key.clone());
                         d.child(
@@ -2950,11 +3010,14 @@ impl Shell {
                         )
                     })
                     .when_some(msg, |d, (ok, m)| d.child(div().text_sm().text_color(if ok { theme.success } else { theme.danger }).child(m)))
-                    .child(
-                        h_flex()
+                    ;
+                let footer = h_flex()
                             .gap_2()
                             .justify_end()
-                            .pt_2()
+                            .px_5()
+                            .py_3()
+                            .border_t_1()
+                            .border_color(theme.border)
                             .child(Button::new("test").outline().small().label(self.t("conn.test")).on_click(cx.listener(|this, _, _, cx| {
                                 if let Modal::Conn(f) = &this.modal {
                                     let cfg = this.form_config(f, cx);
@@ -2966,9 +3029,8 @@ impl Shell {
                                 this.modal = Modal::None;
                                 cx.notify();
                             })))
-                            .child(Button::new("save").primary().small().label(self.t("conn.save")).on_click(cx.listener(|this, _, _, cx| this.save_form(cx)))),
-                    );
-                Some(self.overlay(cx, 560., body).into_any_element())
+                            .child(Button::new("save").primary().small().label(self.t("conn.save")).on_click(cx.listener(|this, _, _, cx| this.save_form(cx))));
+                Some(self.overlay_with_footer(window, cx, 560., body, footer).into_any_element())
             }
             Modal::Palette(input) => {
                 let input = input.clone();
@@ -3207,7 +3269,11 @@ impl Render for Shell {
                     cx.notify();
                 }
             }))
-            .child(h_flex().size_full().child(self.render_sidebar(window, cx)).child(v_flex().flex_1().min_w_0().h_full().child(h_flex().flex_1().min_h_0().child(div().flex_1().min_w_0().h_full().child(self.render_main(window, cx))).children(detail)).child(self.render_status(cx))))
+            .child(
+                h_resizable("shell")
+                    .child(resizable_panel().size(px(280.)).size_range(px(200.)..px(520.)).child(self.render_sidebar(window, cx)))
+                    .child(resizable_panel().child(v_flex().size_full().min_w_0().child(h_flex().flex_1().min_h_0().child(div().flex_1().min_w_0().h_full().child(self.render_main(window, cx))).children(detail)).child(self.render_status(cx)))),
+            )
             .children(modal)
     }
 }
