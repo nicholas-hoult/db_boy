@@ -1197,20 +1197,21 @@ impl Shell {
                 )
                 .when_some(note, |d, n| d.child(div().px_3().py_2().text_xs().text_color(theme.muted_foreground).child(n)))
                 .child(
-                    v_flex().id("detail-scroll").flex_1().overflow_y_scroll().p_2().gap_2().children(names.into_iter().zip(vals).enumerate().map(|(ci, (name, v))| {
+                    v_flex().id("detail-scroll").flex_1().overflow_y_scroll().p_2().gap_0p5().children(names.into_iter().zip(vals).enumerate().map(|(ci, (name, v))| {
                         let is_pk = pk_names.contains(&name);
                         let ty = types.get(ci).cloned().unwrap_or_default();
                         let text = v.to_plain();
                         let is_null = v.is_null();
                         let editing_this = editing.as_ref().filter(|(r, c, _)| *r == row && *c == ci).map(|(_, _, i)| i.clone());
                         let copy_text = text.clone();
+                        let fgroup = SharedString::from(format!("field-{ci}"));
                         v_flex()
+                            .group(fgroup.clone())
                             .gap_1()
-                            .p_2()
+                            .px_2()
+                            .py_2()
                             .rounded(px(5.))
-                            .bg(theme.background)
-                            .border_1()
-                            .border_color(theme.border)
+                            .hover(|s| s.bg(theme.muted))
                             .child(
                                 h_flex()
                                     .gap_1p5()
@@ -1219,11 +1220,11 @@ impl Shell {
                                     .when(is_pk, |d| d.child(Icon::new(IconName::Key).size_3().text_color(theme.primary)))
                                     .child(div().text_xs().font_family(crate::theme::MONO).text_color(theme.muted_foreground.opacity(0.75)).child(ty))
                                     .child(div().flex_1())
-                                    .when(can_edit && !is_pk && editing_this.is_none(), |d| {
+                                    .child(h_flex().gap_0p5().when(editing_this.is_none(), |d| d.invisible().group_hover(fgroup.clone(), |s| s.visible())).child(h_flex().gap_0p5().when(can_edit && !is_pk && editing_this.is_none(), |d| {
                                         d.child(Button::new(("edit-f", ci)).ghost().xsmall().icon(IconName::Pencil).tooltip(self.t("detail.edit")).on_click(cx.listener(move |this, _, w, cx| this.start_edit(row, ci, w, cx))))
                                             .child(Button::new(("null-f", ci)).ghost().xsmall().label("NULL").tooltip(self.t("detail.set_null")).on_click(cx.listener(move |this, _, _, cx| this.preview_update(ix, row, ci, sqlkit::dml::Lit::Null, cx))))
                                     })
-                                    .child(Button::new(("copy-f", ci)).ghost().xsmall().icon(IconName::Copy).tooltip(self.t("detail.copy_value")).on_click(cx.listener(move |this, _, _, cx| this.copy_text(copy_text.clone(), cx)))),
+                                    .child(Button::new(("copy-f", ci)).ghost().xsmall().icon(IconName::Copy).tooltip(self.t("detail.copy_value")).on_click(cx.listener(move |this, _, _, cx| this.copy_text(copy_text.clone(), cx)))))),
                             )
                             .child(match editing_this {
                                 Some(input) => Input::new(&input).into_any_element(),
@@ -1433,41 +1434,7 @@ impl Shell {
                     .pt_6()
                     .gap_1()
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(self.t("sidebar.empty")))
-                    .child(div().pb_3().text_xs().text_color(theme.muted_foreground).child(self.t("sidebar.empty_hint")))
-                    .child(
-                        h_flex()
-                            .id("empty-new")
-                            .h(px(32.))
-                            .px_2()
-                            .gap_2()
-                            .items_center()
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .bg(theme.primary)
-                            .text_color(theme.primary_foreground)
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(Icon::new(IconName::Plus).size_4())
-                            .child(self.t("sidebar.new"))
-                            .on_click(cx.listener(|this, _, w, cx| this.open_conn_form(None, w, cx))),
-                    )
-                    .child(
-                        h_flex()
-                            .id("empty-palette")
-                            .h(px(32.))
-                            .px_2()
-                            .gap_2()
-                            .items_center()
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .hover(|s| s.bg(theme.sidebar_accent))
-                            .child(Icon::new(IconName::Command).size_4())
-                            .child(div().flex_1().child(self.t("palette.placeholder")))
-                            .child(div().text_xs().child("⌘K"))
-                            .on_click(cx.listener(|this, _, w, cx| this.open_palette(w, cx))),
-                    )
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(self.t("sidebar.empty_hint")))
                     .into_any_element()
             } else {
                 uniform_list(
@@ -1717,7 +1684,7 @@ impl Shell {
                     .child(div().pt_2().text_2xl().font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child(self.t("welcome.title")))
                     .child(div().text_sm().text_color(theme.muted_foreground).child(self.t("welcome.subtitle"))),
             )
-            .child(v_flex().w(px(360.)).gap_2().children(cards.into_iter().enumerate().map(|(i, (icon, key, item, primary))| {
+            .child(v_flex().w(px(420.)).gap_2().children(cards.into_iter().enumerate().map(|(i, (icon, key, item, primary))| {
                 h_flex()
                     .id(("welcome-card", i))
                     .h(px(44.))
@@ -1731,7 +1698,7 @@ impl Shell {
                     .when(primary, |d| d.bg(theme.primary).text_color(theme.primary_foreground).hover(|s| s.bg(theme.primary.opacity(0.9))))
                     .when(!primary, |d| d.border_1().border_color(theme.border).bg(theme.muted).text_color(theme.foreground).hover(|s| s.bg(theme.accent).border_color(theme.primary.opacity(0.5))))
                     .child(Icon::new(icon).size_4())
-                    .child(div().flex_1().child(self.t(key)))
+                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(self.t(key)))
                     .on_click(cx.listener(move |this, _, w, cx| this.run_pitem(item.clone(), w, cx)))
             })))
             .child(
@@ -3167,7 +3134,7 @@ impl Shell {
                         let b = if self.theme_id == id { b.primary() } else { b.outline() };
                         b.on_click(cx.listener(move |this, _, _, cx| this.set_theme(id, cx)))
                     }))))
-                    .child(h_flex().justify_end().child(Button::new("close-settings").ghost().small().label("OK").on_click(cx.listener(|this, _, _, cx| {
+                    .child(h_flex().justify_end().child(Button::new("close-settings").primary().small().label(self.t("settings.done")).on_click(cx.listener(|this, _, _, cx| {
                         this.modal = Modal::None;
                         cx.notify();
                     }))));
