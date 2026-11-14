@@ -185,6 +185,83 @@ mod tests {
         (cols, rows, s)
     }
 
+    fn exec_all(d: &mut SqliteDriver, stmts: &[String]) {
+        for s in stmts.iter().filter(|s| !s.trim_start().starts_with("--")) {
+            run(d, s);
+        }
+    }
+
+    /// 表设计器：SQLite 改列类型 + 改名要走「重建表」，旧数据必须原样拷过去。
+    #[test]
+    fn designer_rebuild_preserves_data_on_a_real_database() {
+        use sqlkit::designer::{plan, EditedColumn};
+        let mut d = SqliteDriver::open(":memory:").unwrap();
+        run(&mut d, "create table t(id integer primary key, name text, qty integer)");
+        run(&mut d, "insert into t(name, qty) values ('a', 1), ('b', 2), ('c', 3)");
+        let original = d.table_defs("main").unwrap().into_iter().find(|t| t.name == "t").unwrap().columns;
+        let mut edited: Vec<EditedColumn> = original.iter().map(|c| EditedColumn { orig: Some(c.name.clone()), def: c.clone() }).collect();
+        edited[1].def.name = "title".into();
+        edited[2].def.type_name = "real".into();
+        edited.push(EditedColumn { orig: None, def: sqlkit::diff::ColumnDef { name: "extra".into(), type_name: "text".into(), nullable: true, default: Some("'x'".into()), pk: false } });
+        let stmts = plan(sqlkit::Dialect::Sqlite, "t", &original, &edited).unwrap();
+        exec_all(&mut d, &stmts);
+        let (cols, rows, _) = run(&mut d, "select id, title, qty, extra from t order by id");
+        assert_eq!(cols.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["id", "title", "qty", "extra"]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1][1], Value::Text("b".into()));
+        assert_eq!(rows[2][3], Value::Text("x".into()));
+    }
+
+    /// 表设计器：SQLite 的增量路径（改名/加列/删列）直接可用，且不动数据。
+    #[test]
+    fn designer_incremental_ops_run_on_a_real_database() {
+        use sqlkit::designer::{plan, EditedColumn};
+        let mut d = SqliteDriver::open(":memory:").unwrap();
+        run(&mut d, "create table t(id integer primary key, name text, junk text)");
+        run(&mut d, "insert into t(name, junk) values ('a', 'z')");
+        let original = d.table_defs("main").unwrap().into_iter().find(|t| t.name == "t").unwrap().columns;
+        let mut edited: Vec<EditedColumn> = original.iter().map(|c| EditedColumn { orig: Some(c.name.clone()), def: c.clone() }).collect();
+        edited[1].def.name = "label".into();
+        edited.remove(2);
+        edited.push(EditedColumn { orig: None, def: sqlkit::diff::ColumnDef { name: "n".into(), type_name: "integer".into(), nullable: true, default: None, pk: false } });
+        exec_all(&mut d, &plan(sqlkit::Dialect::Sqlite, "t", &original, &edited).unwrap());
+        let (cols, rows, _) = run(&mut d, "select * from t");
+        assert_eq!(cols.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["id", "label", "n"]);
+        assert_eq!(rows[0][1], Value::Text("a".into()));
+    }
+
+    /// 数据概要：统计 SQL 真能在数据库里跑，并且数字对。
+    #[test]
+    fn profile_sql_runs_and_counts_are_right() {
+        let mut d = SqliteDriver::open(":memory:").unwrap();
+        run(&mut d, "create table t(id integer primary key, tag text, ok boolean)");
+        run(&mut d, "insert into t(tag, ok) values ('a', 1), ('a', 0), (null, 1), ('b', null)");
+        let defs = d.table_defs("main").unwrap();
+        let cols: Vec<(String, String)> = defs[0].columns.iter().map(|c| (c.name.clone(), c.type_name.clone())).collect();
+        let sql = sqlkit::inspect::profile_sql(sqlkit::Dialect::Sqlite, "t", &cols).unwrap();
+        let (_, rows, _) = run(&mut d, &sql);
+        let tag = rows.iter().find(|r| r[0] == Value::Text("tag".into())).unwrap();
+        assert_eq!(tag[1], Value::Int(4)); // 总行数
+        assert_eq!(tag[2], Value::Int(3)); // 非空
+        assert_eq!(tag[3], Value::Int(1)); // 空值
+        assert_eq!(tag[4], Value::Int(2)); // 去重
+        assert_eq!(tag[5], Value::Text("a".into()));
+        assert_eq!(tag[6], Value::Text("b".into()));
+    }
+
+    /// 数据生成：生成的 INSERT 在真实库里能执行，行数、NOT NULL、唯一约束都满足。
+    #[test]
+    fn generated_inserts_execute_and_respect_constraints() {
+        let mut d = SqliteDriver::open(":memory:").unwrap();
+        run(&mut d, "create table u(id integer primary key, email text not null unique, name text not null, joined date, active boolean)");
+        let cols: Vec<sqlkit::datagen::GenColumn> = d.table_defs("main").unwrap()[0].columns.iter().map(|c| sqlkit::datagen::GenColumn { name: c.name.clone(), type_name: c.type_name.clone(), nullable: c.nullable, pk: c.pk }).collect();
+        let stmts = sqlkit::datagen::generate(sqlkit::Dialect::Sqlite, "u", &cols, 250, 42, 0, 100);
+        exec_all(&mut d, &stmts);
+        let (_, rows, _) = run(&mut d, "select count(*), count(distinct email) from u");
+        assert_eq!(rows[0][0], Value::Int(250));
+        assert_eq!(rows[0][1], Value::Int(250));
+    }
+
     #[test]
     fn types_map_correctly() {
         let mut d = SqliteDriver::open(":memory:").unwrap();

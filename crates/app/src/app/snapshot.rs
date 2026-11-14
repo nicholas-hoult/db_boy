@@ -290,6 +290,23 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
         });
         wait(1000, cx).await;
         shot("16-ddl", cx);
+        // 表设计器：打开 orders，改一个列名并加一列，看实时生成的 ALTER
+        let _ = shell.update(cx, |s, cx| {
+            s.request_defs("demo", "main".into(), super::DefsPurpose::Design { conn: "demo".into(), table: "orders".into() });
+            cx.notify();
+        });
+        wait(1200, cx).await;
+        let _ = shell.update(cx, |s, cx| {
+            if let Modal::Design(d) = &s.modal {
+                let first = d.rows.get(3).map(|r| r.name.clone());
+                if let (Some(input), Some(w)) = (first, Some(window)) {
+                    let _ = w.update(cx, |_, window, cx| input.update(cx, |i, cx| i.set_value("state", window, cx)));
+                }
+            }
+            cx.notify();
+        });
+        wait(600, cx).await;
+        shot("25-designer", cx);
         let _ = shell.update(cx, |s, cx| {
             s.open_diff(cx);
             if let Modal::Diff(d) = &mut s.modal {

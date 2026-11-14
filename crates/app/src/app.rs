@@ -21,6 +21,7 @@ use store::{HistoryItem, Keychain, Store};
 use crate::grid::GridDelegate;
 use crate::worker::{self, Cmd, DumpTarget, Event, Worker, TRANSFER_BATCH, TRANSFER_DONE};
 
+mod tools;
 #[cfg(feature = "snapshot")]
 mod snapshot;
 #[cfg(feature = "snapshot")]
@@ -142,6 +143,10 @@ enum DefsPurpose {
     Er { conn: String },
     DiffA,
     DiffB,
+    Profile { conn: String, table: String },
+    Datagen { conn: String, table: String },
+    Dictionary { conn: String },
+    Design { conn: String, table: String },
 }
 
 struct DiffState {
@@ -183,6 +188,7 @@ enum Modal {
     Transfer { to: Option<String> },
     Er(Box<ErState>),
     Diff(Box<DiffState>),
+    Design(Box<tools::DesignState>),
     ImportCsv(Box<CsvImport>),
     Conn(Box<ConnForm>),
     Palette(Entity<InputState>),
@@ -238,7 +244,8 @@ pub struct Shell {
     update_origin: Option<usize>,
     defs_wait: HashMap<u64, DefsPurpose>,
     next_token: u64,
-    pending_tabs: Vec<(Option<String>, String, String)>,
+    pending_tabs: Vec<(Option<String>, String, String, bool)>,
+    pending_design: Option<(String, String, Vec<sqlkit::diff::ColumnDef>)>,
     explain_next: bool,
     autorun: Option<String>,
     palette_sel: usize,
@@ -329,6 +336,7 @@ impl Shell {
             defs_wait: HashMap::new(),
             next_token: 1,
             pending_tabs: vec![],
+            pending_design: None,
             explain_next: false,
             autorun: None,
             palette_sel: 0,
@@ -447,7 +455,7 @@ impl Shell {
                     let conn = if let Modal::Ai(a) = &self.modal { a.conn.clone() } else { None };
                     match r {
                         Ok(text) => {
-                            self.pending_tabs.push((conn, sqlkit::ai::extract_sql(&text), "AI".into()));
+                            self.pending_tabs.push((conn, sqlkit::ai::extract_sql(&text), "AI".into(), false));
                             self.modal = Modal::None;
                         }
                         Err(e) => {
@@ -1507,10 +1515,37 @@ impl Shell {
             .when(is_table && !r.is_conn, |d| {
                 let (conn, table) = (r.conn.clone(), r.label.clone());
                 let schema = r.path.first().cloned().unwrap_or_default();
-                d.child(h_flex().gap_0p5().invisible().group_hover(group.clone(), |s| s.visible()).child(Button::new(("ddl", i)).icon(IconName::FileCode).ghost().xsmall().tooltip(tr(self.lang, "tree.ddl")).on_click(cx.listener(move |this, _, _, cx| {
-                    this.request_defs(&conn, schema.clone(), DefsPurpose::Ddl { conn: conn.clone(), table: table.clone() });
-                    cx.notify();
-                }))))
+                d.child(
+                    h_flex()
+                        .gap_0p5()
+                        .invisible()
+                        .group_hover(group.clone(), |s| s.visible())
+                        .child(Button::new(("design", i)).icon(IconName::Settings2).ghost().xsmall().tooltip(tr(self.lang, "tree.design")).on_click(cx.listener({
+                            let (conn, table, schema) = (conn.clone(), table.clone(), schema.clone());
+                            move |this, _, _, cx| {
+                                this.request_defs(&conn, schema.clone(), DefsPurpose::Design { conn: conn.clone(), table: table.clone() });
+                                cx.notify();
+                            }
+                        })))
+                        .child(Button::new(("profile", i)).icon(IconName::ChartPie).ghost().xsmall().tooltip(tr(self.lang, "tree.profile")).on_click(cx.listener({
+                            let (conn, table, schema) = (conn.clone(), table.clone(), schema.clone());
+                            move |this, _, _, cx| {
+                                this.request_defs(&conn, schema.clone(), DefsPurpose::Profile { conn: conn.clone(), table: table.clone() });
+                                cx.notify();
+                            }
+                        })))
+                        .child(Button::new(("datagen", i)).icon(IconName::Table2).ghost().xsmall().tooltip(tr(self.lang, "tree.datagen")).on_click(cx.listener({
+                            let (conn, table, schema) = (conn.clone(), table.clone(), schema.clone());
+                            move |this, _, _, cx| {
+                                this.request_defs(&conn, schema.clone(), DefsPurpose::Datagen { conn: conn.clone(), table: table.clone() });
+                                cx.notify();
+                            }
+                        })))
+                        .child(Button::new(("ddl", i)).icon(IconName::FileCode).ghost().xsmall().tooltip(tr(self.lang, "tree.ddl")).on_click(cx.listener(move |this, _, _, cx| {
+                            this.request_defs(&conn, schema.clone(), DefsPurpose::Ddl { conn: conn.clone(), table: table.clone() });
+                            cx.notify();
+                        }))),
+                )
             })
             .when(r.is_conn, |d| {
                 let id = r.conn.clone();
@@ -1918,7 +1953,7 @@ impl Shell {
             if open.contains(&(t.conn.clone(), t.sql.clone())) {
                 continue; // 已经开着同样内容的标签，重复导入不再多开
             }
-            self.pending_tabs.push((t.conn, t.sql, t.title));
+            self.pending_tabs.push((t.conn, t.sql, t.title, false));
             tabs += 1;
         }
         if tabs + hist + snips > 0 {
@@ -2147,7 +2182,7 @@ impl Shell {
             DefsPurpose::Ddl { conn, table } => {
                 let d = self.dialect_of(&conn);
                 if let Some(t) = defs.iter().find(|t| t.name == table) {
-                    self.pending_tabs.push((Some(conn), sqlkit::diff::ddl(d, t), format!("DDL {table}")));
+                    self.pending_tabs.push((Some(conn), sqlkit::diff::ddl(d, t), format!("DDL {table}"), false));
                 }
             }
             DefsPurpose::Er { conn } => {
@@ -2155,6 +2190,7 @@ impl Shell {
                 let conn_name = self.connections.iter().find(|c| c.id == conn).map(|c| c.name.clone()).unwrap_or_default();
                 self.modal = Modal::Er(Box::new(ErState { conn_name, defs }));
             }
+            p @ (DefsPurpose::Profile { .. } | DefsPurpose::Datagen { .. } | DefsPurpose::Dictionary { .. } | DefsPurpose::Design { .. }) => self.tools_on_defs(p, defs, cx),
             DefsPurpose::DiffA | DefsPurpose::DiffB => {
                 let target = self.diff_target_dialect();
                 if let Modal::Diff(d) = &mut self.modal {
@@ -2310,7 +2346,7 @@ impl Shell {
                         d.child(Button::new("diff-copy").outline().small().icon(IconName::Copy).label(self.t("diff.copy")).on_click(cx.listener(move |this, _, _, cx| this.copy_text(c1.clone(), cx))))
                             .child(Button::new("diff-open").outline().small().icon(IconName::FileCode).label(self.t("diff.open")).on_click(cx.listener(move |this, _, _, cx| {
                                 let conn = this.tabs.get(this.active).and_then(|t| t.conn.clone());
-                                this.pending_tabs.push((conn, c2.clone(), "Schema diff".into()));
+                                this.pending_tabs.push((conn, c2.clone(), "Schema diff".into(), false));
                                 this.modal = Modal::None;
                                 cx.notify();
                             })))
@@ -2719,6 +2755,8 @@ enum PItem {
     Ai,
     SaveSnippet,
     Snippet(String),
+    Processes,
+    Dictionary,
 }
 
 impl Shell {
@@ -2766,6 +2804,8 @@ impl Shell {
             (IconName::DatabaseArrowDown, t("dump.transfer"), PItem::Transfer),
             (IconName::GitCompareArrows, t("diff.title"), PItem::Diff),
             (IconName::Activity, t("editor.explain"), PItem::Explain),
+            (IconName::Gauge, t("proc.title"), PItem::Processes),
+            (IconName::BookOpen, t("dict.title"), PItem::Dictionary),
         ] {
             if hit(&label) {
                 v.push((icon, label, String::new(), it));
@@ -2840,6 +2880,8 @@ impl Shell {
             PItem::ImportDbx => self.import_dbx_default(cx),
             PItem::DuckFile => self.pick_file(FilePurpose::DuckFile, cx),
             PItem::Er => self.open_er(cx),
+            PItem::Processes => self.open_process_list(cx),
+            PItem::Dictionary => self.open_dictionary(cx),
             PItem::Ai => self.open_ai(window, cx),
             PItem::Snippet(sql) => {
                 let conn = self.tabs.get(self.active).and_then(|t| t.conn.clone());
@@ -2970,6 +3012,7 @@ impl Shell {
             Modal::Ai(_) => self.render_ai(cx),
             Modal::Transfer { .. } => self.render_transfer(cx),
             Modal::Diff(_) => self.render_diff(cx),
+            Modal::Design(_) => self.render_design(window, cx),
             Modal::Conn(f) => {
                 let editing = f.editing.is_some();
                 let sqlite = f.engine.is_file();
@@ -3257,12 +3300,16 @@ impl Render for Shell {
                 t.filter.update(cx, |f, cx| f.set_placeholder(tr(l, "grid.filter"), window, cx));
             }
         }
-        for (conn, text, title) in std::mem::take(&mut self.pending_tabs) {
+        for (conn, text, title, run) in std::mem::take(&mut self.pending_tabs) {
             self.new_tab(conn, &text, window, cx);
             if let Some(t) = self.tabs.last_mut() {
                 t.title = title;
             }
+            if run {
+                self.run(false, false, cx);
+            }
         }
+        self.take_pending_design(window, cx);
         if let Some((purpose, path)) = self.picked.take() {
             self.handle_picked(purpose, path, window, cx);
         }
