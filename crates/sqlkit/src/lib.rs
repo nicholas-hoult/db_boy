@@ -2,8 +2,10 @@
 
 pub mod ai;
 pub mod classify;
+pub mod collayout;
 pub mod complete;
 pub mod csvimport;
+pub mod datadiff;
 pub mod datagen;
 pub mod designer;
 pub mod diff;

@@ -2,6 +2,7 @@
 
 use core_db::{ResultBuffer, Value};
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
+use sqlkit::collayout::ColumnLayout;
 use std::sync::mpsc::Sender;
 use crate::worker::Event;
 use gpui_kit::component::*;
@@ -15,11 +16,14 @@ pub struct GridDelegate {
     pub empty_text: SharedString,
     pub tab: u64,
     pub events: Option<Sender<Event>>,
+    /// 列布局（隐藏 / 固定）。`columns`、`types`、缓冲区都按数据列序；`shown[i]` 是显示层第 i 列对应的数据列序
+    pub layout: ColumnLayout,
+    pub shown: Vec<usize>,
 }
 
 impl GridDelegate {
     pub fn new(limit: usize, empty_text: SharedString, tab: u64, events: Sender<Event>) -> Self {
-        Self { tab, events: Some(events), buffer: ResultBuffer::new(limit), columns: vec![], numeric: vec![], types: vec![], empty_text }
+        Self { tab, events: Some(events), buffer: ResultBuffer::new(limit), columns: vec![], numeric: vec![], types: vec![], empty_text, layout: ColumnLayout::default(), shown: vec![] }
     }
 
     pub fn reset(&mut self, limit: usize) {
@@ -27,6 +31,17 @@ impl GridDelegate {
         self.columns.clear();
         self.numeric.clear();
         self.types.clear();
+        self.shown.clear();
+    }
+
+    pub fn set_layout(&mut self, layout: ColumnLayout) {
+        self.layout = layout;
+        self.recompute_shown();
+    }
+
+    fn recompute_shown(&mut self) {
+        let names: Vec<String> = self.columns.iter().map(|c| c.name.to_string()).collect();
+        self.shown = self.layout.visible_order(&names);
     }
 
     /// 首批数据到达后，按前 100 行 + 列名估算列宽（只看样本，不遍历全表）
@@ -62,13 +77,14 @@ impl GridDelegate {
             })
             .collect();
         self.types = cols.iter().map(|c| c.type_name.to_lowercase()).collect();
+        self.recompute_shown();
         self.numeric = cols.iter().map(|c| matches!(c.type_name.to_lowercase().as_str(), "int" | "int2" | "int4" | "int8" | "integer" | "bigint" | "smallint" | "float4" | "float8" | "real" | "double" | "numeric" | "decimal" | "long" | "longlong" | "short" | "tiny" | "float" | "newdecimal")).collect();
     }
 }
 
 impl TableDelegate for GridDelegate {
     fn columns_count(&self, _: &App) -> usize {
-        self.columns.len()
+        self.shown.len()
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -76,7 +92,9 @@ impl TableDelegate for GridDelegate {
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
-        self.columns[col_ix].clone()
+        let data_ix = self.shown[col_ix];
+        let c = self.columns[data_ix].clone();
+        if self.layout.is_pinned(&c.name) { c.fixed_left() } else { c }
     }
 
     fn perform_sort(&mut self, col_ix: usize, sort: ColumnSort, _w: &mut Window, _cx: &mut Context<TableState<Self>>) {
@@ -86,11 +104,12 @@ impl TableDelegate for GridDelegate {
             ColumnSort::Descending => 2,
         };
         if let Some(tx) = &self.events {
-            let _ = tx.send(Event::Sort { tab: self.tab, col: col_ix, dir });
+            let _ = tx.send(Event::Sort { tab: self.tab, col: self.shown.get(col_ix).copied().unwrap_or(col_ix), dir });
         }
     }
 
     fn render_td(&mut self, row_ix: usize, col_ix: usize, _w: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
+        let col_ix = self.shown.get(col_ix).copied().unwrap_or(col_ix);
         let theme = cx.theme();
         let v = self.buffer.cell(row_ix, col_ix);
         let right = matches!(v, Some(Value::Int(_) | Value::Float(_))) || self.numeric.get(col_ix).copied().unwrap_or(false);
@@ -107,6 +126,7 @@ impl TableDelegate for GridDelegate {
     }
 
     fn render_th(&mut self, col_ix: usize, _w: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
+        let col_ix = self.shown.get(col_ix).copied().unwrap_or(col_ix);
         let theme = cx.theme();
         let name = self.columns[col_ix].name.clone();
         let ty = self.types.get(col_ix).cloned().unwrap_or_default();

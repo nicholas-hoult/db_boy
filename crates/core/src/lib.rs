@@ -3,6 +3,7 @@
 
 pub mod buffer;
 pub mod config;
+pub mod datacmp;
 pub mod driver;
 pub mod export;
 pub mod reconnect;

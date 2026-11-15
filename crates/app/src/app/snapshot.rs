@@ -32,6 +32,7 @@ fn make_demo_db2(path: &str) {
         "create table orders(id integer primary key, customer_id integer references customers(id), amount real)",
         "create table items(id integer primary key, order_id integer references orders(id), sku text, qty integer)",
         "create unique index idx_customers_email on customers(email)",
+        "insert into customers(id, name, email) values (1, 'Customer 1', 'a@x.io'), (2, 'Renamed', null), (3, 'Customer 3', null), (500, 'Extra', null)",
     ] {
         d.execute(sql, &mut |_| true).expect(sql);
     }
@@ -307,6 +308,47 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
         });
         wait(600, cx).await;
         shot("25-designer", cx);
+        // 数据比对：demo.customers 对 demo2.customers，按主键找差异
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                s.modal = Modal::None;
+                s.open_datacmp("demo", "main", "customers", w, cx);
+                s.cmp_set_target("demo2");
+                s.run_datacmp(cx);
+            })
+        });
+        wait(1500, cx).await;
+        shot("26-datacmp", cx);
+        // 列管理：隐藏 note、固定 status，再看网格
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                s.modal = Modal::None;
+                s.new_tab(Some("demo".into()), "SELECT * FROM orders", w, cx);
+                s.run(false, true, cx);
+            })
+        });
+        wait(1200, cx).await;
+        let _ = shell.update(cx, |s, cx| {
+            let tab = s.tabs[s.active].id;
+            s.edit_layout(tab, cx, |l, all| l.toggle_hidden("note", all));
+            s.edit_layout(tab, cx, |l, _| {
+                l.toggle_pinned("status");
+                true
+            });
+        });
+        wait(500, cx).await;
+        shot("28-grid-layout", cx);
+        let _ = shell.update(cx, |s, cx| {
+            let tab = s.tabs[s.active].id;
+            s.modal = Modal::Columns { tab };
+            cx.notify();
+        });
+        wait(500, cx).await;
+        shot("27-columns", cx);
+        let _ = shell.update(cx, |s, cx| {
+            s.modal = Modal::None;
+            cx.notify();
+        });
         let _ = shell.update(cx, |s, cx| {
             s.open_diff(cx);
             if let Modal::Diff(d) = &mut s.modal {

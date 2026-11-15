@@ -8,6 +8,13 @@ use std::time::Instant;
 /// 传输批次的特殊标签：中间批次只关心错误，结尾的空批次表示目标库已执行完
 pub const TRANSFER_BATCH: u64 = u64::MAX - 1;
 pub const TRANSFER_DONE: u64 = u64::MAX;
+/// 数据比对两侧查询用的特殊标签（不对应任何标签页）
+pub const CMP_SRC: u64 = u64::MAX - 2;
+pub const CMP_DST: u64 = u64::MAX - 3;
+
+pub fn is_cmp(tab: u64) -> bool {
+    tab == CMP_SRC || tab == CMP_DST
+}
 
 pub enum DumpTarget {
     File(std::path::PathBuf),

@@ -19,8 +19,10 @@ use sqlkit::classify::{Kind, classify};
 use store::{HistoryItem, Keychain, Store};
 
 use crate::grid::GridDelegate;
-use crate::worker::{self, Cmd, DumpTarget, Event, Worker, TRANSFER_BATCH, TRANSFER_DONE};
+use crate::worker::{self, is_cmp, Cmd, DumpTarget, Event, Worker, TRANSFER_BATCH, TRANSFER_DONE};
 
+mod colmgr;
+mod datacmp;
 mod tools;
 #[cfg(feature = "snapshot")]
 mod snapshot;
@@ -147,6 +149,7 @@ enum DefsPurpose {
     Datagen { conn: String, table: String },
     Dictionary { conn: String },
     Design { conn: String, table: String },
+    DataCmp { conn: String, table: String },
 }
 
 struct DiffState {
@@ -189,6 +192,8 @@ enum Modal {
     Er(Box<ErState>),
     Diff(Box<DiffState>),
     Design(Box<tools::DesignState>),
+    DataCmp(Box<datacmp::DataCmpState>),
+    Columns { tab: u64 },
     ImportCsv(Box<CsvImport>),
     Conn(Box<ConnForm>),
     Palette(Entity<InputState>),
@@ -506,10 +511,16 @@ impl Shell {
                     }
                     Err(e) => { self.toast = Some(e); self.toast_ok = false; }
                 },
+                Event::Columns { tab, columns } if is_cmp(tab) => self.datacmp_columns(tab, columns),
+                Event::Rows { tab, rows } if is_cmp(tab) => self.datacmp_rows(tab, rows),
+                Event::Done { tab, result, truncated, .. } if is_cmp(tab) => self.datacmp_done(tab, result, truncated, cx),
                 Event::Columns { tab, columns } => {
-                    if let Some(t) = self.tabs.iter().find(|t| t.id == tab) {
+                    let ix = self.tabs.iter().position(|t| t.id == tab);
+                    let layout = ix.map(|i| self.saved_layout(i)).unwrap_or_default();
+                    if let Some(t) = ix.map(|i| &self.tabs[i]) {
                         let order = t.order.clone();
                         t.table.update(cx, |table, cx| {
+                            table.delegate_mut().set_layout(layout);
                             table.delegate_mut().set_columns(&columns, &order);
                             table.refresh(cx);
                         });
@@ -1527,6 +1538,10 @@ impl Shell {
                                 cx.notify();
                             }
                         })))
+                        .child(Button::new(("datacmp", i)).icon(IconName::GitCompareArrows).ghost().xsmall().tooltip(tr(self.lang, "tree.datacmp")).on_click(cx.listener({
+                            let (conn, table, schema) = (conn.clone(), table.clone(), schema.clone());
+                            move |this, _, window, cx| this.open_datacmp(&conn, &schema, &table, window, cx)
+                        })))
                         .child(Button::new(("profile", i)).icon(IconName::ChartPie).ghost().xsmall().tooltip(tr(self.lang, "tree.profile")).on_click(cx.listener({
                             let (conn, table, schema) = (conn.clone(), table.clone(), schema.clone());
                             move |this, _, _, cx| {
@@ -1833,6 +1848,19 @@ impl Shell {
                             .child(Icon::new(if desc { IconName::ArrowDown } else { IconName::ArrowUp }).size_3())
                             .child(col),
                     )
+                })
+                .child({
+                    let (shown, total) = {
+                        let d = self.tabs[ix].table.read(cx).delegate();
+                        (d.shown.len(), d.columns.len())
+                    };
+                    let tab_id = self.tabs[ix].id;
+                    let b = Button::new("col-mgr").ghost().xsmall().icon(IconName::Columns3).tooltip(self.t("grid.columns"));
+                    let b = if shown != total || self.tabs[ix].table.read(cx).delegate().layout.is_default() == false { b.label(format!("{shown}/{total}")) } else { b };
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        this.modal = Modal::Columns { tab: tab_id };
+                        cx.notify();
+                    }))
                 })
                 .child(Button::new("clear-filter").ghost().xsmall().icon(IconName::Eraser).tooltip(self.t("grid.filter_clear")).on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(t) = this.tabs.get_mut(ix) {
@@ -2190,6 +2218,7 @@ impl Shell {
                 let conn_name = self.connections.iter().find(|c| c.id == conn).map(|c| c.name.clone()).unwrap_or_default();
                 self.modal = Modal::Er(Box::new(ErState { conn_name, defs }));
             }
+            DefsPurpose::DataCmp { conn, table } => self.datacmp_on_defs(conn, table, defs, cx),
             p @ (DefsPurpose::Profile { .. } | DefsPurpose::Datagen { .. } | DefsPurpose::Dictionary { .. } | DefsPurpose::Design { .. }) => self.tools_on_defs(p, defs, cx),
             DefsPurpose::DiffA | DefsPurpose::DiffB => {
                 let target = self.diff_target_dialect();
@@ -3013,6 +3042,8 @@ impl Shell {
             Modal::Transfer { .. } => self.render_transfer(cx),
             Modal::Diff(_) => self.render_diff(cx),
             Modal::Design(_) => self.render_design(window, cx),
+            Modal::DataCmp(_) => self.render_datacmp(window, cx),
+            Modal::Columns { .. } => self.render_columns(window, cx),
             Modal::Conn(f) => {
                 let editing = f.editing.is_some();
                 let sqlite = f.engine.is_file();

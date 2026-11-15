@@ -262,6 +262,32 @@ mod tests {
         assert_eq!(rows[0][1], Value::Int(250));
     }
 
+    /// 数据比对：比对两张真实的表，把生成的同步语句在目标表上执行后，再比对必须完全一致
+    /// （这是"同步语句真的能让两边一致"的端到端证明，覆盖新增、修改、删除、NULL、引号）。
+    #[test]
+    fn data_sync_round_trip_makes_the_tables_identical() {
+        let mut d = SqliteDriver::open(":memory:").unwrap();
+        run(&mut d, "create table src(id integer primary key, name text, score real, note text)");
+        run(&mut d, "create table dst(id integer primary key, name text, score real, note text)");
+        run(&mut d, "insert into src values (1,'a',1.5,null),(2,'it''s',2,'x'),(3,'c',3,''),(4,'d',null,'y')");
+        run(&mut d, "insert into dst values (1,'a',1.5,null),(2,'old',2,'x'),(3,'c',3,null),(9,'gone',9,'z')");
+        let fetch = |d: &mut SqliteDriver, t: &str| {
+            let (cols, rows, _) = run(d, &format!("select * from {t}"));
+            core_db::datacmp::to_table(&cols, &rows).0
+        };
+        let key = vec!["id".to_string()];
+        let diff = sqlkit::datadiff::compare(&fetch(&mut d, "src"), &fetch(&mut d, "dst"), &key).unwrap();
+        assert_eq!((diff.only_src.len(), diff.only_dst.len(), diff.changed.len(), diff.same), (1, 1, 2, 1), "{diff:?}");
+        let stmts = sqlkit::datadiff::sync_sql(sqlkit::Dialect::Sqlite, "\"dst\"", &diff, sqlkit::datadiff::SyncOpts::default());
+        assert_eq!(stmts.len(), 4);
+        for s in &stmts {
+            run(&mut d, s);
+        }
+        let after = sqlkit::datadiff::compare(&fetch(&mut d, "src"), &fetch(&mut d, "dst"), &key).unwrap();
+        assert!(after.is_identical(), "同步后仍有差异：{after:?}");
+        assert_eq!(after.same, 4);
+    }
+
     #[test]
     fn types_map_correctly() {
         let mut d = SqliteDriver::open(":memory:").unwrap();
