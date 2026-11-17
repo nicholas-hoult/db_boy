@@ -3,6 +3,9 @@ resolver = "2"
 members = ["crates/sqlkit", "crates/core", "crates/drivers", "crates/store", "crates/i18n", "crates/palette", "crates/cli", "crates/app"]
 
 [workspace.package]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/nicholas-hoult/db_boy"
+authors = ["hoult"]
 edition = "2024"
 version = "0.1.0"
 publish = false

@@ -1,6 +1,9 @@
 [package]
 name = "dbboy"
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
 version.workspace = true
 publish.workspace = true
 description = "db_boy 命令行与 MCP 服务（stdio）"
