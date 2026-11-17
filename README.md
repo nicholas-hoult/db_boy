@@ -14,7 +14,19 @@ Rust + GPUI 原生数据库管理器。目标：启动快、内存低、百万�
 - **AI**：自然语言生成 SQL（OpenAI 兼容接口，含 Ollama 等本地模型；生成的 SQL 只进新标签页，不自动执行）
 - **体验**：命令面板（`⌘K`）；快捷键可在 `keymap.json` 重绑；6 套主题（db_boy 深/浅、Dracula、Tokyo Night、Gruvbox、Catppuccin）；简体中文 / English / 繁體中文 / 日本語 / Español
 
-路线图、对标与已知缺口见私有仓库 `docs/`。
+## 状态
+
+早期版本（0.1），只在 macOS 上开发和测试。日常使用基本可用，但界面和配置格式还会变。欢迎提 Issue。
+
+
+## 构建
+
+需要 macOS 和 Rust 1.85 以上（edition 2024）。
+
+```bash
+cargo run --release -p db_boy
+scripts/bundle.sh        # 打包 .app 与 .dmg
+```
 
 ## 开发
 
@@ -33,5 +45,7 @@ PostgreSQL / MySQL 真实服务器测试默认忽略：
 `DBBOY_HOME` 可改应用数据目录（默认 `~/Library/Application Support/db_boy`）。
 
 ## 许可
+
+代码以 MIT 或 Apache-2.0 双协议授权，任选其一（见 `LICENSE-MIT`、`LICENSE-APACHE`）。
 
 字体 JetBrains Mono 使用 SIL OFL 1.1（`crates/app/assets/fonts/OFL.txt`）。
