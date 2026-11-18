@@ -84,6 +84,27 @@ pub fn kill_sql(d: Dialect, id: i64) -> Option<String> {
     }
 }
 
+/// 结果列像不像「进程列表」（本程序生成的 PG / MySQL 进程列表）：返回会话号所在列的下标。
+/// 条件：第一列叫 `pid` 或 `id`，并且有 `user` 和 `query` 列——避免把任何带 id 列的表当成可终止会话的列表。
+pub fn process_id_column(columns: &[&str]) -> Option<usize> {
+    let first = columns.first()?;
+    let has = |name: &str| columns.iter().any(|c| c.eq_ignore_ascii_case(name));
+    if (first.eq_ignore_ascii_case("pid") || first.eq_ignore_ascii_case("id")) && has("user") && has("query") {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// 严格解析会话号：只接受正整数文本（前后空白除外），其余一律 None，杜绝把别的东西拼进 KILL。
+pub fn parse_session_id(text: &str) -> Option<i64> {
+    let t = text.trim();
+    if t.is_empty() || !t.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    t.parse::<i64>().ok().filter(|&n| n > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +163,31 @@ mod tests {
         assert_eq!(kill_sql(Dialect::Postgres, 42).unwrap(), "SELECT pg_terminate_backend(42)");
         assert_eq!(kill_sql(Dialect::Mysql, 7).unwrap(), "KILL 7");
         assert!(kill_sql(Dialect::Sqlite, 1).is_none());
+    }
+
+    #[test]
+    fn process_list_columns_are_recognised() {
+        let pg = ["pid", "user", "database", "state", "running_for", "wait_event", "query"];
+        let my = ["id", "user", "host", "db", "command", "seconds", "state", "query"];
+        assert_eq!(process_id_column(&pg), Some(0));
+        assert_eq!(process_id_column(&my), Some(0));
+        assert_eq!(process_id_column(&["PID", "USER", "QUERY"]), Some(0));
+    }
+
+    #[test]
+    fn ordinary_tables_are_not_process_lists() {
+        assert_eq!(process_id_column(&["id", "name", "email"]), None);
+        assert_eq!(process_id_column(&["id", "user", "note"]), None); // 缺 query
+        assert_eq!(process_id_column(&["user", "id", "query"]), None); // 第一列不是 id/pid
+        assert_eq!(process_id_column(&[]), None);
+    }
+
+    #[test]
+    fn session_id_is_strict() {
+        assert_eq!(parse_session_id("42"), Some(42));
+        assert_eq!(parse_session_id(" 7 "), Some(7));
+        for bad in ["", "0", "-1", "1; drop table t", "1 OR 1=1", "4.2", "0x10", "٣", "99999999999999999999", "NULL"] {
+            assert_eq!(parse_session_id(bad), None, "{bad:?} 不该被接受");
+        }
     }
 }

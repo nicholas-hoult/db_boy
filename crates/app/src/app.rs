@@ -25,6 +25,7 @@ mod colmgr;
 mod datacmp;
 mod find;
 mod params;
+mod proc;
 mod tools;
 #[cfg(feature = "snapshot")]
 mod snapshot;
@@ -207,6 +208,8 @@ enum Modal {
     EditPreview { tab: usize, sql: String },
     /// 执行前填 SQL 参数（`:name`）
     Params(Box<params::ParamsState>),
+    /// 终止进程列表里选中的会话
+    Kill(Box<proc::KillState>),
 }
 
 /// 侧栏里一行（扁平化后）
@@ -259,6 +262,8 @@ pub struct Shell {
     param_memory: HashMap<String, String>,
     params_ready: Option<HashMap<String, sqlkit::dml::Lit>>,
     pending_params: Option<(Vec<String>, bool)>,
+    /// 正在执行的「终止会话」：(来源标签页, PG 是否返回了 false)
+    kill_state: Option<(usize, bool)>,
     refilter_after_clear: Option<usize>,
     update_origin: Option<usize>,
     defs_wait: HashMap<u64, DefsPurpose>,
@@ -357,6 +362,7 @@ impl Shell {
             param_memory: HashMap::new(),
             params_ready: None,
             pending_params: None,
+            kill_state: None,
             refilter_after_clear: None,
             update_origin: None,
             defs_wait: HashMap::new(),
@@ -547,7 +553,9 @@ impl Shell {
                         });
                     }
                 }
+                Event::Rows { tab: 0, rows } if self.kill_state.is_some() => self.kill_rows(&rows),
                 Event::Rows { tab, rows } => pending_rows.entry(tab).or_default().extend(rows),
+                Event::Done { tab: 0, result, .. } if self.kill_state.is_some() => self.after_kill(result, cx),
                 Event::Done { tab: 0, result, .. } => self.after_update(result, cx),
                 Event::Done { tab, result, elapsed_ms, truncated } => {
                     // 先把积压的行写入，再收尾
@@ -1893,6 +1901,7 @@ impl Shell {
                             .child(col),
                     )
                 })
+                .when(self.selected_session(ix, cx).is_some(), |d| d.child(Button::new("kill-session").ghost().xsmall().icon(IconName::Ban).label(self.t("proc.kill")).on_click(cx.listener(|this, _, _, cx| this.open_kill(cx)))))
                 .child(Button::new("find-open").ghost().xsmall().icon(IconName::Search).tooltip(self.t("find.title")).on_click(cx.listener(|this, _, w, cx| this.open_find(w, cx))))
                 .child({
                     let (shown, total) = {
@@ -3090,6 +3099,7 @@ impl Shell {
             Modal::DataCmp(_) => self.render_datacmp(window, cx),
             Modal::Columns { .. } => self.render_columns(window, cx),
             Modal::Params(_) => self.render_params(window, cx),
+            Modal::Kill(_) => self.render_kill(window, cx),
             Modal::Conn(f) => {
                 let editing = f.editing.is_some();
                 let sqlite = f.engine.is_file();

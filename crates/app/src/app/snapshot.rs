@@ -387,6 +387,38 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
             eprintln!("PARAMS_RESULT count={:?} last_sql={:?}", n, s.last_sql.get(&s.tabs[s.active].id));
         });
         shot("31-params-result", cx);
+        // 终止会话：造一个形如进程列表的结果，选中一行应出现按钮；弹窗直接构造（SQLite 没有进程列表，走不到真实的终止）
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                let ix = s.active;
+                s.tabs[ix].editor.update(cx, |e, cx| e.set_value("select 4242 as pid, 'alice' as user, 'shop' as database, 'active' as state, '00:00:03' as running_for, null as wait_event, 'select * from big_orders where amount > 100' as query", w, cx));
+                s.run(false, false, cx);
+            })
+        });
+        wait(1200, cx).await;
+        let _ = shell.update(cx, |s, cx| {
+            let ix = s.active;
+            s.tabs[ix].selected = Some(0);
+            cx.notify();
+        });
+        wait(500, cx).await;
+        shot("32-kill-button", cx);
+        let _ = shell.update(cx, |s, cx| {
+            let ix = s.active;
+            let sess = s.selected_session(ix, cx);
+            eprintln!("KILL_SELECTED {:?}", sess);
+            if let Some((id, user, query)) = sess {
+                s.modal = Modal::Kill(Box::new(super::proc::KillState { conn: "demo".into(), origin: ix, id, user, query, sql: format!("SELECT pg_terminate_backend({id})") }));
+            }
+            cx.notify();
+        });
+        wait(600, cx).await;
+        shot("33-kill-confirm", cx);
+        let _ = shell.update(cx, |s, cx| {
+            s.modal = Modal::None;
+            s.tabs[s.active].selected = None;
+            cx.notify();
+        });
         let _ = shell.update(cx, |s, cx| {
             s.open_diff(cx);
             if let Modal::Diff(d) = &mut s.modal {

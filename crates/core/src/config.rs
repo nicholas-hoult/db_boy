@@ -87,6 +87,12 @@ impl AccessMode {
         if rank(self) <= rank(other) { self } else { other }
     }
 
+    /// 是否允许终止服务器上的别的会话。只读连接不行：`SELECT pg_terminate_backend(..)` 在分类上是读语句，
+    /// 不能靠语句分类拦住，所以单独判断。
+    pub fn allows_kill(self) -> bool {
+        self != AccessMode::ReadOnly
+    }
+
     /// 该模式下语句是否允许执行
     pub fn allows(self, kind: sqlkit::classify::Kind) -> bool {
         use sqlkit::classify::Kind::*;
@@ -181,6 +187,13 @@ impl ConnectionConfig {
 mod tests {
     use super::*;
     use sqlkit::classify::Kind;
+
+    #[test]
+    fn only_read_only_connections_may_not_kill_sessions() {
+        assert!(!AccessMode::ReadOnly.allows_kill());
+        assert!(AccessMode::ReadWrite.allows_kill());
+        assert!(AccessMode::Full.allows_kill());
+    }
 
     #[test]
     fn stricter_picks_the_lower_privilege() {
