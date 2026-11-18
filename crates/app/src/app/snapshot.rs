@@ -349,6 +349,18 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
             s.modal = Modal::None;
             cx.notify();
         });
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_find(w, cx);
+                if let Some(f) = s.find.clone() {
+                    f.update(cx, |i, cx| i.set_value("pending", w, cx));
+                }
+                s.recompute_find(cx);
+            })
+        });
+        wait(600, cx).await;
+        shot("29-find", cx);
+        let _ = shell.update(cx, |s, cx| s.close_find(cx));
         let _ = shell.update(cx, |s, cx| {
             s.open_diff(cx);
             if let Modal::Diff(d) = &mut s.modal {

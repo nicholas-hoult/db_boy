@@ -13,6 +13,7 @@ pub mod dialect;
 pub mod dml;
 pub mod er;
 pub mod filequery;
+pub mod gridsearch;
 pub mod inspect;
 pub mod format;
 pub mod paging;

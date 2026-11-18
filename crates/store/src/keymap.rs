@@ -14,6 +14,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("CloseTab", "cmd-w"),
     ("OpenPalette", "cmd-k"),
     ("CloseModal", "escape"),
+    ("FindInResults", "cmd-shift-f"),
 ];
 
 /// 校验单个键位写法：`修饰键-…-主键`，修饰键只能是 cmd/ctrl/alt/shift，主键非空。

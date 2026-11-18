@@ -19,11 +19,16 @@ pub struct GridDelegate {
     /// 列布局（隐藏 / 固定）。`columns`、`types`、缓冲区都按数据列序；`shown[i]` 是显示层第 i 列对应的数据列序
     pub layout: ColumnLayout,
     pub shown: Vec<usize>,
+    /// 结果内搜索的命中（数据行, 数据列），按先行后列排序；`hit_set` 供渲染 O(1) 判断
+    pub hits: Vec<(usize, usize)>,
+    pub hit_set: std::collections::HashSet<(usize, usize)>,
+    /// 当前选中的命中（`hits` 下标）
+    pub hit_cur: Option<usize>,
 }
 
 impl GridDelegate {
     pub fn new(limit: usize, empty_text: SharedString, tab: u64, events: Sender<Event>) -> Self {
-        Self { tab, events: Some(events), buffer: ResultBuffer::new(limit), columns: vec![], numeric: vec![], types: vec![], empty_text, layout: ColumnLayout::default(), shown: vec![] }
+        Self { tab, events: Some(events), buffer: ResultBuffer::new(limit), columns: vec![], numeric: vec![], types: vec![], empty_text, layout: ColumnLayout::default(), shown: vec![], hits: vec![], hit_set: Default::default(), hit_cur: None }
     }
 
     pub fn reset(&mut self, limit: usize) {
@@ -32,6 +37,13 @@ impl GridDelegate {
         self.numeric.clear();
         self.types.clear();
         self.shown.clear();
+        self.set_hits(vec![], None);
+    }
+
+    pub fn set_hits(&mut self, hits: Vec<(usize, usize)>, cur: Option<usize>) {
+        self.hit_set = hits.iter().copied().collect();
+        self.hits = hits;
+        self.hit_cur = cur;
     }
 
     pub fn set_layout(&mut self, layout: ColumnLayout) {
@@ -115,6 +127,13 @@ impl TableDelegate for GridDelegate {
         let right = matches!(v, Some(Value::Int(_) | Value::Float(_))) || self.numeric.get(col_ix).copied().unwrap_or(false);
         let base = div().size_full().flex().items_center().overflow_hidden().whitespace_nowrap().font_family(theme.mono_font_family.clone());
         let base = if right { base.justify_end() } else { base };
+        let base = if self.hit_set.is_empty() || !self.hit_set.contains(&(row_ix, col_ix)) {
+            base
+        } else if self.hit_cur.and_then(|i| self.hits.get(i)) == Some(&(row_ix, col_ix)) {
+            base.bg(theme.primary.opacity(0.45))
+        } else {
+            base.bg(theme.primary.opacity(0.18))
+        };
         match v {
             None => base,
             Some(Value::Null) => base.text_color(theme.muted_foreground.opacity(0.6)).italic().child("NULL"),

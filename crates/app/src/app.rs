@@ -23,13 +23,14 @@ use crate::worker::{self, is_cmp, Cmd, DumpTarget, Event, Worker, TRANSFER_BATCH
 
 mod colmgr;
 mod datacmp;
+mod find;
 mod tools;
 #[cfg(feature = "snapshot")]
 mod snapshot;
 #[cfg(feature = "snapshot")]
 pub use snapshot::run as snapshot_run;
 
-actions!(db_boy, [RunQuery, RunAll, StopQuery, NewTab, CloseTab, OpenPalette, CloseModal, PaletteUp, PaletteDown]);
+actions!(db_boy, [RunQuery, RunAll, StopQuery, NewTab, CloseTab, OpenPalette, CloseModal, PaletteUp, PaletteDown, FindInResults]);
 
 pub fn keymap_path() -> std::path::PathBuf {
     store::data_dir().join("keymap.json")
@@ -53,6 +54,7 @@ pub fn bind_keys(cx: &mut gpui_kit::App) -> Option<String> {
             "CloseTab" => binds.push(KeyBinding::new(k, CloseTab, None)),
             "OpenPalette" => binds.push(KeyBinding::new(k, OpenPalette, None)),
             "CloseModal" => binds.push(KeyBinding::new(k, CloseModal, None)),
+            "FindInResults" => binds.push(KeyBinding::new(k, FindInResults, None)),
             _ => {}
         }
     }
@@ -245,6 +247,11 @@ pub struct Shell {
     last_sql: HashMap<u64, String>,
     search_cache: String,
     pending_filter_clear: Option<usize>,
+    /// 结果内搜索：输入框按需创建，命中保存在各标签页的网格委托里
+    find: Option<Entity<InputState>>,
+    find_open: bool,
+    find_case: bool,
+    find_sub: Option<Subscription>,
     refilter_after_clear: Option<usize>,
     update_origin: Option<usize>,
     defs_wait: HashMap<u64, DefsPurpose>,
@@ -336,6 +343,10 @@ impl Shell {
             last_sql: HashMap::new(),
             search_cache: String::new(),
             pending_filter_clear: None,
+            find: None,
+            find_open: false,
+            find_case: false,
+            find_sub: None,
             refilter_after_clear: None,
             update_origin: None,
             defs_wait: HashMap::new(),
@@ -534,6 +545,10 @@ impl Shell {
                         self.append_rows(tab, rows, cx);
                     }
                     self.finish(tab, result, elapsed_ms, truncated, cx);
+                    // 重新执行后行变了，打开着的结果内搜索要重扫
+                    if self.find_open && self.tabs.get(self.active).is_some_and(|t| t.id == tab) {
+                        self.recompute_find(cx);
+                    }
                 }
                 Event::TestResult { ok } => {
                     if let Modal::Conn(f) = &mut self.modal {
@@ -1773,6 +1788,7 @@ impl Shell {
         };
         let _ = running;
         let bar = self.render_filter_bar(cx);
+        let find_bar = self.render_find_bar(cx);
         v_flex()
             .flex_1()
             .min_w_0()
@@ -1785,7 +1801,7 @@ impl Shell {
                         Some(e) => Editor::new(&e).bordered(false).p_0().h_full().font_family(theme.mono_font_family.clone()).text_size(theme.mono_font_size).into_any_element(),
                         None => div().into_any_element(),
                     }))
-                    .child(resizable_panel().child(v_flex().size_full().children(bar).child(div().flex_1().min_h_0().child(match (table, err) {
+                    .child(resizable_panel().child(v_flex().size_full().children(bar).children(find_bar).child(div().flex_1().min_h_0().child(match (table, err) {
                         (_, Some(e)) => v_flex()
                             .size_full()
                             .p_4()
@@ -1849,6 +1865,7 @@ impl Shell {
                             .child(col),
                     )
                 })
+                .child(Button::new("find-open").ghost().xsmall().icon(IconName::Search).tooltip(self.t("find.title")).on_click(cx.listener(|this, _, w, cx| this.open_find(w, cx))))
                 .child({
                     let (shown, total) = {
                         let d = self.tabs[ix].table.read(cx).delegate();
@@ -3367,9 +3384,14 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &CloseTab, w, cx| this.close_tab(this.active, w, cx)))
             .on_action(cx.listener(|this, _: &OpenPalette, w, cx| this.open_palette(w, cx)))
+            .on_action(cx.listener(|this, _: &FindInResults, w, cx| this.open_find(w, cx)))
             .on_action(cx.listener(|this, _: &PaletteUp, _, cx| this.palette_move(-1, cx)))
             .on_action(cx.listener(|this, _: &PaletteDown, _, cx| this.palette_move(1, cx)))
             .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+                if this.find_open && matches!(this.modal, Modal::None) && this.edit.is_none() {
+                    this.close_find(cx);
+                    return;
+                }
                 if this.edit.is_some() {
                     this.edit = None;
                     cx.notify();
