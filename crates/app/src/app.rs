@@ -24,6 +24,7 @@ use crate::worker::{self, is_cmp, Cmd, DumpTarget, Event, Worker, TRANSFER_BATCH
 mod colmgr;
 mod datacmp;
 mod find;
+mod params;
 mod tools;
 #[cfg(feature = "snapshot")]
 mod snapshot;
@@ -204,6 +205,8 @@ enum Modal {
     Confirm { tab: usize, sql: String, all: bool },
     /// 行内编辑生成的 UPDATE，确认后才执行
     EditPreview { tab: usize, sql: String },
+    /// 执行前填 SQL 参数（`:name`）
+    Params(Box<params::ParamsState>),
 }
 
 /// 侧栏里一行（扁平化后）
@@ -252,6 +255,10 @@ pub struct Shell {
     find_open: bool,
     find_case: bool,
     find_sub: Option<Subscription>,
+    /// SQL 参数：上次填的原始文本（预填用）、已确认待代入的值
+    param_memory: HashMap<String, String>,
+    params_ready: Option<HashMap<String, sqlkit::dml::Lit>>,
+    pending_params: Option<(Vec<String>, bool)>,
     refilter_after_clear: Option<usize>,
     update_origin: Option<usize>,
     defs_wait: HashMap<u64, DefsPurpose>,
@@ -347,6 +354,9 @@ impl Shell {
             find_open: false,
             find_case: false,
             find_sub: None,
+            param_memory: HashMap::new(),
+            params_ready: None,
+            pending_params: None,
             refilter_after_clear: None,
             update_origin: None,
             defs_wait: HashMap::new(),
@@ -900,6 +910,24 @@ impl Shell {
         if stmts.is_empty() {
             return;
         }
+        // SQL 参数：有 `:name` 就先弹窗填值；确认后带着值再进来，代入后继续
+        let stmts: Vec<String> = if is_redis {
+            stmts
+        } else {
+            let names = Self::collect_params(&stmts);
+            if names.is_empty() {
+                self.params_ready = None;
+                stmts
+            } else if let Some(vals) = self.params_ready.take() {
+                let d = engine.map(|e| e.dialect()).unwrap_or(sqlkit::Dialect::Postgres);
+                stmts.iter().map(|s| sqlkit::params::substitute(s, d, &vals)).collect()
+            } else {
+                // 开窗要用 window，等下一次 render 再开（和 pending_filter_clear 同一套路）
+                self.pending_params = Some((names, all));
+                cx.notify();
+                return;
+            }
+        };
         let stmts: Vec<String> = if std::mem::take(&mut self.explain_next) {
             let engine = self.tab_conn(ix).and_then(|c| self.connections.iter().find(|x| x.id == c)).map(|c| c.engine);
             let prefix = match engine {
@@ -3061,6 +3089,7 @@ impl Shell {
             Modal::Design(_) => self.render_design(window, cx),
             Modal::DataCmp(_) => self.render_datacmp(window, cx),
             Modal::Columns { .. } => self.render_columns(window, cx),
+            Modal::Params(_) => self.render_params(window, cx),
             Modal::Conn(f) => {
                 let editing = f.editing.is_some();
                 let sqlite = f.engine.is_file();
@@ -3329,6 +3358,9 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        if let Some((names, all)) = self.pending_params.take() {
+            self.open_params(names, all, window, cx);
+        }
         if let Some(ix) = self.pending_filter_clear.take() {
             if let Some(t) = self.tabs.get(ix) {
                 t.filter.update(cx, |s, cx| s.set_value("", window, cx));

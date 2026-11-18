@@ -361,6 +361,32 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
         wait(600, cx).await;
         shot("29-find", cx);
         let _ = shell.update(cx, |s, cx| s.close_find(cx));
+        // 完整路径：编辑器里写带参数的 SQL → 执行 → 弹窗 → 填值 → 确认 → 看真实结果
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                let ix = s.active;
+                s.tabs[ix].editor.update(cx, |e, cx| e.set_value("select count(*) as n from orders where status = :status and amount > :min_amount", w, cx));
+                s.param_memory.insert("status".into(), "pending".into());
+                s.run(false, false, cx);
+            })
+        });
+        wait(800, cx).await;
+        shot("30-params", cx);
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                if let Modal::Params(p) = &s.modal {
+                    p.inputs[1].update(cx, |i, cx| i.set_value("900", w, cx));
+                }
+                s.submit_params(cx);
+            })
+        });
+        wait(1500, cx).await;
+        let _ = shell.update(cx, |s, cx| {
+            let d = s.tabs[s.active].table.read(cx).delegate();
+            let n = d.buffer.cell(0, 0).map(|v| v.display());
+            eprintln!("PARAMS_RESULT count={:?} last_sql={:?}", n, s.last_sql.get(&s.tabs[s.active].id));
+        });
+        shot("31-params-result", cx);
         let _ = shell.update(cx, |s, cx| {
             s.open_diff(cx);
             if let Modal::Diff(d) = &mut s.modal {

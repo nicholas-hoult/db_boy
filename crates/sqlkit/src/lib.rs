@@ -17,6 +17,7 @@ pub mod gridsearch;
 pub mod inspect;
 pub mod format;
 pub mod paging;
+pub mod params;
 pub mod split;
 pub mod sslmode;
 pub mod target;
