@@ -23,6 +23,7 @@ use crate::worker::{self, is_cmp, Cmd, DumpTarget, Event, Worker, TRANSFER_BATCH
 
 mod colmgr;
 mod datacmp;
+mod explain;
 mod find;
 mod params;
 mod proc;
@@ -210,6 +211,8 @@ enum Modal {
     Params(Box<params::ParamsState>),
     /// 终止进程列表里选中的会话
     Kill(Box<proc::KillState>),
+    /// 执行计划树（Explain 可视化）
+    Plan(Box<explain::PlanState>),
 }
 
 /// 侧栏里一行（扁平化后）
@@ -271,6 +274,8 @@ pub struct Shell {
     pending_tabs: Vec<(Option<String>, String, String, bool)>,
     pending_design: Option<(String, String, Vec<sqlkit::diff::ColumnDef>)>,
     explain_next: bool,
+    /// 正在等计划结果的标签页；结果落地后弹出计划树
+    explain_tab: Option<u64>,
     autorun: Option<String>,
     palette_sel: usize,
     palette_scroll: ScrollHandle,
@@ -370,6 +375,7 @@ impl Shell {
             pending_tabs: vec![],
             pending_design: None,
             explain_next: false,
+            explain_tab: None,
             autorun: None,
             palette_sel: 0,
             palette_scroll: ScrollHandle::new(),
@@ -621,6 +627,12 @@ impl Shell {
         }
         if let (Some(conn), Some(sql)) = (conn, self.last_sql.remove(&tab)) {
             let _ = self.store.add_history(&HistoryItem { id: 0, conn_id: conn, sql, at_ms: now_ms(), elapsed_ms: elapsed_ms as i64, rows: rows_in_buffer as i64, ok: result.is_ok() });
+        }
+        if self.explain_tab == Some(tab) {
+            self.explain_tab = None;
+            if result.is_ok() {
+                self.show_plan(tab, cx);
+            }
         }
         // 多语句：继续下一条
         if result.is_ok() && !self.tabs[ix].cancelled {
@@ -948,8 +960,10 @@ impl Shell {
                 cx.notify();
                 return;
             }
+            self.explain_tab = self.tabs.get(ix).map(|t| t.id);
             stmts.into_iter().take(1).map(|s| format!("{prefix}{s}")).collect()
         } else {
+            self.explain_tab = None;
             stmts
         };
         let Some(conn) = self.tab_conn(ix) else {
@@ -3100,6 +3114,7 @@ impl Shell {
             Modal::Columns { .. } => self.render_columns(window, cx),
             Modal::Params(_) => self.render_params(window, cx),
             Modal::Kill(_) => self.render_kill(window, cx),
+            Modal::Plan(_) => self.render_plan(window, cx),
             Modal::Conn(f) => {
                 let editing = f.editing.is_some();
                 let sqlite = f.engine.is_file();

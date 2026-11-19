@@ -414,6 +414,26 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
         });
         wait(600, cx).await;
         shot("33-kill-confirm", cx);
+        // Explain 可视化：真实 SQLite 的 EXPLAIN QUERY PLAN，应弹出缩进树并标出全表扫描
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                s.modal = Modal::None;
+                let ix = s.active;
+                s.tabs[ix].editor.update(cx, |e, cx| e.set_value("select * from sqlite_master a join sqlite_master b on a.name = b.tbl_name order by a.name", w, cx));
+                s.explain_next = true;
+                s.run(false, false, cx);
+            })
+        });
+        wait(1500, cx).await;
+        let _ = shell.update(cx, |s, _| {
+            if let Modal::Plan(p) = &s.modal {
+                let shape: Vec<(usize, String, bool)> = p.plan.nodes.iter().map(|n| (n.depth, n.label.clone(), n.full_scan)).collect();
+                eprintln!("PLAN_NODES {:?}", shape);
+            } else {
+                eprintln!("PLAN_NODES none");
+            }
+        });
+        shot("34-explain-plan", cx);
         let _ = shell.update(cx, |s, cx| {
             s.modal = Modal::None;
             s.tabs[s.active].selected = None;
