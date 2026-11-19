@@ -14,6 +14,7 @@ pub mod dml;
 pub mod er;
 pub mod filequery;
 pub mod gridsearch;
+pub mod hexview;
 pub mod inspect;
 pub mod format;
 pub mod paging;

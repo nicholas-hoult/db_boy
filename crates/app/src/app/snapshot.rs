@@ -434,6 +434,24 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
             }
         });
         shot("34-explain-plan", cx);
+        // 二进制字段：行详情里应显示类型（PNG）、大小和十六进制转储
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                s.modal = Modal::None;
+                let ix = s.active;
+                s.tabs[ix].editor.update(cx, |e, cx| e.set_value("select 1 as id, x'89504e470d0a1a0a0000000d4948445200000010000000100806000000' as img, zeroblob(3) as pad", w, cx));
+                s.run(false, false, cx);
+            })
+        });
+        wait(1200, cx).await;
+        let _ = shell.update(cx, |s, cx| {
+            let ix = s.active;
+            s.tabs[ix].selected = Some(0);
+            s.detail_open = true;
+            cx.notify();
+        });
+        wait(600, cx).await;
+        shot("35-bytes-detail", cx);
         let _ = shell.update(cx, |s, cx| {
             s.modal = Modal::None;
             s.tabs[s.active].selected = None;

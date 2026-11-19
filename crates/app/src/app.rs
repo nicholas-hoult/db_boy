@@ -21,6 +21,7 @@ use store::{HistoryItem, Keychain, Store};
 use crate::grid::GridDelegate;
 use crate::worker::{self, is_cmp, Cmd, DumpTarget, Event, Worker, TRANSFER_BATCH, TRANSFER_DONE};
 
+mod bytes;
 mod colmgr;
 mod datacmp;
 mod explain;
@@ -1284,7 +1285,12 @@ impl Shell {
                     v_flex().id("detail-scroll").flex_1().overflow_y_scroll().p_2().gap_0p5().children(names.into_iter().zip(vals).enumerate().map(|(ci, (name, v))| {
                         let is_pk = pk_names.contains(&name);
                         let ty = types.get(ci).cloned().unwrap_or_default();
-                        let text = v.to_plain();
+                        let bytes: Option<std::sync::Arc<[u8]>> = if let core_db::Value::Bytes(b) = &v { Some(b.clone()) } else { None };
+                        // 二进制复制出完整十六进制，不是网格里截断的前 32 字节
+                        let text = match &bytes {
+                            Some(b) => sqlkit::hexview::to_hex(b),
+                            None => v.to_plain(),
+                        };
                         let is_null = v.is_null();
                         let editing_this = editing.as_ref().filter(|(r, c, _)| *r == row && *c == ci).map(|(_, _, i)| i.clone());
                         let copy_text = text.clone();
@@ -1312,6 +1318,7 @@ impl Shell {
                             )
                             .child(match editing_this {
                                 Some(input) => Input::new(&input).into_any_element(),
+                                None if bytes.is_some() => self.render_bytes_block(bytes.as_deref().unwrap_or(&[]), theme.muted, theme.muted_foreground),
                                 None => div()
                                     .font_family(crate::theme::MONO)
                                     .text_sm()
