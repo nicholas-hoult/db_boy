@@ -70,6 +70,82 @@ fn is_text(b: &[u8]) -> bool {
     }
 }
 
+/// 能直接画出来的位图格式
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Raster {
+    Png,
+    Jpeg,
+    Gif,
+    Webp,
+}
+
+/// 图片预览的大小上限：太大的位图解码会卡住界面
+pub const PREVIEW_MAX: usize = 4 * 1024 * 1024;
+
+/// 这段字节能不能当图片预览：按文件头识别，只认 PNG/JPEG/GIF/WebP，且不超过 [`PREVIEW_MAX`]。
+pub fn raster(b: &[u8]) -> Option<Raster> {
+    if b.len() > PREVIEW_MAX {
+        return None;
+    }
+    match sniff(b)? {
+        Kind::Png => Some(Raster::Png),
+        Kind::Jpeg => Some(Raster::Jpeg),
+        Kind::Gif => Some(Raster::Gif),
+        Kind::Webp => Some(Raster::Webp),
+        _ => None,
+    }
+}
+
+/// 读出图片宽高（像素），只看文件头、不解码；认不出或宽高为 0 返回 None。WebP 有三种编码，暂不读。
+pub fn dimensions(b: &[u8]) -> Option<(u32, u32)> {
+    let be32 = |i: usize| b.get(i..i + 4).map(|x| u32::from_be_bytes([x[0], x[1], x[2], x[3]]));
+    let wh = match sniff(b)? {
+        Kind::Png if b.get(12..16) == Some(b"IHDR") => (be32(16)?, be32(20)?),
+        Kind::Gif => {
+            let x = b.get(6..10)?;
+            (u16::from_le_bytes([x[0], x[1]]) as u32, u16::from_le_bytes([x[2], x[3]]) as u32)
+        }
+        Kind::Jpeg => jpeg_size(b)?,
+        _ => return None,
+    };
+    (wh.0 > 0 && wh.1 > 0).then_some(wh)
+}
+
+/// 逐个段往后跳，找到 SOF（帧头）读宽高；遇到图像数据（SOS）还没找到就放弃。
+fn jpeg_size(b: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 2;
+    loop {
+        if *b.get(i)? != 0xFF {
+            return None;
+        }
+        let m = *b.get(i + 1)?;
+        match m {
+            0xFF => i += 1, // 填充字节
+            0x01 | 0xD0..=0xD8 => i += 2, // 没有长度的标记
+            0xD9 | 0xDA => return None,
+            _ => {
+                let len = u16::from_be_bytes([*b.get(i + 2)?, *b.get(i + 3)?]) as usize;
+                // C4 = DHT、C8 = JPG、CC = DAC，虽然落在 C0..=CF 里，但不是帧头
+                if matches!(m, 0xC0..=0xCF) && !matches!(m, 0xC4 | 0xC8 | 0xCC) {
+                    let h = u16::from_be_bytes([*b.get(i + 5)?, *b.get(i + 6)?]) as u32;
+                    let w = u16::from_be_bytes([*b.get(i + 7)?, *b.get(i + 8)?]) as u32;
+                    return Some((w, h));
+                }
+                i += 2 + len;
+            }
+        }
+    }
+}
+
+/// 预览显示尺寸：比框大就等比缩进框里；本来就能放下的小图按整数倍放大到最长边不小于 `min_side`（不超过框），
+/// 避免 16×16 的图标缩成一个看不清的小点。宽高必须大于 0。
+pub fn fit_size(w: u32, h: u32, box_w: f32, box_h: f32, min_side: f32) -> (f32, f32) {
+    let (w, h) = (w as f32, h as f32);
+    let room = (box_w / w).min(box_h / h);
+    let k = if room < 1.0 { room } else { (min_side / w.max(h)).floor().clamp(1.0, room.floor()) };
+    (w * k, h * k)
+}
+
 /// 全部字节转小写十六进制（无分隔、无 0x 前缀）。
 pub fn to_hex(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len() * 2);
@@ -174,5 +250,86 @@ mod tests {
         let d = dump(&[0u8; 40], 100, 16);
         assert!(d[1].starts_with("0010  "));
         assert!(d[2].starts_with("0020  "));
+    }
+
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        v.extend_from_slice(b"IHDR");
+        v.extend_from_slice(&w.to_be_bytes());
+        v.extend_from_slice(&h.to_be_bytes());
+        v
+    }
+
+    fn jpeg(w: u16, h: u16) -> Vec<u8> {
+        let mut v = vec![0xFF, 0xD8];
+        v.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]); // APP0，长度 16（含长度字段）
+        v.extend_from_slice(&[0u8; 14]);
+        v.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x04, 0x00, 0x00]); // DHT：不能被当成帧头
+        v.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        v.extend_from_slice(&h.to_be_bytes());
+        v.extend_from_slice(&w.to_be_bytes());
+        v
+    }
+
+    #[test]
+    fn dimensions_png_gif_jpeg() {
+        assert_eq!(dimensions(&png(16, 8)), Some((16, 8)));
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&[0x10, 0x00, 0x08, 0x00]);
+        assert_eq!(dimensions(&gif), Some((16, 8)));
+        assert_eq!(dimensions(&jpeg(640, 480)), Some((640, 480)));
+    }
+
+    #[test]
+    fn dimensions_rejects_truncated_wrong_or_zero() {
+        assert_eq!(dimensions(&png(16, 8)[..20]), None);
+        let mut bad = png(16, 8);
+        bad[12..16].copy_from_slice(b"XXXX");
+        assert_eq!(dimensions(&bad), None);
+        assert_eq!(dimensions(&png(0, 8)), None);
+        // JPEG 到图像数据都没出现帧头
+        assert_eq!(dimensions(&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02]), None);
+        assert_eq!(dimensions(&[0xFF, 0xD8, 0xFF]), None);
+        assert_eq!(dimensions(b"%PDF-1.7"), None);
+        assert_eq!(dimensions(&[]), None);
+    }
+
+    #[test]
+    fn raster_accepts_only_the_four_bitmap_formats() {
+        assert_eq!(raster(&png(1, 1)), Some(Raster::Png));
+        assert_eq!(raster(&jpeg(1, 1)), Some(Raster::Jpeg));
+        assert_eq!(raster(b"GIF89a\x01\x00\x01\x00"), Some(Raster::Gif));
+        assert_eq!(raster(b"RIFF\x24\x00\x00\x00WEBPVP8 "), Some(Raster::Webp));
+        assert_eq!(raster(b"%PDF-1.7\n"), None);
+        assert_eq!(raster("plain text".as_bytes()), None);
+        assert_eq!(raster(&[]), None);
+    }
+
+    #[test]
+    fn raster_refuses_oversized_images() {
+        let mut big = png(1, 1);
+        big.resize(PREVIEW_MAX, 0);
+        assert_eq!(raster(&big), Some(Raster::Png));
+        big.push(0);
+        assert_eq!(raster(&big), None);
+    }
+
+    #[test]
+    fn fit_size_shrinks_big_images_keeping_aspect() {
+        assert_eq!(fit_size(1000, 500, 280., 200., 64.), (280., 140.));
+        assert_eq!(fit_size(500, 1000, 280., 200., 64.), (100., 200.));
+    }
+
+    #[test]
+    fn fit_size_enlarges_tiny_images_by_whole_factors_within_the_box() {
+        assert_eq!(fit_size(16, 16, 280., 200., 64.), (64., 64.));
+        // 框太小时放大倍数受框限制
+        assert_eq!(fit_size(10, 10, 20., 20., 64.), (20., 20.));
+    }
+
+    #[test]
+    fn fit_size_leaves_medium_images_alone() {
+        assert_eq!(fit_size(200, 100, 280., 200., 64.), (200., 100.));
+        assert_eq!(fit_size(270, 10, 280., 200., 64.), (270., 10.));
     }
 }
