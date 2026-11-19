@@ -30,6 +30,7 @@ mod params;
 mod proc;
 mod tools;
 mod valuefilter;
+mod diag;
 #[cfg(feature = "snapshot")]
 mod snapshot;
 #[cfg(feature = "snapshot")]
@@ -102,6 +103,8 @@ struct Tab {
     order: Vec<(String, bool)>,
     filter: Entity<InputState>,
     selected: Option<usize>,
+    /// SQL 诊断计数：(错误, 警告, 提示)
+    lint: diag::Counts,
     catalog: std::rc::Rc<std::cell::RefCell<crate::completion::Catalog>>,
     _subs: Vec<Subscription>,
 }
@@ -217,6 +220,7 @@ enum Modal {
     Plan(Box<explain::PlanState>),
     /// 按列值筛选（勾选这一列里的值）
     ValueFilter(Box<valuefilter::VfState>),
+    Lint(Box<diag::LintState>),
 }
 
 /// 侧栏里一行（扁平化后）
@@ -837,6 +841,11 @@ impl Shell {
         let filter_ph = tr(lang, "grid.filter");
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(filter_ph));
         let mut subs = vec![];
+        subs.push(cx.subscribe(&editor, move |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.refresh_lint(id, cx);
+            }
+        }));
         subs.push(cx.subscribe_in(&filter, window, move |this, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 if let Some(ix) = this.tabs.iter().position(|t| t.id == id) {
@@ -861,7 +870,8 @@ impl Shell {
             }
         }));
         let n = self.tabs.len() + 1;
-        self.tabs.push(Tab { id, title: n.to_string(), conn, editor, table, running: false, queue: VecDeque::new(), summary: None, affected: None, error: None, cancelled: false, base_sql: None, order: vec![], filter, selected: None, catalog, _subs: subs });
+        self.tabs.push(Tab { id, title: n.to_string(), conn, editor, table, running: false, queue: VecDeque::new(), summary: None, affected: None, error: None, cancelled: false, base_sql: None, order: vec![], filter, selected: None, lint: (0, 0, 0), catalog, _subs: subs });
+        self.refresh_lint(id, cx);
         self.refresh_catalogs();
         self.active = self.tabs.len() - 1;
         cx.notify();
@@ -1978,6 +1988,7 @@ impl Shell {
             .font_family(crate::theme::MONO)
             .text_color(theme.muted_foreground)
             .child(text)
+            .children(self.render_lint_chip(cx))
             .when(truncated, |d| d.child(div().text_color(theme.warning).child(trf(self.lang, "result.truncated", &[&i18n::fmt_count(self.lang, ROW_LIMIT as u64)]))))
             .child(div().flex_1())
             .when_some(self.toast.clone(), |d, t| {
@@ -3126,6 +3137,7 @@ impl Shell {
             Modal::Kill(_) => self.render_kill(window, cx),
             Modal::Plan(_) => self.render_plan(window, cx),
             Modal::ValueFilter(_) => self.render_value_filter(window, cx),
+            Modal::Lint(_) => self.render_lint(window, cx),
             Modal::Conn(f) => {
                 let editing = f.editing.is_some();
                 let sqlite = f.engine.is_file();

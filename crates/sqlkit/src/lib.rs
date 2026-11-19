@@ -17,6 +17,7 @@ pub mod filequery;
 pub mod gridsearch;
 pub mod hexview;
 pub mod inspect;
+pub mod lint;
 pub mod format;
 pub mod paging;
 pub mod plan;

@@ -495,6 +495,27 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
             s.tabs[s.active].selected = None;
             cx.notify();
         });
+        // 39 SQL 诊断：状态栏计数 + 问题列表
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                let ix = s.active;
+                s.tabs[ix].editor.update(cx, |e, cx| e.set_value("select a, b, from t where c = null;\ndelete from t;\nselect 'abc", w, cx));
+            })
+        });
+        wait(600, cx).await;
+        let _ = shell.update(cx, |s, cx| {
+            eprintln!("LINT_COUNTS {:?}", s.lint_counts(s.active, cx));
+            cx.notify();
+        });
+        wait(500, cx).await;
+        shot("39-lint-chip", cx);
+        let _ = shell.update(cx, |s, cx| s.open_lint(cx));
+        wait(500, cx).await;
+        shot("39-lint", cx);
+        let _ = shell.update(cx, |s, cx| {
+            s.modal = Modal::None;
+            cx.notify();
+        });
         let _ = shell.update(cx, |s, cx| {
             s.open_diff(cx);
             if let Modal::Diff(d) = &mut s.modal {
