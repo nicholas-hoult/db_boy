@@ -29,6 +29,7 @@ mod find;
 mod params;
 mod proc;
 mod tools;
+mod valuefilter;
 #[cfg(feature = "snapshot")]
 mod snapshot;
 #[cfg(feature = "snapshot")]
@@ -214,6 +215,8 @@ enum Modal {
     Kill(Box<proc::KillState>),
     /// 执行计划树（Explain 可视化）
     Plan(Box<explain::PlanState>),
+    /// 按列值筛选（勾选这一列里的值）
+    ValueFilter(Box<valuefilter::VfState>),
 }
 
 /// 侧栏里一行（扁平化后）
@@ -3122,6 +3125,7 @@ impl Shell {
             Modal::Params(_) => self.render_params(window, cx),
             Modal::Kill(_) => self.render_kill(window, cx),
             Modal::Plan(_) => self.render_plan(window, cx),
+            Modal::ValueFilter(_) => self.render_value_filter(window, cx),
             Modal::Conn(f) => {
                 let editing = f.editing.is_some();
                 let sqlite = f.engine.is_file();

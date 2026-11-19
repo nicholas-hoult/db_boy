@@ -68,6 +68,7 @@ impl Shell {
                     })))
                     .child(div().flex_1().min_w_0().truncate().text_sm().when(hidden, |d| d.text_color(theme.muted_foreground.opacity(0.6))).child(name))
                     .child(div().text_xs().font_family(crate::theme::MONO).text_color(theme.muted_foreground.opacity(0.75)).child(ty))
+                    .child(Button::new(("col-filter", i)).ghost().xsmall().icon(IconName::ListFilter).tooltip(self.t("vf.tip")).on_click(cx.listener(move |this, _, w, cx| this.open_value_filter(tab, i, w, cx))))
                     .child(Button::new(("col-pin", i)).ghost().xsmall().icon(if pinned { IconName::PinOff } else { IconName::Pin }).tooltip(self.t("grid.col_pin")).on_click(cx.listener(move |this, _, _, cx| {
                         let n = n2.clone();
                         this.edit_layout(tab, cx, move |l, _| {

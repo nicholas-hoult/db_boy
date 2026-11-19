@@ -452,6 +452,44 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
         });
         wait(600, cx).await;
         shot("35-bytes-detail", cx);
+        // 列值筛选：「列」弹窗里点漏斗 → 勾选 → 应用，过滤框应被填入条件，结果只剩勾选的行
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                s.detail_open = false;
+                let ix = s.active;
+                s.tabs[ix].editor.update(cx, |e, cx| e.set_value("select column1 as id, column2 as tag from (values (1,'a'),(2,'b'),(3,'a'),(4,null),(5,'c'),(6,'a'),(7,'it''s'))", w, cx));
+                s.run(false, false, cx);
+            })
+        });
+        wait(1200, cx).await;
+        let _ = shell.update(cx, |s, cx| {
+            let id = s.tabs[s.active].id;
+            s.modal = Modal::Columns { tab: id };
+            cx.notify();
+        });
+        wait(500, cx).await;
+        shot("36-columns-filter-button", cx);
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                let id = s.tabs[s.active].id;
+                s.open_value_filter(id, 1, w, cx);
+                if let Modal::ValueFilter(v) = &mut s.modal {
+                    let pick: Vec<usize> = v.tally.entries.iter().enumerate().filter(|(_, e)| e.label == "a" || e.label == "it's").map(|(i, _)| i).collect();
+                    eprintln!("VF_ENTRIES {:?}", v.tally.entries.iter().map(|e| (e.label.clone(), e.count)).collect::<Vec<_>>());
+                    v.picked.extend(pick);
+                }
+            })
+        });
+        wait(500, cx).await;
+        shot("37-value-filter", cx);
+        let _ = cx.update_window(window, |_, w, cx| shell.update(cx, |s, cx| s.apply_value_filter(w, cx)));
+        wait(1500, cx).await;
+        let _ = shell.update(cx, |s, cx| {
+            let t = &s.tabs[s.active];
+            let n = t.table.read(cx).delegate().buffer.len();
+            eprintln!("VF_RESULT rows={} filter={:?} err={:?}", n, t.filter.read(cx).value().to_string(), t.error);
+        });
+        shot("38-value-filter-result", cx);
         let _ = shell.update(cx, |s, cx| {
             s.modal = Modal::None;
             s.tabs[s.active].selected = None;
