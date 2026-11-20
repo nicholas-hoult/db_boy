@@ -298,6 +298,8 @@ pub struct Shell {
     /// 正在执行的「终止会话」：(来源标签页, PG 是否返回了 false)
     kill_state: Option<(usize, bool)>,
     refilter_after_clear: Option<usize>,
+    /// 上一帧是否有弹窗：弹窗关闭的那一帧把焦点还给编辑器（弹窗里聚焦的输入框没了，焦点会丢，快捷键就不灵）
+    modal_was_open: bool,
     update_origin: Option<usize>,
     defs_wait: HashMap<u64, DefsPurpose>,
     next_token: u64,
@@ -399,6 +401,7 @@ impl Shell {
             pending_params: None,
             kill_state: None,
             refilter_after_clear: None,
+            modal_was_open: false,
             update_origin: None,
             defs_wait: HashMap::new(),
             next_token: 1,
@@ -1473,6 +1476,17 @@ impl Shell {
             }
         })
         .detach();
+        // 任何一个输入框里按回车就保存（和 AI 弹窗、命令面板一致）；新建时先聚焦「粘贴连接 URL」框，编辑时聚焦名称
+        for input in [&url, &name, &host, &port, &user, &password, &database, &group, &ssh_host, &ssh_port, &ssh_user, &ssh_key, &ssl_root_cert] {
+            cx.subscribe_in(input, window, |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.save_form(cx);
+                }
+            })
+            .detach();
+        }
+        let first = if existing.is_some() { &name } else { &url };
+        first.update(cx, |s, cx| s.focus(window, cx));
         self.modal = Modal::Conn(Box::new(ConnForm { editing, engine: c.engine, access: c.access, color: if existing.is_some() { c.color } else { COLORS[self.connections.len() % COLORS.len()] }, url, name, host, port, user, password, database, group, ssh_on: ssh.is_some(), ssh_host, ssh_port, ssh_user, ssh_key, ssl_mode: sqlkit::sslmode::canonical(&c.ssl_mode), ssl_root_cert, message: None }));
         cx.notify();
     }
@@ -2195,7 +2209,7 @@ impl Shell {
             match core_db::xlsx_read::sheet_names(&path) {
                 Ok(sheets) if !sheets.is_empty() => {
                     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "imported".into());
-                    let table = cx.new(|cx| InputState::new(window, cx).default_value(stem));
+                    let table = self.import_table_input(stem, window, cx);
                     let empty = sqlkit::csvimport::CsvTable { header: vec![], rows: vec![] };
                     self.modal = Modal::ImportCsv(Box::new(CsvImport { conn, table, parsed: empty, types: vec![], create: true, excel: Some(ExcelSrc { path, sheets, cur: 0, error_cells: 0 }) }));
                     self.load_excel_sheet(0, cx);
@@ -2256,7 +2270,7 @@ impl Shell {
                     Ok(parsed) => {
                         let types = sqlkit::csvimport::infer_types(&parsed);
                         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "imported".into());
-                        let table = cx.new(|cx| InputState::new(window, cx).default_value(stem));
+                        let table = self.import_table_input(stem, window, cx);
                         self.modal = Modal::ImportCsv(Box::new(CsvImport { conn, table, parsed, types, create: true, excel: None }));
                     }
                     Err(e) => { self.toast = Some(e); self.toast_ok = false; }
@@ -2264,6 +2278,19 @@ impl Shell {
             }
         }
         cx.notify();
+    }
+
+    /// 导入弹窗里的目标表名输入框：打开就聚焦，回车即导入
+    fn import_table_input(&mut self, default: String, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(default));
+        cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.run_import(cx);
+            }
+        })
+        .detach();
+        input.update(cx, |s, cx| s.focus(window, cx));
+        input
     }
 
     /// 读电子表格的第 `ix` 个工作表，更新弹窗里的预览与推断类型。读失败（空表等）时留在原来的选择上并提示原因。
@@ -3692,6 +3719,14 @@ impl Render for Shell {
         if let Some((purpose, path)) = self.picked.take() {
             self.handle_picked(purpose, path, window, cx);
         }
+        let modal_open = !matches!(self.modal, Modal::None);
+        if self.modal_was_open && !modal_open && !self.find_open && self.edit.is_none() {
+            if let Some(t) = self.tabs.get(self.active) {
+                let h = t.editor.read(cx).focus_handle(cx);
+                window.defer(cx, move |window, cx| h.focus(window, cx));
+            }
+        }
+        self.modal_was_open = modal_open;
         let modal = self.render_modal(window, cx);
         let detail = self.render_detail(cx);
         div()

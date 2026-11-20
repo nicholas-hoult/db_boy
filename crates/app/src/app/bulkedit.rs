@@ -54,10 +54,11 @@ impl Shell {
         let table_sql = sqlkit::dml::qualified(dialect, t.schema.as_deref(), &t.name);
         let ph = tr(self.lang, "bulk.value_ph");
         let value = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
-        let sub = cx.subscribe_in(&value, window, |_, _, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                cx.notify();
-            }
+        let sub = cx.subscribe_in(&value, window, |this, _, ev: &InputEvent, _, cx| match ev {
+            InputEvent::Change => cx.notify(),
+            // 回车执行；条件不满足（值为空、过滤没应用等）时 apply_bulk 自己会拒绝
+            InputEvent::PressEnter { .. } => this.apply_bulk(cx),
+            _ => {}
         });
         value.update(cx, |s, cx| s.focus(window, cx));
         self.modal = Modal::Bulk(Box::new(BulkState { tab, column, hint, value, null: false, table_sql, dialect, base: bulk::base_where(&base), loaded, truncated, _sub: sub }));

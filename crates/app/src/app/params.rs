@@ -40,6 +40,15 @@ impl Shell {
                 })
             })
             .collect();
+        // 任何一个参数框里按回车就运行
+        for i in &inputs {
+            cx.subscribe_in(i, window, |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.submit_params(cx);
+                }
+            })
+            .detach();
+        }
         if let Some(f) = inputs.first() {
             f.update(cx, |s, cx| s.focus(window, cx));
         }
