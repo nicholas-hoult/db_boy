@@ -55,6 +55,30 @@ pub fn convert(v: mysql::Value) -> Value {
     }
 }
 
+/// 文本协议下所有值都是字节串，整数列也会变成 Text。按列类型把它还原成数字：
+/// 否则 MySQL 的整数主键和 PG 的 Int 对不上（数据比对会把整张表都报成差异），网格也没法按数值处理。
+/// 无符号大数超出 i64、DECIMAL（要保精度）、字符串列都保持原样。
+pub fn convert_typed(v: mysql::Value, ty: mysql::consts::ColumnType) -> Value {
+    use mysql::consts::ColumnType as T;
+    if let mysql::Value::Bytes(b) = &v {
+        let text = std::str::from_utf8(b).ok();
+        match ty {
+            T::MYSQL_TYPE_TINY | T::MYSQL_TYPE_SHORT | T::MYSQL_TYPE_LONG | T::MYSQL_TYPE_LONGLONG | T::MYSQL_TYPE_INT24 | T::MYSQL_TYPE_YEAR => {
+                if let Some(i) = text.and_then(|s| s.parse::<i64>().ok()) {
+                    return Value::Int(i);
+                }
+            }
+            T::MYSQL_TYPE_FLOAT | T::MYSQL_TYPE_DOUBLE => {
+                if let Some(f) = text.and_then(|s| s.parse::<f64>().ok()).filter(|f| f.is_finite()) {
+                    return Value::Float(f);
+                }
+            }
+            _ => {}
+        }
+    }
+    convert(v)
+}
+
 impl Driver for MysqlDriver {
     fn dialect(&self) -> Dialect {
         Dialect::Mysql
@@ -110,6 +134,7 @@ impl Driver for MysqlDriver {
             return Ok(sum);
         }
         let n = cols.len();
+        let types: Vec<mysql::consts::ColumnType> = cols.iter().map(|c| c.column_type()).collect();
         let columns: Vec<Column> = cols.iter().map(|c| Column { name: c.name_str().to_string(), type_name: format!("{:?}", c.column_type()).trim_start_matches("MYSQL_TYPE_").to_lowercase() }).collect();
         if !sink(ExecEvent::Columns(columns)) {
             sum.cancelled = true;
@@ -126,7 +151,7 @@ impl Driver for MysqlDriver {
                 }
                 Err(e) => return Err(e.to_string()),
             };
-            batch.push((0..n).map(|i| convert(row.as_ref(i).cloned().unwrap_or(mysql::Value::NULL))).collect());
+            batch.push((0..n).map(|i| convert_typed(row.as_ref(i).cloned().unwrap_or(mysql::Value::NULL), types[i])).collect());
             sum.rows_returned += 1;
             if batch.len() >= BATCH && !sink(ExecEvent::Rows(std::mem::take(&mut batch))) {
                 sum.cancelled = true;
@@ -195,6 +220,29 @@ mod tests {
         assert_eq!(convert(M::Date(2026, 11, 12, 0, 0, 0, 0)), Value::Text("2026-11-12".into()));
         assert_eq!(convert(M::Date(2026, 11, 12, 1, 2, 3, 0)), Value::Text("2026-11-12 01:02:03".into()));
         assert_eq!(convert(M::Time(true, 1, 2, 3, 4, 0)), Value::Text("-26:03:04".into()));
+    }
+
+    /// 为什么测：文本协议把整数列也返回成字节串；不按列类型还原，整数主键就是 Text("1")，和 PG 的 Int(1) 对不上，
+    /// 数据比对会把整张表都报成「只在源里 + 只在目标里」（联调时真实发生过）。
+    #[test]
+    fn typed_conversion_restores_numbers_from_text_protocol() {
+        use mysql::consts::ColumnType as T;
+        let b = |s: &str| M::Bytes(s.as_bytes().to_vec());
+        assert_eq!(convert_typed(b("42"), T::MYSQL_TYPE_LONG), Value::Int(42));
+        assert_eq!(convert_typed(b("-7"), T::MYSQL_TYPE_TINY), Value::Int(-7));
+        assert_eq!(convert_typed(b("9"), T::MYSQL_TYPE_LONGLONG), Value::Int(9));
+        assert_eq!(convert_typed(b("2026"), T::MYSQL_TYPE_YEAR), Value::Int(2026));
+        assert_eq!(convert_typed(b("1.5"), T::MYSQL_TYPE_DOUBLE), Value::Float(1.5));
+        assert_eq!(convert_typed(b("1.1"), T::MYSQL_TYPE_FLOAT), Value::Float(1.1));
+        // 超出 i64 的无符号数、DECIMAL（保精度）、字符串列：保持文本
+        assert_eq!(convert_typed(b("18446744073709551615"), T::MYSQL_TYPE_LONGLONG), Value::Text("18446744073709551615".into()));
+        assert_eq!(convert_typed(b("10.50"), T::MYSQL_TYPE_NEWDECIMAL), Value::Text("10.50".into()));
+        assert_eq!(convert_typed(b("42"), T::MYSQL_TYPE_VAR_STRING), Value::Text("42".into()));
+        // 无法解析、NULL、二进制协议已经是数字的情况
+        assert_eq!(convert_typed(b("abc"), T::MYSQL_TYPE_LONG), Value::Text("abc".into()));
+        assert_eq!(convert_typed(b("nan"), T::MYSQL_TYPE_DOUBLE), Value::Text("nan".into()));
+        assert_eq!(convert_typed(M::NULL, T::MYSQL_TYPE_LONG), Value::Null);
+        assert_eq!(convert_typed(M::Int(5), T::MYSQL_TYPE_LONG), Value::Int(5));
     }
 
     /// `DBBOY_TEST_MYSQL_URL=mysql://u:p@h/db cargo test -p drivers -- --ignored`
