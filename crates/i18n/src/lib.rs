@@ -78,6 +78,15 @@ pub fn fmt_count(lang: Lang, n: u64) -> String {
     out
 }
 
+/// 已经过的时间，紧凑且与语言无关：不到 1 分钟 `8s`，不到 1 小时 `1:05`，再长 `1:02:03`。
+pub fn fmt_elapsed(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}:{:02}", secs / 60, secs % 60),
+        _ => format!("{}:{:02}:{:02}", secs / 3600, secs % 3600 / 60, secs % 60),
+    }
+}
+
 pub fn tr(lang: Lang, key: &'static str) -> &'static str {
     let find = |l: Lang| l.table().iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
     find(lang).or_else(|| find(Lang::En)).unwrap_or(key)
@@ -223,5 +232,17 @@ mod tests {
         assert_eq!(lookup(Lang::ZhCn, "err.file_empty"), Some("文件是空的"));
         assert_eq!(lookup(Lang::Ja, "no.such.key"), None);
         assert_eq!(fill("{1} / {0}", &["a", "b"]), "b / a");
+    }
+
+    #[test]
+    fn elapsed_time_is_compact_and_language_neutral() {
+        assert_eq!(fmt_elapsed(0), "0s");
+        assert_eq!(fmt_elapsed(8), "8s");
+        assert_eq!(fmt_elapsed(59), "59s");
+        assert_eq!(fmt_elapsed(60), "1:00");
+        assert_eq!(fmt_elapsed(65), "1:05");
+        assert_eq!(fmt_elapsed(3599), "59:59");
+        assert_eq!(fmt_elapsed(3600), "1:00:00");
+        assert_eq!(fmt_elapsed(3723), "1:02:03");
     }
 }

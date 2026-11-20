@@ -94,6 +94,8 @@ struct Tab {
     editor: Entity<EditorState>,
     table: Entity<TableState<GridDelegate>>,
     running: bool,
+    /// 这次执行开始的时间：状态栏显示「已运行多久」
+    started: Option<std::time::Instant>,
     queue: VecDeque<String>,
     summary: Option<(u64, u64, bool)>, // 行数, 毫秒, 是否截断
     affected: Option<u64>,
@@ -314,6 +316,8 @@ pub struct Shell {
     toast_seen: Option<(String, std::time::Instant)>,
     last_session: String,
     last_session_check: std::time::Instant,
+    /// 有标签页在运行时，每秒刷新一次（状态栏的已运行时长）
+    last_tick: std::time::Instant,
     lang_refresh: bool,
     transfer_stats: Option<drivers::dump::DumpStats>,
     picked: Option<(FilePurpose, std::path::PathBuf)>,
@@ -415,6 +419,7 @@ impl Shell {
             toast_seen: None,
             last_session: String::new(),
             last_session_check: std::time::Instant::now(),
+            last_tick: std::time::Instant::now(),
             lang_refresh: false,
             transfer_stats: None,
             picked: None,
@@ -461,6 +466,10 @@ impl Shell {
                 }
             }
             None => self.toast_seen = None,
+        }
+        if self.last_tick.elapsed() >= Duration::from_secs(1) && self.tabs.iter().any(|t| t.running) {
+            self.last_tick = std::time::Instant::now();
+            dirty = true;
         }
         if self.last_session_check.elapsed() > Duration::from_secs(10) {
             self.last_session_check = std::time::Instant::now();
@@ -647,6 +656,7 @@ impl Shell {
         let rows_in_buffer = self.tabs[ix].table.read(cx).delegate().buffer.len() as u64;
         let t = &mut self.tabs[ix];
         t.running = false;
+        t.started = None;
         match &result {
             Ok(s) => {
                 t.error = None;
@@ -896,7 +906,7 @@ impl Shell {
             }
         }));
         let n = self.tabs.len() + 1;
-        self.tabs.push(Tab { id, title: n.to_string(), conn, editor, table, running: false, queue: VecDeque::new(), summary: None, affected: None, error: None, cancelled: false, base_sql: None, order: vec![], filter, selected: None, lint: (0, 0, 0), applied_filter: String::new(), catalog, _subs: subs });
+        self.tabs.push(Tab { id, title: n.to_string(), conn, editor, table, running: false, started: None, queue: VecDeque::new(), summary: None, affected: None, error: None, cancelled: false, base_sql: None, order: vec![], filter, selected: None, lint: (0, 0, 0), applied_filter: String::new(), catalog, _subs: subs });
         self.refresh_lint(id, cx);
         self.refresh_catalogs();
         self.active = self.tabs.len() - 1;
@@ -1049,6 +1059,7 @@ impl Shell {
         let Some(sess) = self.sessions.get(&conn) else { return };
         let t = &mut self.tabs[ix];
         t.running = true;
+        t.started = Some(std::time::Instant::now());
         t.error = None;
         t.summary = None;
         t.affected = None;
@@ -2014,7 +2025,12 @@ impl Shell {
         let theme = cx.theme().clone();
         let tab = self.tabs.get(self.active);
         let text: String = match tab {
-            Some(t) if t.running => self.t("status.running").to_string(),
+            Some(t) if t.running => {
+                // 已读取的行数随流式到达实时增长；还没有行时只显示时长
+                let rows = t.table.read(cx).delegate().buffer.len();
+                let secs = i18n::fmt_elapsed(t.started.map(|s| s.elapsed().as_secs()).unwrap_or(0));
+                if rows > 0 { trf(self.lang, "status.running_n", &[&i18n::fmt_count(self.lang, rows as u64), &secs]) } else { trf(self.lang, "status.running_t", &[&secs]) }
+            }
             Some(t) if t.cancelled => self.t("status.cancelled").to_string(),
             Some(t) if t.error.is_some() => self.t("error.title").to_string(),
             Some(t) => match (t.summary, t.affected) {

@@ -763,6 +763,26 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
         });
         wait(1200, cx).await;
         shot("47-cjk-width", cx);
+        // 运行中：状态栏应显示已读取的行数和已运行的时长（慢查询，每 20 万个数出一行）
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                let ix = s.active;
+                s.tabs[ix].editor.update(cx, |e, cx| e.set_value("with recursive c(x) as (select 1 union all select x+1 from c where x < 80000000) select x from c where x % 100000 = 0", w, cx));
+                s.run(false, false, cx);
+            })
+        });
+        wait(3500, cx).await;
+        let _ = shell.update(cx, |s, cx| {
+            let t = &s.tabs[s.active];
+            eprintln!("RUNNING running={} rows={} elapsed={:?}", t.running, t.table.read(cx).delegate().buffer.len(), t.started.map(|x| x.elapsed().as_secs()));
+        });
+        shot("48-running", cx);
+        let _ = shell.update(cx, |s, cx| {
+            let ix = s.active;
+            s.stop(ix);
+            cx.notify();
+        });
+        wait(1500, cx).await;
         // 浅色主题下新弹窗的对比度：错误详情、列弹窗（该结果不是单表，批量设置图标应置灰）
         let _ = cx.update_window(window, |_, w, cx| shell.update(cx, |s, cx| s.set_dark(false, w, cx)));
         wait(500, cx).await;
