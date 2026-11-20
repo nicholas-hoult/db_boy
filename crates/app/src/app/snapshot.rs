@@ -753,6 +753,39 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
             cx.notify();
         });
         shot("45-error-en", cx);
+        // 中文列宽：按显示宽度估，中文内容不应被截成 …
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                let ix = s.active;
+                s.tabs[ix].editor.update(cx, |e, cx| e.set_value("select 1 as 序号, '张三丰' as 客户姓名, '北京市海淀区中关村大街一号' as 收货地址, '请尽快发货，谢谢' as 备注, 'a normal english note here' as note", w, cx));
+                s.run(false, false, cx);
+            })
+        });
+        wait(1200, cx).await;
+        shot("47-cjk-width", cx);
+        // 浅色主题下新弹窗的对比度：错误详情、列弹窗（该结果不是单表，批量设置图标应置灰）
+        let _ = cx.update_window(window, |_, w, cx| shell.update(cx, |s, cx| s.set_dark(false, w, cx)));
+        wait(500, cx).await;
+        let _ = shell.update(cx, |s, cx| {
+            s.modal = Modal::ErrorDetail("duplicate key value violates unique constraint \"orders_customer_id_order_no_key\"\nDETAIL:  Key (customer_id, order_no)=(42, A-1001) already exists.".into());
+            cx.notify();
+        });
+        wait(400, cx).await;
+        shot("46-light-error", cx);
+        let _ = shell.update(cx, |s, cx| {
+            let id = s.tabs[s.active].id;
+            s.modal = Modal::Columns { tab: id };
+            cx.notify();
+        });
+        wait(400, cx).await;
+        shot("46b-light-columns", cx);
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                s.modal = Modal::None;
+                s.set_dark(true, w, cx);
+            })
+        });
+        wait(400, cx).await;
         let _ = cx.update_window(window, |_, w, cx| {
             shell.update(cx, |s, cx| {
                 s.set_lang(Lang::ZhCn, cx);

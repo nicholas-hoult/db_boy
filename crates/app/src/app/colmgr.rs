@@ -49,6 +49,8 @@ impl Shell {
             let d = self.tabs[ix].table.read(cx).delegate();
             (d.columns.iter().enumerate().map(|(i, c)| (c.name.to_string(), d.types.get(i).cloned().unwrap_or_default())).collect(), d.layout.clone())
         };
+        // 批量设置只对「单表查询 + 有写权限」可用；不可用时直接置灰，不要等用户点了才弹提示
+        let can_bulk = self.target_of(ix).is_some_and(|(cfg, _)| cfg.access.allows(Kind::Write));
         let rows: Vec<AnyElement> = cols
             .into_iter()
             .enumerate()
@@ -69,7 +71,7 @@ impl Shell {
                     .child(div().flex_1().min_w_0().truncate().text_sm().when(hidden, |d| d.text_color(theme.muted_foreground.opacity(0.6))).child(name))
                     .child(div().text_xs().font_family(crate::theme::MONO).text_color(theme.muted_foreground.opacity(0.75)).child(ty))
                     .child(Button::new(("col-filter", i)).ghost().xsmall().icon(IconName::ListFilter).tooltip(self.t("vf.tip")).on_click(cx.listener(move |this, _, w, cx| this.open_value_filter(tab, i, w, cx))))
-                    .child(Button::new(("col-bulk", i)).ghost().xsmall().icon(IconName::Replace).tooltip(self.t("bulk.tip")).on_click(cx.listener(move |this, _, w, cx| this.open_bulk_edit(tab, i, w, cx))))
+                    .child(Button::new(("col-bulk", i)).ghost().xsmall().icon(IconName::Replace).tooltip(self.t(if can_bulk { "bulk.tip" } else { "bulk.tip_off" })).disabled(!can_bulk).on_click(cx.listener(move |this, _, w, cx| this.open_bulk_edit(tab, i, w, cx))))
                     .child(Button::new(("col-pin", i)).ghost().xsmall().icon(if pinned { IconName::PinOff } else { IconName::Pin }).tooltip(self.t("grid.col_pin")).on_click(cx.listener(move |this, _, _, cx| {
                         let n = n2.clone();
                         this.edit_layout(tab, cx, move |l, _| {

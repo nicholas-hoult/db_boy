@@ -60,11 +60,12 @@ impl GridDelegate {
     pub fn fit_from_sample(&mut self) {
         let n = self.buffer.len().min(100);
         for (ci, col) in self.columns.iter_mut().enumerate() {
-            let ty = self.types.get(ci).map(|t| t.chars().count()).unwrap_or(0);
-            let mut chars = col.name.chars().count() + ty + 2;
+            // 按显示宽度估（中文一个字算两格），不是按字符个数
+            let ty = self.types.get(ci).map(|t| sqlkit::collayout::display_width(t)).unwrap_or(0);
+            let mut chars = sqlkit::collayout::display_width(&col.name) + ty + 2;
             for r in 0..n {
                 if let Some(v) = self.buffer.cell(r, ci) {
-                    chars = chars.max(v.display().chars().count().min(60));
+                    chars = chars.max(sqlkit::collayout::display_width(&v.display()).min(60));
                 }
             }
             col.width = px((chars as f32 * 8.2 + 36.0).clamp(80.0, 460.0));
@@ -77,7 +78,7 @@ impl GridDelegate {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let w = ((c.name.chars().count() + c.type_name.chars().count() + 2) as f32 * 8.0 + 44.0).clamp(96.0, 320.0);
+                let w = ((sqlkit::collayout::display_width(&c.name) + sqlkit::collayout::display_width(&c.type_name) + 2) as f32 * 8.0 + 44.0).clamp(96.0, 320.0);
                 {
                     let col = Column::new(format!("c{i}"), c.name.clone()).width(px(w)).resizable(true).sortable();
                     match order.iter().find(|(n, _)| *n == c.name) {

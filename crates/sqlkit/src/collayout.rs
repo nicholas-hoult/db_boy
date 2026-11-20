@@ -72,6 +72,20 @@ impl ColumnLayout {
 }
 
 /// 持久化键：连接 + 查询文本。同一条 `SELECT * FROM t` 在同一连接下总是同一份布局
+/// 估算一段文字的显示宽度（单位：半角字符宽）：半角字符算 1，中日韩全角字符、全角符号、多数 emoji 算 2，
+/// 组合附加符号（如重音、变体选择符）算 0。用来估网格的列宽——按字符个数估的话，中文列会比需要的窄一半，
+/// 明明放得下的内容也被截成 `…`。
+pub fn display_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| match c as u32 {
+            0x0300..=0x036F | 0x200B..=0x200F | 0xFE00..=0xFE0F => 0,
+            0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE6F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 => 2,
+            0x1F300..=0x1F64F | 0x1F900..=0x1F9FF | 0x20000..=0x3FFFD => 2,
+            _ => 1,
+        })
+        .sum()
+}
+
 pub fn storage_key(conn: &str, sql: &str) -> String {
     // FNV-1a：稳定（std 的 DefaultHasher 不保证跨版本稳定），键要能跨启动、跨升级
     let norm: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -183,5 +197,29 @@ mod tests {
         assert_eq!(a, storage_key("c1", "SELECT * FROM t"));
         assert_ne!(a, storage_key("c2", "SELECT * FROM t"));
         assert_ne!(a, storage_key("c1", "SELECT * FROM u"));
+    }
+
+    #[test]
+    fn display_width_counts_ascii_as_one_and_cjk_as_two() {
+        assert_eq!(display_width(""), 0);
+        assert_eq!(display_width("abc"), 3);
+        assert_eq!(display_width("订单号"), 6);
+        assert_eq!(display_width("id 编号"), 3 + 4);
+    }
+
+    #[test]
+    fn display_width_covers_japanese_korean_and_fullwidth_forms() {
+        assert_eq!(display_width("ひらがな"), 8);
+        assert_eq!(display_width("カタカナ"), 8);
+        assert_eq!(display_width("한국어"), 6);
+        assert_eq!(display_width("ＡＢＣ"), 6); // 全角字母
+        assert_eq!(display_width("，。"), 4); // 全角标点
+    }
+
+    #[test]
+    fn display_width_treats_combining_marks_and_emoji() {
+        assert_eq!(display_width("e\u{0301}"), 1); // e + 组合重音 = 一个字形
+        assert_eq!(display_width("😀"), 2);
+        assert_eq!(display_width("a😀b"), 4);
     }
 }
