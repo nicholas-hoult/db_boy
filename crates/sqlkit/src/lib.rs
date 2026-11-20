@@ -3,6 +3,7 @@
 pub mod ai;
 pub mod classify;
 pub mod colfilter;
+pub mod bulk;
 pub mod collayout;
 pub mod complete;
 pub mod csvimport;

@@ -31,6 +31,7 @@ mod proc;
 mod tools;
 mod valuefilter;
 mod diag;
+mod bulkedit;
 #[cfg(feature = "snapshot")]
 mod snapshot;
 #[cfg(feature = "snapshot")]
@@ -105,6 +106,8 @@ struct Tab {
     selected: Option<usize>,
     /// SQL 诊断计数：(错误, 警告, 提示)
     lint: diag::Counts,
+    /// 当前结果真正套用的过滤条件（过滤框里的文字按回车才会应用）；批量更新要核对它和过滤框是否一致
+    applied_filter: String,
     catalog: std::rc::Rc<std::cell::RefCell<crate::completion::Catalog>>,
     _subs: Vec<Subscription>,
 }
@@ -221,6 +224,7 @@ enum Modal {
     /// 按列值筛选（勾选这一列里的值）
     ValueFilter(Box<valuefilter::VfState>),
     Lint(Box<diag::LintState>),
+    Bulk(Box<bulkedit::BulkState>),
 }
 
 /// 侧栏里一行（扁平化后）
@@ -870,7 +874,7 @@ impl Shell {
             }
         }));
         let n = self.tabs.len() + 1;
-        self.tabs.push(Tab { id, title: n.to_string(), conn, editor, table, running: false, queue: VecDeque::new(), summary: None, affected: None, error: None, cancelled: false, base_sql: None, order: vec![], filter, selected: None, lint: (0, 0, 0), catalog, _subs: subs });
+        self.tabs.push(Tab { id, title: n.to_string(), conn, editor, table, running: false, queue: VecDeque::new(), summary: None, affected: None, error: None, cancelled: false, base_sql: None, order: vec![], filter, selected: None, lint: (0, 0, 0), applied_filter: String::new(), catalog, _subs: subs });
         self.refresh_lint(id, cx);
         self.refresh_catalogs();
         self.active = self.tabs.len() - 1;
@@ -1004,6 +1008,7 @@ impl Shell {
         // 单条 SELECT：记为排序/过滤的基准（清掉旧的排序与过滤）
         if !is_redis && stmts.len() == 1 && matches!(sqlkit::classify::leading_keyword(&stmts[0]).as_str(), "select" | "with") {
             self.tabs[ix].base_sql = Some(stmts[0].clone());
+            self.tabs[ix].applied_filter.clear();
             self.tabs[ix].order.clear();
             self.pending_filter_clear = Some(ix);
         } else if stmts.len() == 1 {
@@ -1217,8 +1222,11 @@ impl Shell {
     fn after_update(&mut self, result: Result<ExecSummary, String>, cx: &mut Context<Self>) {
         match result {
             Ok(s) if s.rows_affected == Some(0) => { self.toast = Some("0 rows affected".into()); self.toast_ok = false; }
-            Ok(_) => {
-                self.toast = Some(tr(self.lang, "toast.updated").to_string());
+            Ok(s) => {
+                self.toast = Some(match s.rows_affected {
+                    Some(n) if n > 1 => trf(self.lang, "toast.updated_n", &[&i18n::fmt_count(self.lang, n)]),
+                    _ => tr(self.lang, "toast.updated").to_string(),
+                });
                 self.toast_ok = true;
                 if let Some(ix) = self.update_origin.take() {
                     let keep = self.tabs.get(ix).and_then(|t| t.selected);
@@ -1372,9 +1380,10 @@ impl Shell {
         let Some(conn) = self.tab_conn(ix) else { return };
         let dialect = self.connections.iter().find(|c| c.id == conn).map(|c| c.engine.dialect()).unwrap_or(sqlkit::Dialect::Postgres);
         let filter = t.filter.read(cx).value().to_string();
-        let q = sqlkit::paging::Query { base, filter: Some(filter), order: t.order.clone(), limit: None, offset: 0 };
+        let q = sqlkit::paging::Query { base, filter: Some(filter.clone()), order: t.order.clone(), limit: None, offset: 0 };
         match sqlkit::paging::build(dialect, &q) {
             Ok(sql) => {
+                self.tabs[ix].applied_filter = filter;
                 self.tabs[ix].queue.clear();
                 self.dispatch(ix, sql, cx);
             }
@@ -3138,6 +3147,7 @@ impl Shell {
             Modal::Plan(_) => self.render_plan(window, cx),
             Modal::ValueFilter(_) => self.render_value_filter(window, cx),
             Modal::Lint(_) => self.render_lint(window, cx),
+            Modal::Bulk(_) => self.render_bulk(window, cx),
             Modal::Conn(f) => {
                 let editing = f.editing.is_some();
                 let sqlite = f.engine.is_file();

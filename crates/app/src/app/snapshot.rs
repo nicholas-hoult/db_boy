@@ -484,6 +484,83 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
         });
         wait(900, cx).await;
         shot("40b-image-broken", cx);
+        // 批量设置：结果带基础 WHERE（amount > 900），过滤框再加 status = 'pending'，把 status 批量改成 paid；
+        // 用前后的计数核对「范围内的改了、范围外的没动」
+        let count_sql = "select sum(amount > 900 and status = 'pending') as scoped, sum(status = 'pending') as pending_all, sum(status = 'paid') as paid_all from orders";
+        let read_counts = |label: &'static str, cx: &mut AsyncApp| {
+            let _ = shell.update(cx, |s, cx| {
+                let d = s.tabs[s.active].table.read(cx).delegate();
+                eprintln!("BULK_{label} {:?}", (0..3).map(|c| d.buffer.cell(0, c).map(|v| v.display())).collect::<Vec<_>>());
+            });
+        };
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                let ix = s.active;
+                s.tabs[ix].editor.update(cx, |e, cx| e.set_value(count_sql, w, cx));
+                s.run(false, false, cx);
+            })
+        });
+        wait(1500, cx).await;
+        read_counts("BEFORE", cx);
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                let ix = s.active;
+                s.tabs[ix].editor.update(cx, |e, cx| e.set_value("select id, status, amount from orders where amount > 900", w, cx));
+                s.run(false, false, cx);
+            })
+        });
+        wait(1800, cx).await;
+        // 运行新查询会登记「下次渲染时清空过滤框」；快照环境只在截图时渲染，先渲染一次把它消化掉，再设过滤文字
+        shot("41-pre-bulk", cx);
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                let ix = s.active;
+                s.tabs[ix].filter.update(cx, |f, cx| f.set_value("status = 'pending'", w, cx));
+                // 没按回车就打开：应提示「过滤还没应用」并禁止执行
+                let id = s.tabs[ix].id;
+                s.open_bulk_edit(id, 1, w, cx);
+            })
+        });
+        wait(500, cx).await;
+        let _ = shell.update(cx, |s, cx| eprintln!("BULK_STALE {}", s.bulk_stale_for_snapshot(cx)));
+        shot("41a-bulk-stale", cx);
+        // 按回车应用过滤（requery），再重新打开
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                let ix = s.active;
+                s.modal = Modal::None;
+                s.requery(ix, cx);
+                let _ = w;
+            })
+        });
+        wait(1800, cx).await;
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                let id = s.tabs[s.active].id;
+                s.open_bulk_edit(id, 1, w, cx);
+                if let Modal::Bulk(v) = &s.modal {
+                    v.value.update(cx, |i, cx| i.set_value("paid", w, cx));
+                }
+            })
+        });
+        wait(600, cx).await;
+        let _ = shell.update(cx, |s, cx| eprintln!("BULK_STALE_AFTER {}", s.bulk_stale_for_snapshot(cx)));
+        let _ = shell.update(cx, |s, cx| eprintln!("BULK_SQL {:?}", s.bulk_sql(cx)));
+        shot("41-bulk-edit", cx);
+        let _ = shell.update(cx, |s, cx| s.apply_bulk(cx));
+        wait(2500, cx).await;
+        let _ = shell.update(cx, |s, _| eprintln!("BULK_TOAST {:?} ok={}", s.toast, s.toast_ok));
+        shot("42-bulk-result", cx);
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                let ix = s.active;
+                s.tabs[ix].filter.update(cx, |f, cx| f.set_value("", w, cx));
+                s.tabs[ix].editor.update(cx, |e, cx| e.set_value(count_sql, w, cx));
+                s.run(false, false, cx);
+            })
+        });
+        wait(1500, cx).await;
+        read_counts("AFTER", cx);
         // 列值筛选：「列」弹窗里点漏斗 → 勾选 → 应用，过滤框应被填入条件，结果只剩勾选的行
         let _ = cx.update_window(window, |_, w, cx| {
             shell.update(cx, |s, cx| {
