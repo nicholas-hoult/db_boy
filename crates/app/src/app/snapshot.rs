@@ -484,6 +484,58 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
         });
         wait(900, cx).await;
         shot("40b-image-broken", cx);
+        // Excel 导入：真实 xlsx（两个工作表：订单 / 客户）。路径从环境变量取，没设就跳过
+        if let Ok(xlsx) = std::env::var("DBBOY_SNAP_XLSX") {
+            let _ = cx.update_window(window, |_, w, cx| {
+                shell.update(cx, |s, cx| s.handle_picked(super::FilePurpose::ImportCsv, std::path::PathBuf::from(&xlsx), w, cx))
+            });
+            wait(1200, cx).await;
+            let _ = shell.update(cx, |s, _| {
+                if let Modal::ImportCsv(f) = &s.modal {
+                    eprintln!("XLSX_SHEET header={:?} rows={:?} types={:?} sheets={:?} errors={:?}", f.parsed.header, f.parsed.rows, f.types, f.excel.as_ref().map(|e| e.sheets.clone()), f.excel.as_ref().map(|e| e.error_cells));
+                } else {
+                    eprintln!("XLSX_SHEET modal not open");
+                }
+            });
+            shot("43-import-excel", cx);
+            // 切到第二个工作表再切回来
+            let _ = shell.update(cx, |s, cx| s.load_excel_sheet(1, cx));
+            wait(500, cx).await;
+            let _ = shell.update(cx, |s, _| {
+                if let Modal::ImportCsv(f) = &s.modal {
+                    eprintln!("XLSX_SHEET2 header={:?} rows={:?}", f.parsed.header, f.parsed.rows);
+                }
+            });
+            let _ = shell.update(cx, |s, cx| s.load_excel_sheet(0, cx));
+            wait(300, cx).await;
+            // 真的导入到 demo（SQLite）的新表里，再查出来核对
+            let _ = cx.update_window(window, |_, w, cx| {
+                shell.update(cx, |s, cx| {
+                    if let Modal::ImportCsv(f) = &s.modal {
+                        f.table.update(cx, |t, cx| t.set_value("xl_orders", w, cx));
+                    }
+                    s.run_import(cx);
+                })
+            });
+            wait(2000, cx).await;
+            let _ = cx.update_window(window, |_, w, cx| {
+                shell.update(cx, |s, cx| {
+                    let ix = s.active;
+                    s.tabs[ix].editor.update(cx, |e, cx| e.set_value("select * from xl_orders order by 1", w, cx));
+                    s.run(false, false, cx);
+                })
+            });
+            wait(1500, cx).await;
+            let _ = shell.update(cx, |s, cx| {
+                let d = s.tabs[s.active].table.read(cx).delegate();
+                eprintln!("XLSX_IMPORTED cols={:?}", d.columns.iter().map(|c| c.name.to_string()).collect::<Vec<_>>());
+                for r in 0..d.buffer.len() {
+                    eprintln!("XLSX_ROW {:?}", d.buffer.row(r).map(|v| v.iter().map(|x| x.display()).collect::<Vec<_>>()));
+                }
+                eprintln!("XLSX_TOAST {:?}", s.toast);
+            });
+            shot("43c-import-excel-result", cx);
+        }
         // 批量设置：结果带基础 WHERE（amount > 900），过滤框再加 status = 'pending'，把 status 批量改成 paid；
         // 用前后的计数核对「范围内的改了、范围外的没动」
         let count_sql = "select sum(amount > 900 and status = 'pending') as scoped, sum(status = 'pending') as pending_all, sum(status = 'paid') as paid_all from orders";

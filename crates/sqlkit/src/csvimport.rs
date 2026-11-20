@@ -119,6 +119,64 @@ pub fn parse_csv(text: &str, delim: char) -> Result<CsvTable, String> {
     Ok(CsvTable { header, rows })
 }
 
+/// 表头规范化（Excel 表头常有空白和重名，原样拿去 CREATE TABLE 会报错）：
+/// 去首尾空白；空名按位置叫 `col{n}`（从 1 起）；重名（不分大小写，数据库列名不区分）依次加 `_2`、`_3`……
+/// 生成的名字不会和表里任何一个明写的表头撞车。
+pub fn normalize_header(raw: &[String]) -> Vec<String> {
+    use std::collections::HashSet;
+    let trimmed: Vec<String> = raw.iter().map(|h| h.trim().to_string()).collect();
+    // 明写的名字：生成的名字（重名加后缀、空名叫 colN）都要避开它们
+    let explicit: HashSet<String> = trimmed.iter().filter(|h| !h.is_empty()).map(|h| h.to_lowercase()).collect();
+    let mut used: HashSet<String> = HashSet::new();
+    trimmed
+        .into_iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let blank = h.is_empty();
+            let base = if blank { format!("col{}", i + 1) } else { h };
+            let free = |n: &str, used: &HashSet<String>| !used.contains(&n.to_lowercase()) && (!blank_or_dup(n, &base, blank) || !explicit.contains(&n.to_lowercase()));
+            // 第一次出现的明写名字直接用；空名先试 colN；撞了就加 _2、_3……
+            let mut name = base.clone();
+            let mut n = 2;
+            while !free(&name, &used) {
+                name = format!("{base}_{n}");
+                n += 1;
+            }
+            used.insert(name.to_lowercase());
+            name
+        })
+        .collect()
+}
+
+/// 这个候选名是不是「生成出来的」（空名生成的 colN，或重名加了后缀的）。明写且第一次出现的名字不算，它有权占用自己的名字。
+fn blank_or_dup(candidate: &str, base: &str, blank: bool) -> bool {
+    blank || candidate != base
+}
+
+/// 工作表网格（第一行是表头）→ 导入表。丢掉整行都是空的行（Excel 里常见的分隔空行）和右侧整列都是空的列；
+/// 数据行补齐 / 截到表头宽度。
+pub fn table_from_grid(grid: Vec<Vec<String>>) -> Result<CsvTable, String> {
+    let blank = |r: &Vec<String>| r.iter().all(|c| c.trim().is_empty());
+    let mut rows: Vec<Vec<String>> = grid.into_iter().filter(|r| !blank(r)).collect();
+    if rows.is_empty() {
+        return Err("工作表是空的".into());
+    }
+    // 右侧整列为空的列（表头和数据都空）不要
+    let mut width = rows.iter().map(Vec::len).max().unwrap_or(0);
+    while width > 0 && rows.iter().all(|r| r.get(width - 1).map(|c| c.trim().is_empty()).unwrap_or(true)) {
+        width -= 1;
+    }
+    if width == 0 {
+        return Err("工作表是空的".into());
+    }
+    for r in &mut rows {
+        r.resize(width, String::new());
+    }
+    let mut it = rows.into_iter();
+    let header = normalize_header(&it.next().unwrap_or_default());
+    Ok(CsvTable { header, rows: it.collect() })
+}
+
 /// JSON 导入：顶层是对象数组（或 JSON Lines）。列 = 所有对象出现过的键（按首次出现顺序），
 /// 缺失的键留空（导入时即 NULL）；嵌套对象/数组保留为 JSON 文本。
 pub fn parse_json_rows(text: &str) -> Result<CsvTable, String> {
@@ -336,5 +394,62 @@ mod tests {
         let rows = vec![vec!["12abc".to_string()]];
         let m = vec![("n".to_string(), 0, Inferred::Int)];
         assert_eq!(build_inserts(Dialect::Sqlite, "t", &m, &rows, 10), vec!["INSERT INTO \"t\" (\"n\") VALUES ('12abc');"]);
+    }
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn header_blank_names_become_positional() {
+        assert_eq!(normalize_header(&v(&["id", "", "  ", "name"])), v(&["id", "col2", "col3", "name"]));
+    }
+
+    #[test]
+    fn header_duplicates_are_numbered_case_insensitively() {
+        assert_eq!(normalize_header(&v(&["name", "Name", "NAME", "age"])), v(&["name", "Name_2", "NAME_3", "age"]));
+    }
+
+    #[test]
+    fn header_generated_names_never_collide_with_explicit_ones() {
+        // 重名生成的 name_2 不能和后面明写的 name_2 撞
+        assert_eq!(normalize_header(&v(&["name", "name", "name_2"])), v(&["name", "name_3", "name_2"]));
+        // 空名生成的 col2 不能和明写的 col2 撞
+        assert_eq!(normalize_header(&v(&["a", "", "col2"])), v(&["a", "col2_2", "col2"]));
+    }
+
+    #[test]
+    fn header_is_trimmed() {
+        assert_eq!(normalize_header(&v(&[" id ", "\tname"])), v(&["id", "name"]));
+    }
+
+    #[test]
+    fn grid_drops_blank_rows_and_trailing_blank_columns() {
+        let g = vec![v(&["id", "name", "", ""]), v(&["1", "a", "", ""]), v(&["", "", "", ""]), v(&["2", "b", "", ""]), v(&[" ", ""])];
+        let t = table_from_grid(g).unwrap();
+        assert_eq!(t.header, v(&["id", "name"]));
+        assert_eq!(t.rows, vec![v(&["1", "a"]), v(&["2", "b"])]);
+    }
+
+    #[test]
+    fn grid_keeps_a_column_with_data_even_if_its_header_is_blank() {
+        let t = table_from_grid(vec![v(&["id", ""]), v(&["1", "x"])]).unwrap();
+        assert_eq!(t.header, v(&["id", "col2"]));
+        assert_eq!(t.rows, vec![v(&["1", "x"])]);
+    }
+
+    #[test]
+    fn grid_pads_short_rows_and_empty_sheet_is_an_error() {
+        let t = table_from_grid(vec![v(&["a", "b", "c"]), v(&["1"]), v(&["2", "x", "y"])]).unwrap();
+        assert_eq!(t.rows, vec![v(&["1", "", ""]), v(&["2", "x", "y"])]);
+        assert!(table_from_grid(vec![]).is_err());
+        assert!(table_from_grid(vec![v(&["", " "]), v(&[""])]).is_err());
+    }
+
+    #[test]
+    fn grid_with_only_a_header_has_no_rows() {
+        let t = table_from_grid(vec![v(&["a", "b"])]).unwrap();
+        assert_eq!(t.header, v(&["a", "b"]));
+        assert!(t.rows.is_empty());
     }
 }

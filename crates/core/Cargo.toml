@@ -12,6 +12,7 @@ description = "db_boy 领域类型与 Driver trait，无 UI、无具体驱动依
 sqlkit = { path = "../sqlkit" }
 serde = { version = "1", features = ["derive"] }
 rust_xlsxwriter = "0.102.0"
+calamine = "0.37.0"
 
 [dev-dependencies]
 zip = { version = "9", default-features = false, features = ["deflate"] }

@@ -192,6 +192,15 @@ struct CsvImport {
     parsed: sqlkit::csvimport::CsvTable,
     types: Vec<sqlkit::csvimport::Inferred>,
     create: bool,
+    /// 来自电子表格时：文件、所有工作表名、当前选中的是第几个、公式错误值（按空值导入）的单元格数
+    excel: Option<ExcelSrc>,
+}
+
+struct ExcelSrc {
+    path: std::path::PathBuf,
+    sheets: Vec<String>,
+    cur: usize,
+    error_cells: usize,
 }
 
 struct AiState {
@@ -2144,6 +2153,34 @@ impl Shell {
             cx.notify();
             return;
         }
+        // 电子表格是二进制，不能按文本读
+        if matches!(purpose, FilePurpose::ImportCsv) && core_db::xlsx_read::is_spreadsheet(&path) {
+            let Some(conn) = self.tab_conn(self.active) else {
+                self.toast = Some(self.t("import.pick_conn").to_string());
+                self.toast_ok = false;
+                cx.notify();
+                return;
+            };
+            match core_db::xlsx_read::sheet_names(&path) {
+                Ok(sheets) if !sheets.is_empty() => {
+                    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "imported".into());
+                    let table = cx.new(|cx| InputState::new(window, cx).default_value(stem));
+                    let empty = sqlkit::csvimport::CsvTable { header: vec![], rows: vec![] };
+                    self.modal = Modal::ImportCsv(Box::new(CsvImport { conn, table, parsed: empty, types: vec![], create: true, excel: Some(ExcelSrc { path, sheets, cur: 0, error_cells: 0 }) }));
+                    self.load_excel_sheet(0, cx);
+                }
+                Ok(_) => {
+                    self.toast = Some(self.t("import.xlsx_none").to_string());
+                    self.toast_ok = false;
+                }
+                Err(e) => {
+                    self.toast = Some(format!("{}: {e}", path.display()));
+                    self.toast_ok = false;
+                }
+            }
+            cx.notify();
+            return;
+        }
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) => {
@@ -2189,9 +2226,34 @@ impl Shell {
                         let types = sqlkit::csvimport::infer_types(&parsed);
                         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "imported".into());
                         let table = cx.new(|cx| InputState::new(window, cx).default_value(stem));
-                        self.modal = Modal::ImportCsv(Box::new(CsvImport { conn, table, parsed, types, create: true }));
+                        self.modal = Modal::ImportCsv(Box::new(CsvImport { conn, table, parsed, types, create: true, excel: None }));
                     }
                     Err(e) => { self.toast = Some(e); self.toast_ok = false; }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 读电子表格的第 `ix` 个工作表，更新弹窗里的预览与推断类型。读失败（空表等）时留在原来的选择上并提示原因。
+    fn load_excel_sheet(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Modal::ImportCsv(f) = &mut self.modal else { return };
+        let Some(src) = &mut f.excel else { return };
+        let Some(name) = src.sheets.get(ix).cloned() else { return };
+        match core_db::xlsx_read::read_sheet(&src.path, &name) {
+            Ok((table, errors)) => {
+                f.types = sqlkit::csvimport::infer_types(&table);
+                f.parsed = table;
+                src.cur = ix;
+                src.error_cells = errors;
+            }
+            Err(e) => {
+                let first = f.parsed.header.is_empty();
+                self.toast = Some(format!("{name}: {e}"));
+                self.toast_ok = false;
+                if first {
+                    // 第一次打开就读不出来（比如第一个工作表是空的）：关掉弹窗比留一个空预览更清楚
+                    self.modal = Modal::None;
                 }
             }
         }
@@ -3441,12 +3503,22 @@ impl Shell {
                 let sample: Vec<Vec<String>> = f.parsed.rows.iter().take(5).cloned().collect();
                 let (n_rows, n_cols, create) = (f.parsed.rows.len(), header.len(), f.create);
                 let table = f.table.clone();
+                let sheets: Vec<(usize, String, bool)> = f.excel.as_ref().filter(|e| e.sheets.len() > 1).map(|e| e.sheets.iter().enumerate().map(|(i, n)| (i, n.clone(), i == e.cur)).collect()).unwrap_or_default();
+                let error_cells = f.excel.as_ref().map(|e| e.error_cells).unwrap_or(0);
                 let body = v_flex()
                     .p_5()
                     .gap_3()
                     .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.t("import.title")))
                     .child(self.field("import.target", &table, cx))
+                    .when(!sheets.is_empty(), |d| {
+                        d.child(
+                            v_flex().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child(self.t("import.sheet"))).child(h_flex().gap_1().flex_wrap().children(sheets.into_iter().map(|(i, name, on)| {
+                                Button::new(("imp-sheet", i)).small().label(name).when(on, |b| b.primary()).when(!on, |b| b.outline()).on_click(cx.listener(move |this, _, _, cx| this.load_excel_sheet(i, cx)))
+                            }))),
+                        )
+                    })
                     .child(div().text_xs().text_color(theme.muted_foreground).child(trf(self.lang, "import.preview", &[&n_rows.to_string(), &n_cols.to_string()])))
+                    .when(error_cells > 0, |d| d.child(div().text_xs().text_color(theme.warning).child(trf(self.lang, "import.xlsx_errors", &[&error_cells.to_string()]))))
                     .child(
                         v_flex()
                             .p_2()

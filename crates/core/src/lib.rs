@@ -13,6 +13,7 @@ pub mod tabledef;
 pub mod ssh;
 pub mod value;
 pub mod xlsx;
+pub mod xlsx_read;
 
 pub use buffer::ResultBuffer;
 pub use ssh::{SshConfig, Tunnel};
