@@ -1,0 +1,261 @@
+//! 真实 PG / MySQL 联调：验证最近的纯逻辑功能在真实数据库上说的是真话（#1 联调）。
+//!
+//! 为什么需要：这些功能的单测只在 SQLite 或手写文本上跑过。列过滤拼出的 `NOT IN` / 转义、SQL 诊断声称
+//! "一定报错 / 一定能跑"、Explain 把 `Seq Scan` / `type=ALL` 当全表扫描——任何一条和真实数据库对不上，
+//! 用户看到的就是错的筛选结果或误导的提示。
+//!
+//! 用法（需要真实服务器，默认忽略）：
+//! `DBBOY_TEST_PG_URL=postgres://u:p@h/db DBBOY_TEST_MYSQL_URL=mysql://u:p@h/db cargo test -p drivers --test live_features -- --ignored`
+
+use core_db::{ConnectionConfig, Driver, ExecEvent};
+use sqlkit::colfilter;
+use sqlkit::datadiff::{self, SyncOpts};
+use sqlkit::dml::{literal, Lit};
+use sqlkit::lint::{self, Severity};
+use sqlkit::plan;
+use sqlkit::Dialect;
+
+type Rows = (Vec<String>, Vec<Vec<String>>);
+
+fn connect(var: &str) -> Box<dyn Driver> {
+    let url = std::env::var(var).unwrap_or_else(|_| panic!("缺少 {var}"));
+    drivers::open(&ConnectionConfig::from_url("t", &url).unwrap()).unwrap()
+}
+
+fn q(d: &mut Box<dyn Driver>, sql: &str) -> Result<Rows, String> {
+    let (mut cols, mut rows) = (vec![], vec![]);
+    d.execute(sql, &mut |e| {
+        match e {
+            ExecEvent::Columns(c) => cols = c.iter().map(|c| c.name.to_string()).collect(),
+            ExecEvent::Rows(r) => rows.extend(r.iter().map(|row| row.iter().map(|v| v.display()).collect::<Vec<_>>())),
+        }
+        true
+    })?;
+    Ok((cols, rows))
+}
+
+fn count(d: &mut Box<dyn Driver>, cond: &str) -> usize {
+    let sql = format!("select count(*) from lf_orders where {cond}");
+    let r = q(d, &sql).unwrap_or_else(|e| panic!("{sql}\n{e}"));
+    r.1[0][0].parse().unwrap()
+}
+
+fn setup(d: &mut Box<dyn Driver>, dialect: Dialect) {
+    q(d, "drop table if exists lf_orders").unwrap();
+    q(d, "create table lf_orders(id int primary key, customer varchar(20), status varchar(20), amount decimal(10,2), note varchar(40))").unwrap();
+    // 值一律走 dml::literal，这样「插入」和「筛选」用的是同一套转义，才能验证往返一致
+    let t = |s: &str| literal(dialect, &Lit::Text(s.into()));
+    let rows = [
+        (1, "alice", Some("paid"), "10.5", None),
+        (2, "bob", Some("paid"), "20", Some("it's ok")),
+        (3, "alice", Some("refunded"), "5", Some("a,b")),
+        (4, "carol", None, "7.25", Some("x")),
+        (5, "bob", Some("paid"), "3", None),
+        (6, "dave", Some("new"), "99.99", Some("NULL")),
+        (7, "erin", Some("new"), "1", None), // note 稍后用写死的字面量单独写入
+    ];
+    // 反斜杠不能用 literal() 插入再用 literal() 筛选：两边一起错，往返照样一致，测不出问题。
+    // 所以这一行按方言写死「真值」：MySQL 里 `\\` 才是一个反斜杠，PG 里 `\` 就是普通字符。
+    let backslash = if dialect == Dialect::Mysql { r"'a\\b'" } else { r"'a\b'" };
+    for (id, c, s, a, n) in rows {
+        let s = s.map(&t).unwrap_or("null".into());
+        let n = n.map(&t).unwrap_or("null".into());
+        q(d, &format!("insert into lf_orders values ({id}, {}, {s}, {a}, {n})", t(c))).unwrap();
+    }
+    q(d, &format!("update lf_orders set note = {backslash} where id = 7")).unwrap();
+    let len = q(d, "select char_length(note) from lf_orders where id = 7").unwrap().1[0][0].clone();
+    assert_eq!(len, "3", "存进去的应该是 a、反斜杠、b 三个字符");
+}
+
+/// 列过滤：拼出的条件在真实数据库里数出的行数，必须和手算一致
+fn check_colfilter(d: &mut Box<dyn Driver>, dialect: Dialect, name: &str) {
+    let t = |s: &str| Lit::Text(s.into());
+    let cases: Vec<(&str, Vec<Lit>, bool, usize)> = vec![
+        ("status", vec![t("paid")], false, 3),
+        ("status", vec![t("new"), Lit::Null], false, 3), // new 两行 + NULL 一行
+        ("status", vec![t("paid")], true, 4),            // 排除 paid：refunded、NULL、new×2（NULL 必须被补回来）
+        ("status", vec![Lit::Null], true, 6),
+        ("status", vec![t("paid"), Lit::Null], true, 3),
+        ("note", vec![t("it's ok")], false, 1),   // 单引号
+        ("note", vec![t("NULL")], false, 1),      // 文本 "NULL" 不是 NULL
+        ("note", vec![Lit::Null], false, 2),
+        ("note", vec![t("a,b")], false, 1),
+        ("note", vec![t("a\\b")], false, 1), // 反斜杠：MySQL 要翻倍转义
+        ("id", vec![Lit::Int(1), Lit::Int(2), Lit::Int(99)], false, 2),
+    ];
+    for (col, picks, exclude, want) in cases {
+        let cond = colfilter::condition(dialect, col, &picks, exclude).unwrap();
+        let got = count(d, &cond);
+        assert_eq!(got, want, "[{name}] {cond}");
+    }
+}
+
+/// SQL 诊断：声称「一定报错」的真的报错，声称「干净」的真的能跑
+fn check_lint(d: &mut Box<dyn Driver>, dialect: Dialect, name: &str) {
+    for sql in [
+        "select id from lf_orders where id in ()",
+        "select id, from lf_orders",
+        "select (1 from lf_orders",
+        "select 'abc from lf_orders",
+        "select id from lf_orders where id = 1)",
+        "select id from lf_orders order by id,",
+    ] {
+        let f = lint::lint(dialect, sql);
+        assert!(f.iter().any(|x| x.severity == Severity::Error), "[{name}] 诊断没把它当错误：{sql}");
+        assert!(q(d, sql).is_err(), "[{name}] 诊断说会报错，但数据库执行成功了：{sql}");
+    }
+    let upsert = match dialect {
+        Dialect::Mysql => "insert into lf_orders(id, customer) values (1, 'z') on duplicate key update note = null",
+        _ => "insert into lf_orders(id, customer) values (1, 'z') on conflict (id) do update set note = null",
+    };
+    let mut clean = vec![
+        "select id from lf_orders where status is null",
+        "update lf_orders set note = null where id = 999",
+        "select count(*) from lf_orders where id in (1, 2)",
+        upsert,
+    ];
+    if dialect == Dialect::Mysql {
+        clean.push(r"select 'it\'s' as x");
+    } else {
+        clean.push("select $$ it's ( $$ as x");
+    }
+    for sql in clean {
+        assert!(lint::lint(dialect, sql).is_empty(), "[{name}] 误报：{sql}");
+        q(d, sql).unwrap_or_else(|e| panic!("[{name}] 诊断说干净，但数据库报错：{sql}\n{e}"));
+    }
+    // 警告类：= NULL 真的什么都查不到
+    assert!(lint::lint(dialect, "select 1 from lf_orders where status = null").iter().any(|x| x.code == "eq_null"));
+    assert_eq!(count(d, "status = null"), 0, "[{name}] = NULL 应该查不到任何行");
+    assert!(count(d, "status is null") > 0);
+}
+
+fn pg_plan(d: &mut Box<dyn Driver>, sql: &str) -> plan::Plan {
+    let (_, rows) = q(d, sql).unwrap();
+    plan::parse_pg(&rows.into_iter().map(|r| r[0].clone()).collect::<Vec<_>>())
+}
+
+fn mysql_plan(d: &mut Box<dyn Driver>, sql: &str) -> plan::Plan {
+    let (cols, rows) = q(d, sql).unwrap();
+    plan::parse_mysql(&cols, &rows)
+}
+
+#[test]
+#[ignore]
+fn live_postgres_features() {
+    let mut d = connect("DBBOY_TEST_PG_URL");
+    setup(&mut d, Dialect::Postgres);
+    check_colfilter(&mut d, Dialect::Postgres, "pg");
+    check_lint(&mut d, Dialect::Postgres, "pg");
+    // Explain：小表默认 Seq Scan；关掉顺序扫描后走主键索引
+    let p = pg_plan(&mut d, "explain select * from lf_orders where amount > 5");
+    assert!(p.nodes.iter().any(|n| n.full_scan && n.label.contains("Seq Scan")), "{:#?}", p.nodes);
+    q(&mut d, "set enable_seqscan = off").unwrap();
+    let p = pg_plan(&mut d, "explain select * from lf_orders where id = 1");
+    assert!(!p.nodes.is_empty() && p.nodes.iter().all(|n| !n.full_scan), "{:#?}", p.nodes);
+    assert!(p.nodes.iter().any(|n| n.label.contains("Index")), "{:#?}", p.nodes);
+    // ANALYZE：带 (actual ...) 的输出和 Planning/Execution Time 收尾行也得能解析
+    let p = pg_plan(&mut d, "explain analyze select * from lf_orders order by amount");
+    assert!(p.nodes.iter().any(|n| n.label.contains("Sort")), "{:#?}", p.nodes);
+    assert!(p.footer.iter().any(|l| l.contains("Execution Time")), "{:?}", p.footer);
+}
+
+#[test]
+#[ignore]
+fn live_mysql_features() {
+    let mut d = connect("DBBOY_TEST_MYSQL_URL");
+    setup(&mut d, Dialect::Mysql);
+    check_colfilter(&mut d, Dialect::Mysql, "mysql");
+    check_lint(&mut d, Dialect::Mysql, "mysql");
+    let p = mysql_plan(&mut d, "explain select * from lf_orders where amount > 5");
+    assert!(p.nodes.iter().any(|n| n.full_scan), "{:#?}", p.nodes);
+    let p = mysql_plan(&mut d, "explain select * from lf_orders where id = 1");
+    assert!(!p.nodes.is_empty() && p.nodes.iter().all(|n| !n.full_scan), "{:#?}", p.nodes);
+}
+
+// ---------- 数据比对：PG ↔ MySQL 跨引擎端到端 ----------
+
+fn fetch(d: &mut Box<dyn Driver>, sql: &str) -> (Vec<core_db::Column>, Vec<Vec<core_db::Value>>) {
+    let (mut cols, mut rows) = (vec![], vec![]);
+    d.execute(sql, &mut |e| {
+        match e {
+            ExecEvent::Columns(c) => cols = c,
+            ExecEvent::Rows(r) => rows.extend(r),
+        }
+        true
+    })
+    .unwrap();
+    (cols, rows)
+}
+
+fn setup_cmp(d: &mut Box<dyn Driver>) {
+    q(d, "drop table if exists lf_cmp").unwrap();
+    q(d, "create table lf_cmp(id int primary key, customer varchar(20), status varchar(20), amount decimal(10,2), note varchar(40))").unwrap();
+    for r in [
+        "(1, 'alice', 'paid', 10.5, null)",
+        "(2, 'bob', 'paid', 20, 'it''s ok')",
+        "(3, 'alice', 'refunded', 5, 'a,b')",
+        "(4, 'carol', null, 7.25, 'x')",
+        "(5, 'bob', 'paid', 3, null)",
+    ] {
+        q(d, &format!("insert into lf_cmp values {r}")).unwrap();
+    }
+}
+
+/// 与界面同一条路径：查出整表 → core_db::datacmp::to_table → datadiff::compare
+fn diff(src: &mut Box<dyn Driver>, dst: &mut Box<dyn Driver>) -> datadiff::DataDiff {
+    let sql = "select id, customer, status, amount, note from lf_cmp order by id";
+    let (sc, sr) = fetch(src, sql);
+    let (dc, dr) = fetch(dst, sql);
+    let (s, _) = core_db::datacmp::to_table(&sc, &sr);
+    let (t, _) = core_db::datacmp::to_table(&dc, &dr);
+    datadiff::compare(&s, &t, &["id".to_string()]).unwrap()
+}
+
+/// 把目标改成和源一致：生成同步语句、真的在目标库上执行、再比对
+fn sync_and_verify(src: &mut Box<dyn Driver>, dst: &mut Box<dyn Driver>, dialect: Dialect, label: &str) {
+    let df = diff(src, dst);
+    assert_eq!(df.only_src.len(), 1, "[{label}] 只在源里：{:?}", df.only_src);
+    assert_eq!(df.only_dst.len(), 1, "[{label}] 只在目标里：{:?}", df.only_dst);
+    assert_eq!(df.changed.len(), 2, "[{label}] 内容不同：{:?}", df.changed);
+    assert_eq!(df.same, 2, "[{label}] 没动过的两行应判为相同");
+    for stmt in datadiff::sync_sql(dialect, &dialect.quote_ident("lf_cmp"), &df, SyncOpts::default()) {
+        q(dst, stmt.trim_end_matches(';')).unwrap_or_else(|e| panic!("[{label}] 同步语句执行失败：{stmt}\n{e}"));
+    }
+    let after = diff(src, dst);
+    assert!(after.is_identical(), "[{label}] 同步后仍有差异：{after:?}");
+}
+
+#[test]
+#[ignore]
+fn live_cross_engine_data_compare() {
+    let mut pg = connect("DBBOY_TEST_PG_URL");
+    let mut my = connect("DBBOY_TEST_MYSQL_URL");
+    setup_cmp(&mut pg);
+    setup_cmp(&mut my);
+    // 两边内容一样：跨引擎的值表示（decimal、NULL、引号）不能制造出假差异
+    let df = diff(&mut pg, &mut my);
+    assert!(df.is_identical(), "PG 与 MySQL 内容相同却报出差异：{df:?}");
+    assert_eq!(df.same, 5);
+
+    // 改动目标：改一行、把一行的 status 置空、删一行、多一行
+    for sql in [
+        "update lf_cmp set customer = 'bobby' where id = 2",
+        "update lf_cmp set status = null where id = 1",
+        "delete from lf_cmp where id = 3",
+        "insert into lf_cmp values (8, 'zed', 'new', 1.5, 'it''s')",
+    ] {
+        q(&mut my, sql).unwrap();
+    }
+    sync_and_verify(&mut pg, &mut my, Dialect::Mysql, "PG→MySQL");
+
+    // 反方向：MySQL 当源、PG 当目标
+    for sql in [
+        "update lf_cmp set customer = 'bobby' where id = 2",
+        "update lf_cmp set note = 'changed' where id = 1",
+        "delete from lf_cmp where id = 4",
+        "insert into lf_cmp values (9, 'yan', null, 2, null)",
+    ] {
+        q(&mut pg, sql).unwrap();
+    }
+    sync_and_verify(&mut my, &mut pg, Dialect::Postgres, "MySQL→PG");
+}
