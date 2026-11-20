@@ -259,3 +259,34 @@ fn live_cross_engine_data_compare() {
     }
     sync_and_verify(&mut my, &mut pg, Dialect::Postgres, "MySQL→PG");
 }
+
+/// 常见类型的跨引擎表示：PG 的 boolean / MySQL 的 tinyint(1)、时间戳、日期、浮点、NULL，
+/// 内容相同就必须判为一致，否则用户会看到成百上千条假差异。
+#[test]
+#[ignore]
+fn live_cross_engine_types_compare() {
+    let mut pg = connect("DBBOY_TEST_PG_URL");
+    let mut my = connect("DBBOY_TEST_MYSQL_URL");
+    for (d, flag, ts, f) in [(&mut pg, "boolean", "timestamp", "double precision"), (&mut my, "tinyint(1)", "datetime", "double")] {
+        q(d, "drop table if exists lf_types").unwrap();
+        q(d, &format!("create table lf_types(id bigint primary key, flag {flag}, ts {ts}, dt date, f {f}, big bigint)")).unwrap();
+    }
+    let rows = [
+        "(1, {t}, '2026-11-20 08:30:15', '2026-11-20', 1.5, 9007199254740993)",
+        "(2, {f}, '2026-01-02 00:00:00', '2026-01-02', -0.25, -5)",
+        "(3, null, null, null, null, null)",
+        "(4, {t}, '2026-12-31 23:59:59', '2026-12-31', 100, 0)",
+    ];
+    for r in rows {
+        q(&mut pg, &format!("insert into lf_types values {}", r.replace("{t}", "true").replace("{f}", "false"))).unwrap();
+        q(&mut my, &format!("insert into lf_types values {}", r.replace("{t}", "1").replace("{f}", "0"))).unwrap();
+    }
+    let sql = "select id, flag, ts, dt, f, big from lf_types order by id";
+    let (pc, pr) = fetch(&mut pg, sql);
+    let (mc, mr) = fetch(&mut my, sql);
+    let (s, _) = core_db::datacmp::to_table(&pc, &pr);
+    let (t, _) = core_db::datacmp::to_table(&mc, &mr);
+    let df = datadiff::compare(&s, &t, &["id".to_string()]).unwrap();
+    assert!(df.is_identical(), "类型表示差异造成假差异：\nPG    = {:?}\nMySQL = {:?}\n{df:?}", s.rows, t.rows);
+    assert_eq!(df.same, 4);
+}
