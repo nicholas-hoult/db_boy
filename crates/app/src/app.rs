@@ -172,6 +172,13 @@ struct DiffState {
     defs_b: Option<Vec<sqlkit::diff::TableDef>>,
     sql: Option<String>,
     busy: bool,
+    /// 可以直接执行的语句，和无法自动执行、要人工处理的说明（见 sqlkit::diff::sync_statements）
+    stmts: Vec<sqlkit::diff::SyncStmt>,
+    manual: Vec<String>,
+    /// 正在二次确认「对目标执行」
+    confirm: bool,
+    running: bool,
+    error: Option<String>,
 }
 
 struct ErState {
@@ -529,6 +536,7 @@ impl Shell {
                         self.toast_ok = false;
                     }
                 },
+                Event::BatchDone { tab: worker::SCHEMA_SYNC, result } => self.on_sync_done(result, cx),
                 Event::BatchDone { tab: TRANSFER_BATCH, result } => {
                     if let Err(e) = result {
                         self.toast = Some(e);
@@ -2270,7 +2278,7 @@ impl Shell {
 
     fn open_diff(&mut self, cx: &mut Context<Self>) {
         let a = self.tab_conn(self.active);
-        self.modal = Modal::Diff(Box::new(DiffState { a, b: None, defs_a: None, defs_b: None, sql: None, busy: false }));
+        self.modal = Modal::Diff(Box::new(DiffState { a, b: None, defs_a: None, defs_b: None, sql: None, busy: false, stmts: vec![], manual: vec![], confirm: false, running: false, error: None }));
         cx.notify();
     }
 
@@ -2281,6 +2289,9 @@ impl Shell {
         d.defs_a = None;
         d.defs_b = None;
         d.sql = None;
+        d.stmts.clear();
+        d.manual.clear();
+        d.confirm = false;
         let (sa, sb) = {
             let f = |id: &str| self.connections.iter().find(|c| c.id == id).map(Self::default_schema).unwrap_or_default();
             (f(&a), f(&b))
@@ -2323,10 +2334,64 @@ impl Shell {
                 if let Modal::Diff(d) = &mut self.modal {
                     if matches!(purpose, DefsPurpose::DiffA) { d.defs_a = Some(defs) } else { d.defs_b = Some(defs) }
                     if let (Some(a), Some(b)) = (&d.defs_a, &d.defs_b) {
-                        let changes = sqlkit::diff::diff(a, b);
+                        // A 是参照（源），B 是被修改的（目标）：语句在 B 上执行，用 B 的方言
+                        let changes = sqlkit::diff::changes_to_match(b, a);
                         d.sql = Some(if changes.is_empty() { String::new() } else { changes.iter().map(|c| sqlkit::diff::to_sql(target, c)).collect::<Vec<_>>().join("\n") });
+                        (d.stmts, d.manual) = sqlkit::diff::sync_statements(target, &changes);
                         d.busy = false;
                     }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 对目标库执行 Schema 对比生成的语句（已二次确认）。访问模式再核对一次，不信任界面状态。
+    fn run_sync(&mut self, cx: &mut Context<Self>) {
+        let Modal::Diff(d) = &mut self.modal else { return };
+        if d.running || d.stmts.is_empty() {
+            return;
+        }
+        let Some(target) = d.b.clone() else { return };
+        let Some(cfg) = self.connections.iter().find(|c| c.id == target) else { return };
+        if let Some(bad) = d.stmts.iter().find(|s| !cfg.access.allows(classify(&s.sql))) {
+            d.error = Some(format!("{}：{}", tr(self.lang, if cfg.access == AccessMode::ReadOnly { "blocked.readonly" } else { "blocked.mode" }), bad.sql.lines().next().unwrap_or_default()));
+            d.confirm = false;
+            cx.notify();
+            return;
+        }
+        let Some(sess) = self.sessions.get(&target) else { return };
+        let statements: Vec<String> = d.stmts.iter().map(|s| s.sql.clone()).collect();
+        d.running = true;
+        d.error = None;
+        let _ = sess.worker.tx.send(Cmd::Script { tab: worker::SCHEMA_SYNC, statements });
+        cx.notify();
+    }
+
+    fn on_sync_done(&mut self, result: Result<usize, String>, cx: &mut Context<Self>) {
+        let target = match &mut self.modal {
+            Modal::Diff(d) => {
+                d.running = false;
+                d.confirm = false;
+                d.b.clone()
+            }
+            _ => None,
+        };
+        match result {
+            Ok(n) => {
+                self.toast = Some(trf(self.lang, "diff.synced", &[&n.to_string()]));
+                self.toast_ok = true;
+                if let Some(t) = target {
+                    self.refresh_conn(&t);
+                }
+                self.run_diff(cx); // 再对比一次：应当显示「两边结构完全一致」
+            }
+            Err(e) => {
+                if let Modal::Diff(d) = &mut self.modal {
+                    d.error = Some(e);
+                }
+                if let Some(t) = target {
+                    self.refresh_conn(&t); // MySQL 可能执行了一部分，树要刷新
                 }
             }
         }
@@ -2419,6 +2484,16 @@ impl Shell {
         let theme = cx.theme().clone();
         let ready: Vec<(String, String, u32)> = self.connections.iter().filter(|c| self.sessions.get(&c.id).is_some_and(|s| s.state == ConnState::Ready)).map(|c| (c.id.clone(), c.name.clone(), c.color)).collect();
         let (a, b, busy, sql) = (d.a.clone(), d.b.clone(), d.busy, d.sql.clone());
+        let (confirm, running, error) = (d.confirm, d.running, d.error.clone());
+        let (n_stmts, n_destructive, manual) = (d.stmts.len(), d.stmts.iter().filter(|s| s.destructive).count(), d.manual.clone());
+        let target_cfg = b.as_deref().and_then(|id| self.connections.iter().find(|c| c.id == id)).cloned();
+        let target_ready = b.as_deref().is_some_and(|id| self.sessions.get(id).is_some_and(|s| s.state == ConnState::Ready));
+        // 访问模式拦截：只读不能改结构，读写拦 DROP（要「完全」模式）
+        let blocked: Option<&'static str> = target_cfg.as_ref().and_then(|c| {
+            d.stmts.iter().find(|s| !c.access.allows(classify(&s.sql))).map(|_| if c.access == AccessMode::ReadOnly { "blocked.readonly" } else { "blocked.mode" })
+        });
+        let atomic = target_cfg.as_ref().is_some_and(|c| worker::script_atomic(c.engine));
+        let target_name = target_cfg.as_ref().map(|c| c.name.clone()).unwrap_or_default();
         let chips = |which: u8, cur: Option<String>, cx: &mut Context<Self>| {
             h_flex().gap_1().flex_wrap().children(ready.iter().enumerate().map(|(i, (id, name, color))| {
                 let on = cur.as_deref() == Some(id.as_str());
@@ -2464,27 +2539,68 @@ impl Shell {
                     div().id("diff-sql").max_h(px(300.)).overflow_y_scroll().p_3().rounded(px(5.)).bg(theme.background).border_1().border_color(theme.border).font_family(crate::theme::MONO).text_xs().child(s).into_any_element()
                 })
             })
+            .when_some(error.clone(), |d, e| d.child(h_flex().gap_2().items_start().text_color(theme.danger).child(Icon::new(IconName::CircleX).size_4()).child(div().flex_1().min_w_0().text_sm().child(e))))
+            .when(confirm && n_stmts > 0, |d| {
+                d.child(
+                    v_flex()
+                        .gap_1p5()
+                        .p_3()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(if n_destructive > 0 { theme.danger } else { theme.warning })
+                        .child(h_flex().gap_2().items_center().text_color(if n_destructive > 0 { theme.danger } else { theme.warning }).child(Icon::new(IconName::TriangleAlert).size_4()).child(div().font_weight(FontWeight::SEMIBOLD).child(self.t("diff.exec_title"))))
+                        .child(div().text_sm().child(trf(self.lang, "diff.exec_summary", &[&target_name, &n_stmts.to_string()])))
+                        .when(n_destructive > 0, |d| d.child(div().text_sm().text_color(theme.danger).child(trf(self.lang, "diff.exec_destructive", &[&n_destructive.to_string()]))))
+                        .when(!manual.is_empty(), |d| d.child(div().text_xs().text_color(theme.muted_foreground).child(trf(self.lang, "diff.exec_manual", &[&manual.len().to_string()]))))
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(self.t(if atomic { "diff.exec_atomic" } else { "diff.exec_nonatomic" }))),
+                )
+            })
+            .when_some(blocked.filter(|_| n_stmts > 0), |d, k| d.child(div().text_xs().text_color(theme.warning).child(self.t(k))))
             .child(
                 h_flex()
                     .gap_2()
                     .justify_end()
-                    .when(!sql_copy.is_empty(), |d| {
+                    .when(!sql_copy.is_empty() && !confirm, |d| {
                         let (c1, c2) = (sql_copy.clone(), sql_open.clone());
                         d.child(Button::new("diff-copy").outline().small().icon(IconName::Copy).label(self.t("diff.copy")).on_click(cx.listener(move |this, _, _, cx| this.copy_text(c1.clone(), cx))))
                             .child(Button::new("diff-open").outline().small().icon(IconName::FileCode).label(self.t("diff.open")).on_click(cx.listener(move |this, _, _, cx| {
-                                let conn = this.tabs.get(this.active).and_then(|t| t.conn.clone());
+                                // 语句是给目标库（B）的，不能开在当前活动标签上（那个标签连的不一定是目标）
+                                let conn = match &this.modal {
+                                    Modal::Diff(d) => d.b.clone(),
+                                    _ => None,
+                                };
                                 this.pending_tabs.push((conn, c2.clone(), "Schema diff".into(), false));
                                 this.modal = Modal::None;
                                 cx.notify();
                             })))
                     })
-                    .child(Button::new("diff-close").ghost().small().label(self.t("conn.cancel")).on_click(cx.listener(|this, _, _, cx| {
-                        this.modal = Modal::None;
+                    .when(!confirm && n_stmts > 0, |d| {
+                        d.child(Button::new("diff-exec").outline().small().icon(IconName::Play).label(self.t("diff.exec")).disabled(!target_ready || blocked.is_some() || running).on_click(cx.listener(|this, _, _, cx| {
+                            if let Modal::Diff(d) = &mut this.modal {
+                                d.confirm = true;
+                                d.error = None;
+                            }
+                            cx.notify();
+                        })))
+                    })
+                    .child(Button::new("diff-close").ghost().small().label(self.t(if confirm { "diff.exec_back" } else { "conn.cancel" })).on_click(cx.listener(move |this, _, _, cx| {
+                        if confirm {
+                            if let Modal::Diff(d) = &mut this.modal {
+                                d.confirm = false;
+                            }
+                        } else {
+                            this.modal = Modal::None;
+                        }
                         cx.notify();
                     })))
-                    .child({
-                        let b = Button::new("diff-run").primary().small().label(self.t("diff.run"));
-                        b.disabled(!can_run).on_click(cx.listener(|this, _, _, cx| this.run_diff(cx)))
+                    .when(confirm, |d| {
+                        d.child(Button::new("diff-go").danger().small().label(self.t(if running { "diff.running" } else { "diff.exec_go" })).disabled(running).on_click(cx.listener(|this, _, _, cx| this.run_sync(cx))))
+                    })
+                    .when(!confirm, |d| {
+                        d.child({
+                            let b = Button::new("diff-run").primary().small().label(self.t("diff.run"));
+                            b.disabled(!can_run).on_click(cx.listener(|this, _, _, cx| this.run_diff(cx)))
+                        })
                     }),
             );
         Some(self.overlay(cx, 680., body).into_any_element())

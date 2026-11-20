@@ -635,6 +635,31 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
         });
         wait(1200, cx).await;
         shot("17-diff", cx);
+        // 结构同步直接执行：把 demo2（目标）改成和 demo（源）一致。目标连接设为「完全」模式（含 DROP），先看确认面板再真的执行
+        let _ = shell.update(cx, |s, cx| {
+            if let Some(c) = s.connections.iter_mut().find(|c| c.id == "demo2") {
+                c.access = core_db::AccessMode::Full;
+            }
+            if let Modal::Diff(d) = &mut s.modal {
+                eprintln!("SYNC_PLAN stmts={} destructive={} manual={:?}", d.stmts.len(), d.stmts.iter().filter(|x| x.destructive).count(), d.manual);
+                for st in &d.stmts {
+                    eprintln!("SYNC_STMT destructive={} {}", st.destructive, st.sql.replace('\n', " "));
+                }
+                d.confirm = true;
+            }
+            cx.notify();
+        });
+        wait(500, cx).await;
+        shot("17b-diff-confirm", cx);
+        let _ = shell.update(cx, |s, cx| s.run_sync(cx));
+        wait(3000, cx).await;
+        let _ = shell.update(cx, |s, _| {
+            if let Modal::Diff(d) = &s.modal {
+                eprintln!("SYNC_AFTER sql={:?} err={:?} running={} confirm={}", d.sql, d.error, d.running, d.confirm);
+            }
+            eprintln!("SYNC_TOAST {:?} ok={}", s.toast, s.toast_ok);
+        });
+        shot("17c-diff-synced", cx);
         let _ = shell.update(cx, |s, cx| {
             s.modal = Modal::None;
             cx.notify();

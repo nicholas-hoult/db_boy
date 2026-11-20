@@ -12,6 +12,9 @@ pub const TRANSFER_DONE: u64 = u64::MAX;
 pub const CMP_SRC: u64 = u64::MAX - 2;
 pub const CMP_DST: u64 = u64::MAX - 3;
 
+/// 结构同步脚本执行结果的特殊标签
+pub const SCHEMA_SYNC: u64 = u64::MAX - 4;
+
 pub fn is_cmp(tab: u64) -> bool {
     tab == CMP_SRC || tab == CMP_DST
 }
@@ -26,6 +29,9 @@ pub enum Cmd {
     Execute { tab: u64, sql: String, limit: usize },
     /// 依次执行多条语句（导入等），任何一条失败即停止
     Batch { tab: u64, statements: Vec<String> },
+    /// 结构变更脚本：依次执行，失败即停。能回滚的引擎放进一个事务（要么全成要么不动），
+    /// 不能回滚的（MySQL 的 DDL 会隐式提交）不开事务，并在错误里如实说明前几条已经生效
+    Script { tab: u64, statements: Vec<String> },
     TableDefs { token: u64, schema: String },
     Dump { schema: String, target: DumpTarget },
     Close,
@@ -156,6 +162,26 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
                 }
                 let _ = events.send(Event::BatchDone { tab, result });
             }
+            Cmd::Script { tab, statements } => {
+                let atomic = script_atomic(cfg.engine);
+                if atomic {
+                    let _ = driver.execute("BEGIN", &mut |_| true);
+                }
+                let (mut done, mut failed) = (0usize, None);
+                for sql in &statements {
+                    match driver.execute(sql, &mut |_| true) {
+                        Ok(_) => done += 1,
+                        Err(e) => {
+                            failed = Some(script_error(atomic, done, statements.len(), &e));
+                            break;
+                        }
+                    }
+                }
+                if atomic {
+                    let _ = driver.execute(if failed.is_none() { "COMMIT" } else { "ROLLBACK" }, &mut |_| true);
+                }
+                let _ = events.send(Event::BatchDone { tab, result: failed.map_or(Ok(done), Err) });
+            }
             Cmd::Execute { tab, sql, limit } => {
                 let started = Instant::now();
                 let mut sent: usize = 0;
@@ -191,5 +217,49 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
                 let _ = events.send(Event::Done { tab, result, elapsed_ms: started.elapsed().as_millis() as u64, truncated });
             }
         }
+    }
+}
+
+/// 结构变更能不能整体回滚：PostgreSQL / SQLite / DuckDB 的 DDL 在事务里；MySQL 的 DDL 会隐式提交，回滚不了。
+pub fn script_atomic(engine: core_db::Engine) -> bool {
+    matches!(engine, core_db::Engine::Postgres | core_db::Engine::Sqlite | core_db::Engine::DuckDb)
+}
+
+/// 脚本第 `done + 1` 条失败时给用户看的说明。要把「已经生效了多少」说准：说成「已回滚」而实际没回滚，用户会以为库没变。
+pub fn script_error(atomic: bool, done: usize, total: usize, err: &str) -> String {
+    if atomic {
+        format!("{err}（第 {}/{total} 条失败，已全部回滚，目标库没有改动）", done + 1)
+    } else {
+        format!("{err}（第 {}/{total} 条失败；该数据库的结构变更不能回滚，前 {done} 条已经生效）", done + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_db::Engine;
+
+    /// 为什么测：MySQL 的 DDL 会隐式提交。把它当成可回滚的，失败时告诉用户「已回滚」，库其实已经改了一半。
+    #[test]
+    fn only_transactional_ddl_engines_are_atomic() {
+        assert!(script_atomic(Engine::Postgres));
+        assert!(script_atomic(Engine::Sqlite));
+        assert!(script_atomic(Engine::DuckDb));
+        assert!(!script_atomic(Engine::Mysql));
+        assert!(!script_atomic(Engine::ClickHouse));
+    }
+
+    #[test]
+    fn atomic_failure_says_everything_was_rolled_back() {
+        let m = script_error(true, 2, 5, "boom");
+        assert!(m.starts_with("boom"), "{m}");
+        assert!(m.contains("第 3/5 条") && m.contains("已全部回滚") && !m.contains("已经生效"), "{m}");
+    }
+
+    #[test]
+    fn non_atomic_failure_says_how_many_already_took_effect() {
+        let m = script_error(false, 2, 5, "boom");
+        assert!(m.contains("第 3/5 条") && m.contains("不能回滚") && m.contains("前 2 条已经生效"), "{m}");
+        assert!(!m.contains("已全部回滚"), "{m}");
     }
 }

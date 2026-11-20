@@ -290,3 +290,63 @@ fn live_cross_engine_types_compare() {
     assert!(df.is_identical(), "类型表示差异造成假差异：\nPG    = {:?}\nMySQL = {:?}\n{df:?}", s.rows, t.rows);
     assert_eq!(df.same, 4);
 }
+
+// ---------- 结构同步：Schema 对比生成的 DDL 在真实库上执行 ----------
+
+/// 两个 schema/库：a 是参照（源），b 是被修改的（目标）。b 缺列、缺表、多表、缺索引。
+/// 生成「让 b 与 a 一致」的语句、在真实数据库上逐条执行，再对比应当没有差异。
+fn sync_roundtrip(d: &mut Box<dyn Driver>, dialect: Dialect, use_b: &str, qa: &str, qb: &str, label: &str) {
+    use sqlkit::diff;
+    let t = |s: &str, n: &str| format!("{s}.{n}");
+    for (s, full) in [(qa, true), (qb, false)] {
+        let ddl = [
+            if full { format!("create table {} (id int primary key, name varchar(30) not null, email varchar(80), vip int default 0)", t(s, "customers")) } else { format!("create table {} (id int primary key, name varchar(30))", t(s, "customers")) },
+            if full { format!("create table {} (id int primary key, customer_id int, amount decimal(10,2), note varchar(40))", t(s, "orders")) } else { format!("create table {} (id int primary key, customer_id int)", t(s, "orders")) },
+        ];
+        for sql in ddl {
+            q(d, &sql).unwrap_or_else(|e| panic!("[{label}] {sql}\n{e}"));
+        }
+        if full {
+            q(d, &format!("create index idx_orders_customer on {} (customer_id)", t(s, "orders"))).unwrap();
+        } else {
+            q(d, &format!("create table {} (id int primary key)", t(s, "old_table"))).unwrap();
+        }
+    }
+    let (sa, sb) = (qa.trim_matches('`').trim_matches('"'), qb.trim_matches('`').trim_matches('"'));
+    let defs_a = d.table_defs(sa).unwrap();
+    let defs_b = d.table_defs(sb).unwrap();
+    let changes = diff::changes_to_match(&defs_b, &defs_a);
+    let (stmts, manual) = diff::sync_statements(dialect, &changes);
+    assert!(manual.is_empty(), "[{label}] 不该有需要人工处理的：{manual:?}");
+    assert!(stmts.iter().any(|s| s.destructive && s.sql.contains("old_table")), "[{label}] 应该有删除 old_table：{stmts:?}");
+    assert!(stmts.iter().any(|s| s.sql.contains("email")), "[{label}] 应该补 email 列：{stmts:?}");
+    assert!(stmts.iter().any(|s| s.sql.contains("idx_orders_customer")), "[{label}] 应该补索引：{stmts:?}");
+    q(d, use_b).unwrap();
+    for st in &stmts {
+        q(d, &st.sql).unwrap_or_else(|e| panic!("[{label}] 同步语句执行失败：{}\n{e}\n全部语句：{stmts:#?}", st.sql));
+    }
+    let after = diff::changes_to_match(&d.table_defs(sb).unwrap(), &defs_a);
+    assert!(after.is_empty(), "[{label}] 同步后仍有差异：{after:#?}");
+}
+
+#[test]
+#[ignore]
+fn live_postgres_schema_sync() {
+    let mut d = connect("DBBOY_TEST_PG_URL");
+    for s in ["sync_a", "sync_b"] {
+        q(&mut d, &format!("drop schema if exists {s} cascade")).unwrap();
+        q(&mut d, &format!("create schema {s}")).unwrap();
+    }
+    sync_roundtrip(&mut d, Dialect::Postgres, "set search_path to sync_b", "sync_a", "sync_b", "pg");
+}
+
+#[test]
+#[ignore]
+fn live_mysql_schema_sync() {
+    let mut d = connect("DBBOY_TEST_MYSQL_URL");
+    for s in ["sync_a", "sync_b"] {
+        q(&mut d, &format!("drop database if exists {s}")).unwrap();
+        q(&mut d, &format!("create database {s}")).unwrap();
+    }
+    sync_roundtrip(&mut d, Dialect::Mysql, "use sync_b", "sync_a", "sync_b", "mysql");
+}

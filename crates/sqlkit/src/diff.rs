@@ -108,6 +108,37 @@ pub fn diff(left: &[TableDef], right: &[TableDef]) -> Vec<Change> {
     adds.into_iter().chain(alters).chain(drops).collect()
 }
 
+/// Schema 对比的方向：把「目标」改成和「源」一致所需的变更（源是参照，目标被修改，语句在目标库上执行）。
+/// 单独起名是因为 `diff(left, right)` 的参数顺序很容易写反：反了的话，在目标库上执行会得到一堆「已存在 / 不存在」的报错。
+pub fn changes_to_match(target: &[TableDef], source: &[TableDef]) -> Vec<Change> {
+    diff(target, source)
+}
+
+/// 一条可以直接执行的语句
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncStmt {
+    /// 不带结尾分号
+    pub sql: String,
+    /// 会丢数据：DROP TABLE / DROP COLUMN
+    pub destructive: bool,
+}
+
+/// 变更 → 可直接执行的语句（保持 `diff` 的顺序：先建、再改、最后删）。
+/// 第二个返回值是无法自动执行、需要人工处理的说明（SQLite 不支持 ALTER COLUMN，只有一条注释）。
+pub fn sync_statements(d: Dialect, changes: &[Change]) -> (Vec<SyncStmt>, Vec<String>) {
+    let (mut run, mut manual) = (vec![], vec![]);
+    for c in changes {
+        let sql = to_sql(d, c);
+        let sql = sql.trim();
+        if sql.starts_with("--") {
+            manual.push(sql.trim_start_matches("--").trim().to_string());
+            continue;
+        }
+        run.push(SyncStmt { sql: sql.trim_end_matches(';').trim_end().to_string(), destructive: matches!(c, Change::DropTable(_) | Change::DropColumn { .. }) });
+    }
+    (run, manual)
+}
+
 /// 一张表的完整 DDL：CREATE TABLE + 各索引
 pub fn ddl(d: Dialect, t: &TableDef) -> String {
     let mut parts = vec![to_sql(d, &Change::AddTable(t.clone()))];
@@ -289,5 +320,52 @@ mod tests {
         let c = Change::AlterColumn { table: "t".into(), from, to };
         assert_eq!(to_sql(Dialect::Postgres, &c), "ALTER TABLE \"t\" ALTER COLUMN \"n\" TYPE bigint, ALTER COLUMN \"n\" SET NOT NULL;");
         assert_eq!(to_sql(Dialect::Mysql, &c), "ALTER TABLE `t` MODIFY COLUMN `n` bigint NOT NULL;");
+    }
+
+    #[test]
+    fn changes_to_match_modifies_the_target_not_the_source() {
+        let source = vec![table("t", vec![col("id", "int")]), table("u", vec![col("id", "int")])];
+        let target = vec![table("t", vec![col("id", "int")])];
+        // 目标缺 u：要在目标上建 u，而不是删什么
+        assert_eq!(changes_to_match(&target, &source), vec![Change::AddTable(table("u", vec![col("id", "int")]))]);
+        // 反过来（目标比源多一张表）才是删
+        assert_eq!(changes_to_match(&source, &target), vec![Change::DropTable("u".into())]);
+    }
+
+    #[test]
+    fn sync_statements_strip_semicolons_and_flag_destructive_ones() {
+        let changes = vec![
+            Change::AddTable(table("n", vec![col("id", "int")])),
+            Change::AddColumn { table: "t".into(), col: col("x", "text") },
+            Change::DropColumn { table: "t".into(), name: "old".into() },
+            Change::DropTable("gone".into()),
+        ];
+        let (run, manual) = sync_statements(Dialect::Postgres, &changes);
+        assert!(manual.is_empty());
+        assert_eq!(run.len(), 4);
+        assert!(run.iter().all(|s| !s.sql.ends_with(';')), "{run:?}");
+        assert!(run[0].sql.starts_with("CREATE TABLE \"n\""));
+        assert_eq!(run.iter().map(|s| s.destructive).collect::<Vec<_>>(), vec![false, false, true, true]);
+        assert_eq!(run[3].sql, "DROP TABLE \"gone\"");
+    }
+
+    #[test]
+    fn sync_statements_keep_the_order_of_the_changes() {
+        let changes = vec![Change::DropTable("a".into()), Change::DropTable("b".into()), Change::DropTable("c".into())];
+        let (run, _) = sync_statements(Dialect::Mysql, &changes);
+        assert_eq!(run.iter().map(|s| s.sql.as_str()).collect::<Vec<_>>(), vec!["DROP TABLE `a`", "DROP TABLE `b`", "DROP TABLE `c`"]);
+    }
+
+    #[test]
+    fn sqlite_alter_column_needs_manual_handling_and_is_not_executed() {
+        let from = col("a", "int");
+        let to = col("a", "text");
+        let changes = vec![Change::AlterColumn { table: "t".into(), from, to }, Change::AddColumn { table: "t".into(), col: col("b", "int") }];
+        let (run, manual) = sync_statements(Dialect::Sqlite, &changes);
+        assert_eq!(run.len(), 1);
+        assert!(run[0].sql.contains("ADD COLUMN"));
+        assert_eq!(manual.len(), 1);
+        assert!(manual[0].contains("SQLite"), "{manual:?}");
+        assert!(!manual[0].starts_with("--"));
     }
 }
