@@ -536,6 +536,26 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
             });
             shot("43c-import-excel-result", cx);
         }
+        // 错误提示：较长的错误在状态栏里被截断，应出现「详情」，点开能看完整内容
+        let _ = shell.update(cx, |s, cx| {
+            s.toast = Some("duplicate key value violates unique constraint \"orders_customer_id_order_no_key\"\nDETAIL:  Key (customer_id, order_no)=(42, A-1001) already exists.".into());
+            s.toast_ok = false;
+            cx.notify();
+        });
+        wait(500, cx).await;
+        shot("44-error-toast", cx);
+        let _ = shell.update(cx, |s, cx| {
+            let t = s.toast.clone().unwrap_or_default();
+            s.modal = Modal::ErrorDetail(t);
+            s.toast = None;
+            cx.notify();
+        });
+        wait(400, cx).await;
+        shot("44b-error-detail", cx);
+        let _ = shell.update(cx, |s, cx| {
+            s.modal = Modal::None;
+            cx.notify();
+        });
         // 批量设置：结果带基础 WHERE（amount > 900），过滤框再加 status = 'pending'，把 status 批量改成 paid；
         // 用前后的计数核对「范围内的改了、范围外的没动」
         let count_sql = "select sum(amount > 900 and status = 'pending') as scoped, sum(status = 'pending') as pending_all, sum(status = 'paid') as paid_all from orders";
@@ -712,6 +732,38 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
             eprintln!("SYNC_TOAST {:?} ok={}", s.toast, s.toast_ok);
         });
         shot("17c-diff-synced", cx);
+        let _ = shell.update(cx, |s, cx| {
+            s.modal = Modal::None;
+            cx.notify();
+        });
+        // 多语言错误：英文界面下，过滤框里写分号（被 paging::build 拒绝），结果区应显示英文而不是中文
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                s.set_lang(Lang::En, cx);
+                let ix = s.active;
+                s.tabs[ix].filter.update(cx, |f, cx| f.set_value("a = 1; drop table t", w, cx));
+                s.requery(ix, cx);
+            })
+        });
+        wait(700, cx).await;
+        let _ = shell.update(cx, |s, cx| {
+            let e = s.tabs[s.active].error.clone().unwrap_or_default();
+            eprintln!("LOC_RAW {:?}", e);
+            eprintln!("LOC_EN {:?}", s.loc(&e));
+            cx.notify();
+        });
+        shot("45-error-en", cx);
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                s.set_lang(Lang::ZhCn, cx);
+                let ix = s.active;
+                s.tabs[ix].filter.update(cx, |f, cx| f.set_value("", w, cx));
+                let e = s.tabs[ix].error.clone().unwrap_or_default();
+                eprintln!("LOC_ZH {:?}", s.loc(&e));
+                s.tabs[ix].error = None;
+            })
+        });
+        wait(300, cx).await;
         let _ = shell.update(cx, |s, cx| {
             s.modal = Modal::None;
             cx.notify();

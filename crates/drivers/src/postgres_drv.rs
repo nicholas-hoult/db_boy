@@ -28,8 +28,8 @@ fn make_connector(c: &ConnectionConfig, pol: &sqlkit::sslmode::TlsPolicy) -> Res
         b.danger_accept_invalid_hostnames(true);
     }
     if !c.ssl_root_cert.trim().is_empty() {
-        let pem = std::fs::read(c.ssl_root_cert.trim()).map_err(|e| format!("读取根证书失败 {}：{e}", c.ssl_root_cert))?;
-        let cert = native_tls::Certificate::from_pem(&pem).map_err(|e| format!("根证书不是有效的 PEM：{e}"))?;
+        let pem = std::fs::read(c.ssl_root_cert.trim()).map_err(|e| sqlkit::errcode::coded(format!("读取根证书失败 {}：{e}", c.ssl_root_cert), "err.pg_cert_read", &[&c.ssl_root_cert, &e.to_string()]))?;
+        let cert = native_tls::Certificate::from_pem(&pem).map_err(|e| sqlkit::errcode::coded(format!("根证书不是有效的 PEM：{e}"), "err.pg_cert_pem", &[&e.to_string()]))?;
         b.add_root_certificate(cert);
         if pol.verify_chain {
             b.disable_built_in_roots(true);

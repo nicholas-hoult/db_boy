@@ -241,6 +241,8 @@ enum Modal {
     ValueFilter(Box<valuefilter::VfState>),
     Lint(Box<diag::LintState>),
     Bulk(Box<bulkedit::BulkState>),
+    /// 错误提示被截断时，点「详情」看完整内容并复制
+    ErrorDetail(String),
 }
 
 /// 侧栏里一行（扁平化后）
@@ -1258,6 +1260,14 @@ impl Shell {
         cx.notify();
     }
 
+    /// 把错误字符串里带翻译键的片段按当前语言翻译；没有对应译文就用片段里自带的默认文案
+    fn loc(&self, s: &str) -> String {
+        sqlkit::errcode::replace(s, |default, key, args| match i18n::lookup(self.lang, key) {
+            Some(t) => i18n::fill(t, args),
+            None => default.to_string(),
+        })
+    }
+
     fn copy_text(&mut self, text: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.toast = Some(tr(self.lang, "toast.copied").to_string());
@@ -1903,7 +1913,7 @@ impl Shell {
                             .p_4()
                             .gap_2()
                             .child(h_flex().gap_2().items_center().text_color(theme.danger).child(Icon::new(IconName::CircleAlert).size_4()).child(div().font_weight(FontWeight::SEMIBOLD).child(self.t("error.title"))))
-                            .child(div().font_family(theme.mono_font_family.clone()).text_sm().text_color(theme.danger).child(e))
+                            .child(div().font_family(theme.mono_font_family.clone()).text_sm().text_color(theme.danger).child(self.loc(&e)))
                             .into_any_element(),
                         (Some(t), None) if t.read(cx).delegate().columns.is_empty() && !running => {
                             let rows: [(&str, &str); 4] = [("⌘↵", self.t("editor.run")), ("⌘⇧↵", self.t("editor.run_all")), ("⌘.", self.t("editor.stop")), ("⌘K", self.t("palette.placeholder"))];
@@ -2018,8 +2028,29 @@ impl Shell {
             .when(truncated, |d| d.child(div().text_color(theme.warning).child(trf(self.lang, "result.truncated", &[&i18n::fmt_count(self.lang, ROW_LIMIT as u64)]))))
             .child(div().flex_1())
             .when_some(self.toast.clone(), |d, t| {
+                let t = self.loc(&t); // 带翻译键的错误按当前语言显示
                 let id = SharedString::from(format!("toast-{t}"));
-                d.child(div().text_color(if self.toast_ok { theme.success } else { theme.danger }).max_w(px(480.)).truncate().child(t).with_animation(id, Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), |d, t| d.opacity(t)))
+                // 错误提示是单行截断的，数据库报错的关键信息（约束名、列名）常在后面：较长的错误可以点开看全文、复制
+                let long = !self.toast_ok && (t.chars().count() > 56 || t.contains('\n'));
+                let full = t.clone();
+                d.child(
+                    h_flex()
+                        .id("toast")
+                        .gap_2()
+                        .items_center()
+                        .max_w(px(560.))
+                        .child(div().min_w_0().truncate().text_color(if self.toast_ok { theme.success } else { theme.danger }).child(t))
+                        .when(long, |d| {
+                            d.cursor_pointer()
+                                .child(div().flex_shrink_0().underline().text_color(theme.muted_foreground).child(self.t("toast.details")))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.modal = Modal::ErrorDetail(full.clone());
+                                    this.toast = None;
+                                    cx.notify();
+                                }))
+                        })
+                        .with_animation(id, Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), |d, t| d.opacity(t)),
+                )
             })
             .when_some(conn, |d, c| d.child(h_flex().gap_1p5().items_center().child(div().size(px(6.)).rounded_full().bg(Hsla::from(rgb(c.color)))).child(format!("{} · {}", c.engine.label(), c.name))))
     }
@@ -2601,7 +2632,7 @@ impl Shell {
                     div().id("diff-sql").max_h(px(300.)).overflow_y_scroll().p_3().rounded(px(5.)).bg(theme.background).border_1().border_color(theme.border).font_family(crate::theme::MONO).text_xs().child(s).into_any_element()
                 })
             })
-            .when_some(error.clone(), |d, e| d.child(h_flex().gap_2().items_start().text_color(theme.danger).child(Icon::new(IconName::CircleX).size_4()).child(div().flex_1().min_w_0().text_sm().child(e))))
+            .when_some(error.clone(), |d, e| d.child(h_flex().gap_2().items_start().text_color(theme.danger).child(Icon::new(IconName::CircleX).size_4()).child(div().flex_1().min_w_0().text_sm().child(self.loc(&e)))))
             .when(confirm && n_stmts > 0, |d| {
                 d.child(
                     v_flex()
@@ -2733,7 +2764,7 @@ impl Shell {
             .child(h_flex().gap_2().items_center().child(Icon::new(IconName::Sparkles).size_5().text_color(theme.primary)).child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.t("ai.title"))))
             .child(Input::new(&prompt))
             .child(div().text_xs().text_color(theme.muted_foreground).child(self.t("ai.note")))
-            .when_some(error, |d, e| d.child(div().text_sm().text_color(theme.danger).child(e)))
+            .when_some(error, |d, e| d.child(div().text_sm().text_color(theme.danger).child(self.loc(&e))))
             .child({
                 let b = Button::new("ai-cfg").ghost().small().icon(if show_cfg { IconName::ChevronDown } else { IconName::ChevronRight }).label(self.t("ai.config"));
                 b.on_click(cx.listener(|this, _, _, cx| {
@@ -3326,6 +3357,28 @@ impl Shell {
             Modal::ValueFilter(_) => self.render_value_filter(window, cx),
             Modal::Lint(_) => self.render_lint(window, cx),
             Modal::Bulk(_) => self.render_bulk(window, cx),
+            Modal::ErrorDetail(text) => {
+                let text = text.clone();
+                let copy = text.clone();
+                let body = v_flex()
+                    .p_5()
+                    .gap_3()
+                    .child(h_flex().gap_2().items_center().text_color(theme.danger).child(Icon::new(IconName::CircleX).size_5()).child(div().font_weight(FontWeight::SEMIBOLD).child(self.t("err.title"))))
+                    .child(div().p_3().rounded_md().bg(theme.muted).font_family(crate::theme::MONO).text_sm().child(text));
+                let footer = h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .px_5()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(Button::new("err-copy").outline().small().icon(IconName::Copy).label(self.t("err.copy")).on_click(cx.listener(move |this, _, _, cx| this.copy_text(copy.clone(), cx))))
+                    .child(Button::new("err-close").primary().small().label(self.t("plan.close")).on_click(cx.listener(|this, _, _, cx| {
+                        this.modal = Modal::None;
+                        cx.notify();
+                    })));
+                Some(self.overlay_with_footer(window, cx, 620., body, footer).into_any_element())
+            }
             Modal::Conn(f) => {
                 let editing = f.editing.is_some();
                 let sqlite = f.engine.is_file();
@@ -3398,7 +3451,7 @@ impl Shell {
                                 }),
                         )
                     })
-                    .when_some(msg, |d, (ok, m)| d.child(div().text_sm().text_color(if ok { theme.success } else { theme.danger }).child(m)))
+                    .when_some(msg, |d, (ok, m)| d.child(div().text_sm().text_color(if ok { theme.success } else { theme.danger }).child(self.loc(&m))))
                     ;
                 let footer = h_flex()
                             .gap_2()

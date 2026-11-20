@@ -88,7 +88,7 @@ pub fn handle(line: &str, backend: &mut dyn Backend) -> Option<J> {
                     let path: Vec<String> = args.get("path").and_then(|p| p.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
                     match backend.schema(&conn, path) {
                         Ok(v) => text_result(&v, false),
-                        Err(e) => text_result(&json!(e), true),
+                        Err(e) => text_result(&json!(sqlkit::errcode::plain(&e)), true),
                     }
                 }
                 "run_query" => {
@@ -96,7 +96,7 @@ pub fn handle(line: &str, backend: &mut dyn Backend) -> Option<J> {
                     let limit = args.get("limit").and_then(|l| l.as_u64()).unwrap_or(200).clamp(1, 10_000) as usize;
                     match backend.query(&conn, &sql, limit) {
                         Ok(v) => text_result(&v, false),
-                        Err(e) => text_result(&json!(e), true),
+                        Err(e) => text_result(&json!(sqlkit::errcode::plain(&e)), true),
                     }
                 }
                 other => return Some(rpc_error(&id, -32602, &format!("未知工具：{other}"))),

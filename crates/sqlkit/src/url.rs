@@ -35,22 +35,22 @@ fn pct_decode(s: &str) -> String {
 
 pub fn parse(input: &str) -> Result<ConnUrl, String> {
     let input = input.trim();
-    let (scheme, rest) = input.split_once(':').ok_or("缺少协议，例如 postgres://")?;
+    let (scheme, rest) = input.split_once(':').ok_or_else(|| crate::errcode::coded("缺少协议，例如 postgres://", "err.url_no_scheme", &[]))?;
     if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) {
-        return Err("协议不合法".into());
+        return Err(crate::errcode::coded("协议不合法", "err.url_scheme", &[]));
     }
     let mut url = ConnUrl { scheme: scheme.to_ascii_lowercase(), ..Default::default() };
     if url.scheme.starts_with("sqlite") || url.scheme == "duckdb" {
         let path = rest.strip_prefix("//").unwrap_or(rest);
         let (path, query) = path.split_once('?').unwrap_or((path, ""));
         if path.is_empty() {
-            return Err("缺少数据库文件路径".into());
+            return Err(crate::errcode::coded("缺少数据库文件路径", "err.url_no_path", &[]));
         }
         url.database = Some(pct_decode(path));
         url.params = parse_params(query);
         return Ok(url);
     }
-    let rest = rest.strip_prefix("//").ok_or("协议后需要 //")?;
+    let rest = rest.strip_prefix("//").ok_or_else(|| crate::errcode::coded("协议后需要 //", "err.url_slashes", &[]))?;
     let (main, query) = rest.split_once('?').unwrap_or((rest, ""));
     url.params = parse_params(query);
     let (authority, path) = match main.find('/') {
@@ -72,7 +72,7 @@ pub fn parse(input: &str) -> Result<ConnUrl, String> {
         None => authority,
     };
     let (host, port) = if let Some(r) = hostport.strip_prefix('[') {
-        let (h, after) = r.split_once(']').ok_or("IPv6 地址缺少 ]")?;
+        let (h, after) = r.split_once(']').ok_or_else(|| crate::errcode::coded("IPv6 地址缺少 ]", "err.url_ipv6", &[]))?;
         (h, after.strip_prefix(':'))
     } else {
         match hostport.rsplit_once(':') {
@@ -81,11 +81,11 @@ pub fn parse(input: &str) -> Result<ConnUrl, String> {
         }
     };
     if host.is_empty() {
-        return Err("缺少主机名".into());
+        return Err(crate::errcode::coded("缺少主机名", "err.url_no_host", &[]));
     }
     url.host = Some(host.to_string());
     if let Some(p) = port.filter(|p| !p.is_empty()) {
-        url.port = Some(p.parse::<u16>().map_err(|_| format!("端口不合法：{p}"))?);
+        url.port = Some(p.parse::<u16>().map_err(|_| crate::errcode::coded(format!("端口不合法：{p}"), "err.url_port", &[p]))?);
     }
     if !path.is_empty() {
         url.database = Some(pct_decode(path));

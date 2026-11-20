@@ -53,10 +53,10 @@ pub fn build_update(d: Dialect, table: &str, set: &[(&str, Lit)], key: &[(&str, 
 /// `table_sql` 是已经引用好的表名（可含 schema）。
 pub fn build_update_in(d: Dialect, table_sql: &str, set: &[(&str, Lit)], key: &[(&str, Lit)]) -> Result<String, String> {
     if key.is_empty() {
-        return Err("缺少主键/唯一键，拒绝生成会影响多行的 UPDATE".into());
+        return Err(crate::errcode::coded("缺少主键/唯一键，拒绝生成会影响多行的 UPDATE", "err.dml_no_key", &[]));
     }
     if set.is_empty() {
-        return Err("没有要更新的列".into());
+        return Err(crate::errcode::coded("没有要更新的列", "err.dml_no_set", &[]));
     }
     let sets: Vec<String> = set.iter().map(|(c, v)| format!("{} = {}", d.quote_ident(c), literal(d, v))).collect();
     let conds: Vec<String> = key

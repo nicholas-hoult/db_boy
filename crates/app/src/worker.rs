@@ -126,7 +126,7 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
                         (Some(path), r)
                     }
                     DumpTarget::Conn(tx) => {
-                        let r = drivers::dump::dump(driver.as_mut(), &schema, dialect, 500, &mut |statements| tx.send(Cmd::Batch { tab: TRANSFER_BATCH, statements }).map_err(|_| "目标连接已断开".to_string()));
+                        let r = drivers::dump::dump(driver.as_mut(), &schema, dialect, 500, &mut |statements| tx.send(Cmd::Batch { tab: TRANSFER_BATCH, statements }).map_err(|_| sqlkit::errcode::coded("目标连接已断开", "err.target_closed", &[])));
                         let _ = tx.send(Cmd::Batch { tab: TRANSFER_DONE, statements: vec![] });
                         (None, r)
                     }
@@ -149,7 +149,7 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
                     match driver.execute(sql, &mut |_| true) {
                         Ok(_) => done += 1,
                         Err(e) => {
-                            result = Err(format!("{e}（本批已成功 {done} 条，已回滚）"));
+                            result = Err(sqlkit::errcode::coded(format!("{e}（本批已成功 {done} 条，已回滚）"), "err.batch_rolled_back", &[&e, &done.to_string()]));
                             break;
                         }
                     }
@@ -228,9 +228,9 @@ pub fn script_atomic(engine: core_db::Engine) -> bool {
 /// 脚本第 `done + 1` 条失败时给用户看的说明。要把「已经生效了多少」说准：说成「已回滚」而实际没回滚，用户会以为库没变。
 pub fn script_error(atomic: bool, done: usize, total: usize, err: &str) -> String {
     if atomic {
-        format!("{err}（第 {}/{total} 条失败，已全部回滚，目标库没有改动）", done + 1)
+        sqlkit::errcode::coded(format!("{err}（第 {}/{total} 条失败，已全部回滚，目标库没有改动）", done + 1), "err.script_atomic", &[err, &(done + 1).to_string(), &total.to_string()])
     } else {
-        format!("{err}（第 {}/{total} 条失败；该数据库的结构变更不能回滚，前 {done} 条已经生效）", done + 1)
+        sqlkit::errcode::coded(format!("{err}（第 {}/{total} 条失败；该数据库的结构变更不能回滚，前 {done} 条已经生效）", done + 1), "err.script_partial", &[err, &(done + 1).to_string(), &total.to_string(), &done.to_string()])
     }
 }
 
@@ -251,14 +251,14 @@ mod tests {
 
     #[test]
     fn atomic_failure_says_everything_was_rolled_back() {
-        let m = script_error(true, 2, 5, "boom");
+        let m = sqlkit::errcode::plain(&script_error(true, 2, 5, "boom"));
         assert!(m.starts_with("boom"), "{m}");
         assert!(m.contains("第 3/5 条") && m.contains("已全部回滚") && !m.contains("已经生效"), "{m}");
     }
 
     #[test]
     fn non_atomic_failure_says_how_many_already_took_effect() {
-        let m = script_error(false, 2, 5, "boom");
+        let m = sqlkit::errcode::plain(&script_error(false, 2, 5, "boom"));
         assert!(m.contains("第 3/5 条") && m.contains("不能回滚") && m.contains("前 2 条已经生效"), "{m}");
         assert!(!m.contains("已全部回滚"), "{m}");
     }

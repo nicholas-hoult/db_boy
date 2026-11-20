@@ -19,18 +19,18 @@ pub struct Query {
 fn clean_base(base: &str) -> Result<String, String> {
     let b = base.trim().trim_end_matches(';').trim().to_string();
     if crate::split::split(&b).len() > 1 {
-        return Err("只能对单条查询排序/过滤".into());
+        return Err(crate::errcode::coded("只能对单条查询排序/过滤", "err.page_single", &[]));
     }
     match crate::classify::leading_keyword(&b).as_str() {
         "select" | "with" => Ok(b),
-        _ => Err("只有 SELECT 查询可以排序/过滤".into()),
+        _ => Err(crate::errcode::coded("只有 SELECT 查询可以排序/过滤", "err.page_select", &[])),
     }
 }
 
 /// 过滤条件里不允许出现行注释/块注释（会吞掉后面的 ORDER BY），也不允许多条语句。
 fn check_filter(f: &str) -> Result<(), String> {
     if crate::split::split(f).len() > 1 {
-        return Err("过滤条件里不能包含多条语句".into());
+        return Err(crate::errcode::coded("过滤条件里不能包含多条语句", "err.filter_multi", &[]));
     }
     let stripped = crate::classify::strip_literals(f);
     // strip_literals 已去掉注释内容，原文更长说明里面有注释
@@ -38,7 +38,7 @@ fn check_filter(f: &str) -> Result<(), String> {
         let outside = stripped.replace(' ', "");
         let _ = outside;
         if has_comment_outside_quotes(f) {
-            return Err("过滤条件里不能包含注释".into());
+            return Err(crate::errcode::coded("过滤条件里不能包含注释", "err.filter_comment", &[]));
         }
     }
     Ok(())

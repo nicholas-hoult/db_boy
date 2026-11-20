@@ -36,7 +36,7 @@ pub fn write_xlsx<'a>(path: &Path, sheet: &str, cols: &[Column], rows: impl Iter
     let mut n = 0usize;
     for r in rows {
         if n >= MAX_DATA_ROWS {
-            return Err(format!("结果超过 Excel 的行数上限（{MAX_DATA_ROWS} 行），请改用 CSV 导出"));
+            return Err(sqlkit::errcode::coded(format!("结果超过 Excel 的行数上限（{MAX_DATA_ROWS} 行），请改用 CSV 导出"), "err.xlsx_limit", &[&MAX_DATA_ROWS.to_string()]));
         }
         n += 1;
         for (c, v) in r.iter().enumerate() {

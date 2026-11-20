@@ -83,6 +83,21 @@ pub fn tr(lang: Lang, key: &'static str) -> &'static str {
     find(lang).or_else(|| find(Lang::En)).unwrap_or(key)
 }
 
+/// 按运行时的键取译文（用于错误里自带的翻译键）：缺失时回退英文，两边都没有返回 None，由调用方用自带的默认文案。
+pub fn lookup(lang: Lang, key: &str) -> Option<&'static str> {
+    let find = |l: Lang| l.table().iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+    find(lang).or_else(|| find(Lang::En))
+}
+
+/// 把译文里的 `{0}` `{1}` 换成参数
+pub fn fill(template: &str, args: &[&str]) -> String {
+    let mut s = template.to_string();
+    for (i, a) in args.iter().enumerate() {
+        s = s.replace(&format!("{{{i}}}"), a);
+    }
+    s
+}
+
 /// 带 `{0}` `{1}` 占位符的译文
 pub fn trf(lang: Lang, key: &'static str, args: &[&str]) -> String {
     let mut s = tr(lang, key).to_string();
@@ -160,5 +175,53 @@ mod tests {
         assert_eq!(fmt_count(Lang::Ja, 12_345), "12,345");
         assert_eq!(fmt_count(Lang::Es, 1_234_567), "1.234.567");
         assert_eq!(fmt_count(Lang::En, 100_000), "100,000");
+    }
+
+    /// 源码里调用 `sqlkit::errcode::coded` 时写的每个翻译键（以 err. 开头），五种语言都必须有译文：
+    /// 缺了，该语言的用户看到的就是写死的中文默认文案（功能没坏，但多语言形同虚设）。
+    #[test]
+    fn every_error_key_used_in_source_has_a_translation() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") && p.file_name().is_some_and(|n| n != "tables.rs" && n != "errcode.rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = vec![];
+        walk(&root, &mut files);
+        let mut keys = BTreeSet::new();
+        for f in &files {
+            let text = std::fs::read_to_string(f).unwrap_or_default();
+            let mut rest = text.as_str();
+            while let Some(i) = rest.find("\"err.") {
+                let tail = &rest[i + 1..];
+                let end = tail.find('"').unwrap_or(0);
+                let k = &tail[..end];
+                if end > 4 && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.') {
+                    keys.insert(k.to_string());
+                }
+                rest = &rest[i + 5..];
+            }
+        }
+        assert!(keys.len() >= 30, "没扫到足够的错误键（{}），扫描逻辑坏了？", keys.len());
+        for k in &keys {
+            for l in Lang::ALL {
+                assert!(l.table().iter().any(|(tk, _)| tk == k), "{:?} 缺错误译文 {k}（扫到的全部键：{keys:?}）", l);
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_and_fill_work_with_runtime_keys() {
+        assert_eq!(lookup(Lang::En, "err.file_empty"), Some("The file is empty"));
+        assert_eq!(lookup(Lang::ZhCn, "err.file_empty"), Some("文件是空的"));
+        assert_eq!(lookup(Lang::Ja, "no.such.key"), None);
+        assert_eq!(fill("{1} / {0}", &["a", "b"]), "b / a");
     }
 }

@@ -212,7 +212,7 @@ impl Shell {
         let result_el = match &d.phase {
             Phase::Idle => div().into_any_element(),
             Phase::Busy => div().text_sm().text_color(theme.muted_foreground).child(self.t("datacmp.busy")).into_any_element(),
-            Phase::Failed(m) => div().text_sm().text_color(theme.danger).child(m.clone()).into_any_element(),
+            Phase::Failed(m) => div().text_sm().text_color(theme.danger).child(self.loc(m)).into_any_element(),
             Phase::Done(r) => {
                 let df = &r.diff;
                 if df.is_identical() {

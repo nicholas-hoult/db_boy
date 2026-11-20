@@ -29,14 +29,14 @@ pub fn split_command(line: &str) -> Result<Vec<String>, String> {
                 in_word = true;
                 loop {
                     match chars.next() {
-                        None => return Err("双引号没有闭合".into()),
+                        None => return Err(sqlkit::errcode::coded("双引号没有闭合", "err.redis_dq", &[])),
                         Some('"') => break,
                         Some('\\') => match chars.next() {
                             Some('n') => cur.push('\n'),
                             Some('t') => cur.push('\t'),
                             Some('r') => cur.push('\r'),
                             Some(o) => cur.push(o),
-                            None => return Err("转义不完整".into()),
+                            None => return Err(sqlkit::errcode::coded("转义不完整", "err.redis_escape", &[])),
                         },
                         Some(o) => cur.push(o),
                     }
@@ -46,7 +46,7 @@ pub fn split_command(line: &str) -> Result<Vec<String>, String> {
                 in_word = true;
                 loop {
                     match chars.next() {
-                        None => return Err("单引号没有闭合".into()),
+                        None => return Err(sqlkit::errcode::coded("单引号没有闭合", "err.redis_sq", &[])),
                         Some('\'') => break,
                         Some(o) => cur.push(o),
                     }

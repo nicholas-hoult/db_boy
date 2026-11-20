@@ -220,7 +220,7 @@ mod tests {
 
     #[test]
     fn unknown_sheet_and_garbage_files_are_errors_not_panics() {
-        let path = temp_file("err.xlsx");
+        let path = temp_file("missing_sheet.xlsx");
         write_sample(&path);
         assert!(read_sheet(&path, "不存在").is_err());
         let _ = std::fs::remove_file(&path);

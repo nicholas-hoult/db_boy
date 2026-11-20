@@ -14,6 +14,7 @@ pub mod diff;
 pub mod dialect;
 pub mod dml;
 pub mod er;
+pub mod errcode;
 pub mod filequery;
 pub mod gridsearch;
 pub mod hexview;

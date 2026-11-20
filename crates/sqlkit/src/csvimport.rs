@@ -45,7 +45,7 @@ pub fn detect_delimiter(text: &str) -> char {
 pub fn parse_csv(text: &str, delim: char) -> Result<CsvTable, String> {
     let text = text.trim_start_matches('\u{feff}');
     if text.trim().is_empty() {
-        return Err("文件是空的".into());
+        return Err(crate::errcode::coded("文件是空的", "err.file_empty", &[]));
     }
     let mut records: Vec<Vec<String>> = vec![];
     let mut field = String::new();
@@ -100,13 +100,13 @@ pub fn parse_csv(text: &str, delim: char) -> Result<CsvTable, String> {
         }
     }
     if in_q {
-        return Err("引号没有闭合".into());
+        return Err(crate::errcode::coded("引号没有闭合", "err.csv_quote", &[]));
     }
     if !field.is_empty() || !rec.is_empty() {
         push_rec(&mut rec, &mut field, was_quoted, &mut records);
     }
     let mut it = records.into_iter();
-    let header = it.next().ok_or("没有表头")?;
+    let header = it.next().ok_or_else(|| crate::errcode::coded("没有表头", "err.csv_no_header", &[]))?;
     let n = header.len();
     let rows = it
         .map(|mut r| {
@@ -159,7 +159,7 @@ pub fn table_from_grid(grid: Vec<Vec<String>>) -> Result<CsvTable, String> {
     let blank = |r: &Vec<String>| r.iter().all(|c| c.trim().is_empty());
     let mut rows: Vec<Vec<String>> = grid.into_iter().filter(|r| !blank(r)).collect();
     if rows.is_empty() {
-        return Err("工作表是空的".into());
+        return Err(crate::errcode::coded("工作表是空的", "err.sheet_empty", &[]));
     }
     // 右侧整列为空的列（表头和数据都空）不要
     let mut width = rows.iter().map(Vec::len).max().unwrap_or(0);
@@ -167,7 +167,7 @@ pub fn table_from_grid(grid: Vec<Vec<String>>) -> Result<CsvTable, String> {
         width -= 1;
     }
     if width == 0 {
-        return Err("工作表是空的".into());
+        return Err(crate::errcode::coded("工作表是空的", "err.sheet_empty", &[]));
     }
     for r in &mut rows {
         r.resize(width, String::new());
@@ -183,18 +183,18 @@ pub fn parse_json_rows(text: &str) -> Result<CsvTable, String> {
     use serde_json::Value as J;
     let t = text.trim_start_matches('\u{feff}').trim();
     if t.is_empty() {
-        return Err("文件是空的".into());
+        return Err(crate::errcode::coded("文件是空的", "err.file_empty", &[]));
     }
     let items: Vec<J> = match serde_json::from_str::<J>(t) {
         Ok(J::Array(a)) => a,
         Ok(J::Object(o)) => vec![J::Object(o)],
-        Ok(_) => return Err("JSON 顶层必须是对象数组".into()),
+        Ok(_) => return Err(crate::errcode::coded("JSON 顶层必须是对象数组", "err.json_top", &[])),
         // 不是单个 JSON 文档：按 JSON Lines 逐行解析
-        Err(_) => t.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str::<J>(l).map_err(|e| format!("无法解析：{e}"))).collect::<Result<_, _>>()?,
+        Err(_) => t.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str::<J>(l).map_err(|e| crate::errcode::coded(format!("无法解析：{e}"), "err.json_parse", &[&e.to_string()]))).collect::<Result<_, _>>()?,
     };
     let mut header: Vec<String> = vec![];
     for it in &items {
-        let J::Object(o) = it else { return Err("数组里的每一项都必须是对象".into()) };
+        let J::Object(o) = it else { return Err(crate::errcode::coded("数组里的每一项都必须是对象", "err.json_item", &[])) };
         for k in o.keys() {
             if !header.contains(k) {
                 header.push(k.clone());
@@ -202,7 +202,7 @@ pub fn parse_json_rows(text: &str) -> Result<CsvTable, String> {
         }
     }
     if header.is_empty() {
-        return Err("没有找到任何字段".into());
+        return Err(crate::errcode::coded("没有找到任何字段", "err.json_no_fields", &[]));
     }
     let cell = |v: Option<&J>| match v {
         None | Some(J::Null) => String::new(),

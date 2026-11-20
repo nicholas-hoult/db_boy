@@ -118,7 +118,7 @@ fn run() -> Result<(), String> {
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("错误：{e}");
+        eprintln!("错误：{}", sqlkit::errcode::plain(&e));
         std::process::exit(1);
     }
 }

@@ -28,7 +28,7 @@ pub fn policy(mode: &str, has_root_cert: bool) -> Result<TlsPolicy, String> {
         "require" => Ok(TlsPolicy { verify_chain: has_root_cert, ..base }),
         "verify-ca" => Ok(TlsPolicy { verify_chain: true, ..base }),
         "verify-full" => Ok(TlsPolicy { verify_chain: true, verify_host: true, ..base }),
-        other => Err(format!("不支持的 sslmode：{other}（可选 disable / allow / prefer / require / verify-ca / verify-full）")),
+        other => Err(crate::errcode::coded(format!("不支持的 sslmode：{other}（可选 disable / allow / prefer / require / verify-ca / verify-full）"), "err.sslmode", &[other])),
     }
 }
 

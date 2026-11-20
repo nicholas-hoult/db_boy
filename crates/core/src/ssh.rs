@@ -70,7 +70,7 @@ impl Tunnel {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("无法启动 ssh：{e}"))?;
+            .map_err(|e| sqlkit::errcode::coded(format!("无法启动 ssh：{e}"), "err.ssh_spawn", &[&e.to_string()]))?;
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if let Ok(Some(status)) = child.try_wait() {
@@ -79,14 +79,14 @@ impl Tunnel {
                     use std::io::Read;
                     let _ = s.read_to_string(&mut err);
                 }
-                return Err(format!("SSH 隧道退出（{status}）：{}", err.trim()));
+                return Err(sqlkit::errcode::coded(format!("SSH 隧道退出（{status}）：{}", err.trim()), "err.ssh_exit", &[&status.to_string(), err.trim()]));
             }
             if TcpStream::connect_timeout(&([127, 0, 0, 1], local_port).into(), Duration::from_millis(200)).is_ok() {
                 return Ok(Tunnel { child, local_port });
             }
             if Instant::now() > deadline {
                 let _ = child.kill();
-                return Err("SSH 隧道 15 秒内未就绪".into());
+                return Err(sqlkit::errcode::coded("SSH 隧道 15 秒内未就绪", "err.ssh_timeout", &[]));
             }
             std::thread::sleep(Duration::from_millis(150));
         }

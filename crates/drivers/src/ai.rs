@@ -9,7 +9,7 @@ pub fn chat(endpoint: &str, api_key: &str, body: &serde_json::Value) -> Result<S
     if !api_key.is_empty() {
         req = req.header("Authorization", &format!("Bearer {api_key}"));
     }
-    let mut resp = req.send(body.to_string()).map_err(|e| format!("请求失败：{e}"))?;
+    let mut resp = req.send(body.to_string()).map_err(|e| sqlkit::errcode::coded(format!("请求失败：{e}"), "err.request_failed", &[&e.to_string()]))?;
     let status = resp.status();
     let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
     // 非 2xx 也把响应体交给上层解析（里面通常有 error.message）；解析不了再报状态码

@@ -159,7 +159,7 @@ impl ConnectionConfig {
     /// 从 URL 构造（粘贴 URL 新建连接）。
     pub fn from_url(id: impl Into<String>, url: &str) -> Result<Self, String> {
         let u = sqlkit::url::parse(url)?;
-        let engine = Engine::from_scheme(&u.scheme).ok_or_else(|| format!("暂不支持的协议：{}", u.scheme))?;
+        let engine = Engine::from_scheme(&u.scheme).ok_or_else(|| sqlkit::errcode::coded(format!("暂不支持的协议：{}", u.scheme), "err.scheme_unsupported", &[&u.scheme]))?;
         let host = u.host.clone().unwrap_or_default();
         let database = u.database.clone().unwrap_or_default();
         let name = match engine {

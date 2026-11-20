@@ -67,7 +67,7 @@ impl Driver for RedisDriver {
                 Ok((0..n).map(|i| SchemaNode::new(SchemaKind::Database, format!("db{i}"))).collect())
             }
             _ => {
-                let db: u32 = path[0].trim_start_matches("db").parse().map_err(|_| "库名不合法".to_string())?;
+                let db: u32 = path[0].trim_start_matches("db").parse().map_err(|_| sqlkit::errcode::coded("库名不合法", "err.redis_db", &[]))?;
                 redis::cmd("SELECT").arg(db).query::<()>(&mut self.conn).map_err(|e| e.to_string())?;
                 let (mut cursor, mut keys) = (0u64, Vec::<String>::new());
                 loop {
