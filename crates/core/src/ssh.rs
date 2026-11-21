@@ -128,6 +128,22 @@ mod tests {
         assert_eq!(a.last().unwrap(), "h"); // 没有 user 就不带 @
     }
 
+    /// 真实的 ssh：连一个没人监听的端口、一个必然解析失败的域名，报错文字要能被归类出提示。
+    /// 机器上没装 ssh 时跳过（报「无法启动 ssh」）。
+    #[test]
+    fn real_ssh_failures_get_a_hint() {
+        for (host, port, want) in [("127.0.0.1", 1u16, "hint.refused"), ("no-such-host.invalid", 22, "hint.dns")] {
+            let mut c = SshConfig::new(host);
+            c.port = port;
+            let Err(e) = Tunnel::start(&c, "db.internal", 5432) else { panic!("不可能连上 {host}") };
+            let plain = sqlkit::errcode::plain(&e);
+            if plain.contains("无法启动 ssh") {
+                return;
+            }
+            assert_eq!(sqlkit::hint::connect_hint(&plain), Some(want), "{host}:{port} 的真实 ssh 报错没被归类：{plain}");
+        }
+    }
+
     #[test]
     fn blank_key_path_is_ignored() {
         let mut c = SshConfig::new("h");

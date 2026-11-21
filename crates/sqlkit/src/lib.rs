@@ -17,6 +17,7 @@ pub mod er;
 pub mod errcode;
 pub mod filequery;
 pub mod gridsearch;
+pub mod hint;
 pub mod hexview;
 pub mod inspect;
 pub mod lint;

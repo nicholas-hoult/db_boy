@@ -386,3 +386,56 @@ fn live_mysql_connection_lost_is_recognised() {
     q(&mut d, "create table if not exists lf_kill(id int primary key, note text)").unwrap();
     kill_and_check("DBBOY_TEST_MYSQL_URL", "select connection_id()", |id| format!("kill {id}"), "mysql");
 }
+
+// ---------- 连接失败提示：真实服务器的报错要能被归类 ----------
+
+fn connect_err(url: &str, tweak: impl Fn(&mut ConnectionConfig)) -> String {
+    let mut cfg = ConnectionConfig::from_url("t", url).unwrap();
+    tweak(&mut cfg);
+    match drivers::open(&cfg) {
+        Ok(_) => panic!("不该连上：{url}"),
+        Err(e) => e,
+    }
+}
+
+#[test]
+#[ignore]
+fn live_postgres_connect_hints() {
+    let url = std::env::var("DBBOY_TEST_PG_URL").expect("缺少 DBBOY_TEST_PG_URL");
+    // 端口没人监听
+    let refused = connect_err(&url.replacen(":55432", ":55999", 1), |_| {});
+    eprintln!("PG refused = {refused:?}");
+    assert_eq!(sqlkit::hint::connect_hint(&refused), Some("hint.refused"), "{refused}");
+    // 对没开 SSL 的服务器要求 SSL
+    let nossl = connect_err(&url, |c| c.ssl_mode = "require".into());
+    eprintln!("PG require-ssl = {nossl:?}");
+    assert_eq!(sqlkit::hint::connect_hint(&nossl), Some("hint.ssl_unsupported"), "{nossl}");
+    // 安全回归：服务器没开 SSL 时，require / verify-ca / verify-full 必须连不上，不能悄悄退回明文
+    for mode in ["require", "verify-ca", "verify-full"] {
+        let e = connect_err(&url, |c| c.ssl_mode = mode.into());
+        assert_eq!(sqlkit::hint::connect_hint(&e), Some("hint.ssl_unsupported"), "[{mode}] {e}");
+    }
+    // 对照：prefer（允许退回明文）和 disable 在同一台服务器上必须连得上
+    for mode in ["prefer", "disable", "allow"] {
+        let mut cfg = ConnectionConfig::from_url("t", &url).unwrap();
+        cfg.ssl_mode = mode.into();
+        let mut d = drivers::open(&cfg).unwrap_or_else(|e| panic!("[{mode}] 应能连上没开 SSL 的服务器：{e}"));
+        assert_eq!(q(&mut d, "select 1").unwrap().1[0][0], "1");
+    }
+    // 密码错：报错本身就清楚，不该乱给提示
+    let badpw = connect_err(&url.replace(":pw@", ":wrong@"), |_| {});
+    eprintln!("PG bad password = {badpw:?}");
+    assert_eq!(sqlkit::hint::connect_hint(&badpw), None, "{badpw}");
+}
+
+#[test]
+#[ignore]
+fn live_mysql_connect_hints() {
+    let url = std::env::var("DBBOY_TEST_MYSQL_URL").expect("缺少 DBBOY_TEST_MYSQL_URL");
+    let refused = connect_err(&url.replacen(":53306", ":53999", 1), |_| {});
+    eprintln!("MySQL refused = {refused:?}");
+    assert_eq!(sqlkit::hint::connect_hint(&refused), Some("hint.refused"), "{refused}");
+    let badpw = connect_err(&url.replace(":pw@", ":wrong@"), |_| {});
+    eprintln!("MySQL bad password = {badpw:?}");
+    assert_eq!(sqlkit::hint::connect_hint(&badpw), None, "{badpw}");
+}

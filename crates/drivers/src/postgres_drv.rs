@@ -67,9 +67,15 @@ impl PostgresDriver {
         cfg.connect_timeout(std::time::Duration::from_secs(10)).application_name("db_boy");
         let mut last_err = String::new();
         for attempt in pol.attempts() {
+            // 必须明确告诉驱动这一次是「必须 TLS」还是「必须明文」：驱动默认是 Prefer，服务器不支持 TLS 时会悄悄退回明文，
+            // 于是 require / verify-ca / verify-full 在服务器没开 SSL（或 SSL 握手被中间人拦掉）时会静默以明文连接，用户却以为加密了
             let r = match attempt {
-                Attempt::Plain => cfg.connect(NoTls).map(|cl| (cl, None)),
+                Attempt::Plain => {
+                    cfg.ssl_mode(postgres::config::SslMode::Disable);
+                    cfg.connect(NoTls).map(|cl| (cl, None))
+                }
                 Attempt::Tls => {
+                    cfg.ssl_mode(postgres::config::SslMode::Require);
                     let conn = make_connector(c, &pol)?;
                     cfg.connect(conn.clone()).map(|cl| (cl, Some(conn)))
                 }
@@ -341,6 +347,7 @@ mod tests {
             Err(e) => e,
         };
         eprintln!("CONNECT_ERR = {e:?}");
+        assert_eq!(sqlkit::hint::connect_hint(&e), Some("hint.dns"), "真实的解析失败报错应能给出提示：{e}");
         assert!(e.contains("no-such-host") || e.to_lowercase().contains("lookup") || e.to_lowercase().contains("resolve") || e.to_lowercase().contains("not known") || e.to_lowercase().contains("nodename"), "连接失败的报错里没有任何具体原因：{e}");
     }
 
