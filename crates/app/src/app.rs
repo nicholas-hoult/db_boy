@@ -759,7 +759,9 @@ impl Shell {
         let expanded = self.expanded.contains(&c.id) && matches!(sess, Some(ConnState::Ready));
         let name_hit = filter.is_empty() || c.name.to_lowercase().contains(filter);
         let mut sub = vec![];
-        if expanded {
+        // 搜索时：已经连上的连接，即使折叠着也往下找已加载的层级（否则折叠的连接里有命中的表也搜不到）
+        let ready = matches!(sess, Some(ConnState::Ready));
+        if expanded || (!filter.is_empty() && ready) {
             self.push_children(c, &[], base + 1, filter, &mut sub);
         }
         if !name_hit && sub.is_empty() && !filter.is_empty() {
@@ -774,7 +776,7 @@ impl Shell {
             conn: c.id.clone(),
             path: vec![],
             expandable: true,
-            expanded,
+            expanded: expanded || (!filter.is_empty() && !sub.is_empty()),
             is_conn: true,
             color: c.color,
             state: sess,
@@ -824,11 +826,13 @@ impl Shell {
             let expanded = n.expandable && self.expanded.contains(&key);
             let hit = filter.is_empty() || n.name.to_lowercase().contains(filter);
             let mut sub = vec![];
-            if expanded {
+            // 搜索时折叠的容器也往下找（只找已经加载过的层级：没展开过的 schema 还没取过表列表，push_children 会直接返回）
+            if expanded || (!filter.is_empty() && n.expandable) {
                 self.push_children(c, &p, depth + 1, filter, &mut sub);
             }
-            // 过滤：叶子（表/视图/列）按名字，容器保留有命中子孙的
-            if !filter.is_empty() && !hit && sub.is_empty() && !matches!(n.kind, SchemaKind::Database | SchemaKind::Schema) {
+            // 过滤：自己的名字命中、或有命中的子孙才保留；没有任何命中的 schema / 库容器也要隐藏，
+            // 否则搜 orders 时每个连接下都留着一个空的 main / temp，整条连接也就无法被「没有命中」过滤掉
+            if !filter.is_empty() && !hit && sub.is_empty() {
                 continue;
             }
             let icon = match n.kind {
@@ -848,7 +852,7 @@ impl Shell {
                 conn: c.id.clone(),
                 path: p,
                 expandable: n.expandable,
-                expanded,
+                expanded: expanded || (!filter.is_empty() && !sub.is_empty()),
                 is_conn: false,
                 color: 0,
                 state: None,

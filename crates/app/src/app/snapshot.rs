@@ -817,6 +817,26 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
             s.modal = Modal::None;
             cx.notify();
         });
+        // 侧栏搜索：连接折叠着时，也应搜到它里面（已加载过的）表
+        let _ = shell.update(cx, |s, cx| {
+            s.search_cache = String::new();
+            let all = s.rows().len();
+            s.expanded.remove("demo");
+            let collapsed_rows = s.rows().iter().filter(|r| !r.is_conn || r.conn == "demo").count();
+            let labels = |s: &Shell| s.rows().iter().filter(|r| r.conn == "demo").map(|r| r.label.clone()).collect::<Vec<_>>();
+            let before = labels(s);
+            s.search_cache = "orders".into();
+            let after = labels(s);
+            eprintln!("SIDEBAR all={all} collapsed_demo_rows={collapsed_rows} 折叠时无搜索={before:?} 搜 orders={after:?}");
+            cx.notify();
+        });
+        wait(500, cx).await;
+        shot("51-sidebar-search", cx);
+        let _ = shell.update(cx, |s, cx| {
+            s.search_cache = String::new();
+            s.expanded.insert("demo".to_string());
+            cx.notify();
+        });
         // 浅色主题下新弹窗的对比度：错误详情、列弹窗（该结果不是单表，批量设置图标应置灰）
         let _ = cx.update_window(window, |_, w, cx| shell.update(cx, |s, cx| s.set_dark(false, w, cx)));
         wait(500, cx).await;
