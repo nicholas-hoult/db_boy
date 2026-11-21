@@ -16,7 +16,10 @@ pub fn connect_hint(err: &str) -> Option<&'static str> {
         Some("hint.ssh_hostkey")
     } else if has(&["certificate verify failed", "self signed certificate", "self-signed certificate", "unable to get local issuer", "certificate has expired", "invalid certificate"]) {
         Some("hint.ssl_verify")
-    } else if has(&["does not support tls", "does not support ssl", "ssl is not enabled", "server does not support secure connection", "ssl off"]) {
+    } else if has(&["insecure transport are prohibited", "require_secure_transport", "ssl connection is required", "ssl/tls required", "ssl required", "tls required"]) {
+        // 服务器强制加密（云上的 MySQL / PG 常见）：客户端用了明文
+        Some("hint.ssl_required")
+    } else if has(&["does not support tls", "does not support ssl", "ssl is not enabled", "server does not support secure connection", "requires secure connection but server", "does not have this capability", "ssl off"]) {
         Some("hint.ssl_unsupported")
     } else if has(&["no pg_hba.conf entry"]) {
         Some("hint.pg_hba")
@@ -59,6 +62,15 @@ mod tests {
         assert_eq!(k("self signed certificate in certificate chain"), Some("hint.ssl_verify"));
         assert_eq!(k("server does not support TLS"), Some("hint.ssl_unsupported"));
         assert_eq!(k("SSL is not enabled on the server"), Some("hint.ssl_unsupported"));
+    }
+
+    #[test]
+    fn real_mysql_tls_messages() {
+        // 真实 mysql crate：服务器没有 TLS 而客户端要求加密
+        assert_eq!(k("Client requires secure connection but server does not have this capability"), Some("hint.ssl_unsupported"));
+        // 真实 MySQL 8：服务器强制加密而客户端用了明文
+        assert_eq!(k("MySqlError { ERROR 3159 (HY000): Connections using insecure transport are prohibited while --require_secure_transport=ON. }"), Some("hint.ssl_required"));
+        assert_eq!(k("FATAL: SSL connection is required"), Some("hint.ssl_required"));
     }
 
     #[test]
