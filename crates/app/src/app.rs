@@ -1564,7 +1564,7 @@ impl Shell {
             sc.key_path = Some(v(&f.ssh_key)).filter(|k| !k.is_empty());
             c.ssh = Some(sc);
         }
-        if f.engine == Engine::Postgres {
+        if matches!(f.engine, Engine::Postgres | Engine::Mysql) {
             c.ssl_mode = f.ssl_mode.to_string();
             c.ssl_root_cert = if sqlkit::sslmode::uses_root_cert(f.ssl_mode) { v(&f.ssl_root_cert).trim().to_string() } else { String::new() };
         }
@@ -3521,7 +3521,7 @@ impl Shell {
                                 }))
                         }))),
                     )
-                    .when(engine == Engine::Postgres, |d| {
+                    .when(matches!(engine, Engine::Postgres | Engine::Mysql), |d| {
                         d.child(
                             v_flex()
                                 .gap_2()

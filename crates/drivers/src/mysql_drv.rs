@@ -24,11 +24,40 @@ fn opts_of(c: &ConnectionConfig) -> OptsBuilder {
         .tcp_connect_timeout(Some(std::time::Duration::from_secs(10)))
 }
 
+/// TLS 选项：不校验的模式（prefer / require）加密但不验证证书（与 libpq / libmysqlclient 一致）；
+/// verify-ca 校验证书链，verify-full 再校验主机名；给了根证书就信任它。
+fn ssl_opts_of(c: &ConnectionConfig, pol: &sqlkit::sslmode::TlsPolicy) -> mysql::SslOpts {
+    let mut o = mysql::SslOpts::default();
+    if !pol.verify_chain {
+        o = o.with_danger_accept_invalid_certs(true).with_danger_skip_domain_validation(true);
+    } else if !pol.verify_host {
+        o = o.with_danger_skip_domain_validation(true);
+    }
+    let root = c.ssl_root_cert.trim();
+    if !root.is_empty() {
+        o = o.with_root_cert_path(Some(std::path::PathBuf::from(root)));
+    }
+    o
+}
+
 impl MysqlDriver {
+    /// 按 `c.ssl_mode`（空 = prefer）决定是否加密、是否校验证书，见 `sqlkit::sslmode`；逻辑与 PostgreSQL 驱动一致。
     pub fn connect(c: &ConnectionConfig) -> Result<Self, String> {
-        let opts = opts_of(c);
-        let conn = Conn::new(opts.clone()).map_err(|e| e.to_string())?;
-        Ok(Self { conn, opts })
+        use sqlkit::sslmode::{policy, Attempt};
+        let pol = policy(&c.ssl_mode, !c.ssl_root_cert.trim().is_empty())?;
+        let mut last_err = String::new();
+        for attempt in pol.attempts() {
+            // 明确指定：没有 ssl_opts 就是明文，有就必须 TLS（服务器不支持会报错，不会悄悄退回明文）
+            let opts = match attempt {
+                Attempt::Plain => opts_of(c).ssl_opts(None::<mysql::SslOpts>),
+                Attempt::Tls => opts_of(c).ssl_opts(Some(ssl_opts_of(c, &pol))),
+            };
+            match Conn::new(opts.clone()) {
+                Ok(conn) => return Ok(Self { conn, opts }),
+                Err(e) => last_err = crate::error_chain(&e),
+            }
+        }
+        Err(last_err)
     }
 }
 
