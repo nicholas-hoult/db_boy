@@ -12,6 +12,7 @@ use gpui_kit::component::{
     *,
 };
 use gpui_kit::assets::IconName;
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::{prelude::FluentBuilder, *};
 use i18n::{Lang, tr, trf};
 use core_db::export::Format;
@@ -928,6 +929,33 @@ impl Shell {
         cx.notify();
     }
 
+    /// 标签页右键菜单：关闭 / 关闭其他 / 关闭右侧。下标计算在 sqlkit::tabs（纯函数，已单测）。
+    fn close_tabs(&mut self, mode: sqlkit::tabs::CloseMode, target: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((keep, pos)) = sqlkit::tabs::close_plan(self.tabs.len(), target, self.active, mode) else { return };
+        for ix in (0..self.tabs.len()).filter(|i| !keep.contains(i)) {
+            self.stop(ix); // 正在跑的查询先取消
+        }
+        let old = std::mem::take(&mut self.tabs);
+        self.tabs = old.into_iter().enumerate().filter(|(i, _)| keep.contains(i)).map(|(_, t)| t).collect();
+        // 这些状态里存的是标签下标，关闭后会指错标签
+        self.edit = None;
+        self.pending_filter_clear = None;
+        self.refilter_after_clear = None;
+        self.update_origin = None;
+        if self.tabs.is_empty() {
+            self.new_tab(None, "", window, cx);
+        }
+        self.active = pos.min(self.tabs.len() - 1);
+        cx.notify();
+    }
+
+    /// 复制标签：同一个连接、同样的 SQL，新开在最后并选中
+    fn duplicate_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.get(ix) else { return };
+        let (conn, sql) = (t.conn.clone(), t.editor.read(cx).value().to_string());
+        self.new_tab(conn, &sql, window, cx);
+    }
+
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
@@ -1789,7 +1817,25 @@ impl Shell {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.active = i;
                                 cx.notify();
-                            })),
+                            }))
+                            .context_menu({
+                                let this = cx.entity().downgrade();
+                                let (l_close, l_others, l_right, l_dup) = (self.t("tab.close"), self.t("tab.close_others"), self.t("tab.close_right"), self.t("tab.duplicate"));
+                                move |menu, _, _| {
+                                    use sqlkit::tabs::CloseMode;
+                                    let item = |label: &'static str, f: fn(&mut Shell, usize, &mut Window, &mut Context<Shell>)| {
+                                        let this = this.clone();
+                                        PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                            let _ = this.update(cx, |s, cx| f(s, i, window, cx));
+                                        })
+                                    };
+                                    menu.item(item(l_close, |s, i, w, cx| s.close_tabs(CloseMode::This, i, w, cx)))
+                                        .item(item(l_others, |s, i, w, cx| s.close_tabs(CloseMode::Others, i, w, cx)))
+                                        .item(item(l_right, |s, i, w, cx| s.close_tabs(CloseMode::Right, i, w, cx)))
+                                        .separator()
+                                        .item(item(l_dup, |s, i, w, cx| s.duplicate_tab(i, w, cx)))
+                                }
+                            }),
                     )
                     // 相邻两个未选中的标签之间的细分隔线
                     .child(div().w(px(1.)).h(px(14.)).mb(px(10.)).bg(if active || i + 1 == self.active { gpui_kit::transparent_black() } else { theme.border }))

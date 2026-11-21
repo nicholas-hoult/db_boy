@@ -27,6 +27,7 @@ pub mod plan;
 pub mod params;
 pub mod split;
 pub mod sslmode;
+pub mod tabs;
 pub mod target;
 pub mod url;
 
