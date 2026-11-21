@@ -31,6 +31,7 @@ mod proc;
 mod tools;
 mod valuefilter;
 mod diag;
+mod history;
 mod bulkedit;
 #[cfg(feature = "snapshot")]
 mod snapshot;
@@ -228,7 +229,7 @@ enum Modal {
     ImportCsv(Box<CsvImport>),
     Conn(Box<ConnForm>),
     Palette(Entity<InputState>),
-    History(Vec<HistoryItem>),
+    History(Box<history::HistState>),
     Settings,
     Confirm { tab: usize, sql: String, all: bool },
     /// 行内编辑生成的 UPDATE，确认后才执行
@@ -1856,10 +1857,7 @@ impl Shell {
                 this.detail_open = !this.detail_open;
                 cx.notify();
             })))
-            .child(Button::new("history").ghost().small().icon(IconName::RotateCcwClock).tooltip(self.t("history.title")).on_click(cx.listener(|this, _, _, cx| {
-                this.modal = Modal::History(this.store.history("", 200).unwrap_or_default());
-                cx.notify();
-            })))
+            .child(Button::new("history").ghost().small().icon(IconName::RotateCcwClock).tooltip(self.t("history.title")).on_click(cx.listener(|this, _, w, cx| this.open_history(w, cx))))
             .child(Button::new("palette").ghost().small().icon(IconName::Command).tooltip("Cmd+K").on_click(cx.listener(|this, _, w, cx| this.open_palette(w, cx))))
             .child(Button::new("settings").ghost().small().icon(IconName::Settings).tooltip(self.t("settings.title")).on_click(cx.listener(|this, _, _, cx| {
                 this.modal = Modal::Settings;
@@ -3557,28 +3555,7 @@ impl Shell {
                     .child(div().h(px(30.)).px_3().flex().items_center().border_t_1().border_color(theme.border).text_xs().text_color(theme.muted_foreground).child(self.t("palette.hint")));
                 Some(self.overlay(cx, 620., body).into_any_element())
             }
-            Modal::History(items) => {
-                let items = items.clone();
-                let empty = items.is_empty();
-                let body = v_flex()
-                    .child(div().p_4().pb_2().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.t("history.title")))
-                    .child(v_flex().p_2().max_h(px(500.)).id("hist-list").overflow_y_scroll().children(items.into_iter().enumerate().map(|(i, h)| {
-                        let sql = h.sql.clone();
-                        v_flex()
-                            .id(("hist", i))
-                            .px_3()
-                            .py_2()
-                            .gap_0p5()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.accent))
-                            .child(div().font_family(theme.mono_font_family.clone()).text_sm().truncate().child(h.sql.lines().next().unwrap_or("").to_string()))
-                            .child(div().text_xs().text_color(if h.ok { theme.muted_foreground } else { theme.danger }).child(format!("{} ms · {} rows", h.elapsed_ms, h.rows)))
-                            .on_click(cx.listener(move |this, _, w, cx| this.run_pitem(PItem::History(sql.clone()), w, cx)))
-                    })))
-                    .when(empty, |d| d.child(div().p_6().text_center().text_sm().text_color(theme.muted_foreground).child(self.t("history.empty"))));
-                Some(self.overlay(cx, 640., body).into_any_element())
-            }
+            Modal::History(_) => self.render_history(window, cx),
             Modal::Settings => {
                 let langs = Lang::ALL;
                 let body = v_flex()

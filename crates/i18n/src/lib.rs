@@ -78,6 +78,19 @@ pub fn fmt_count(lang: Lang, n: u64) -> String {
     out
 }
 
+/// 「多久以前」：只用时间差，不依赖时区（std 里没有本地时区）。
+/// 不到 1 分钟「刚刚」；不到 1 小时按分钟；不到 1 天按小时；不到 60 天按天；再久按月（30 天一个月）。
+pub fn fmt_ago(lang: Lang, secs: u64) -> String {
+    let (key, n): (&'static str, u64) = match secs {
+        0..=59 => return tr(lang, "ago.now").to_string(),
+        60..=3599 => ("ago.min", secs / 60),
+        3600..=86_399 => ("ago.hour", secs / 3600),
+        86_400..=5_183_999 => ("ago.day", secs / 86_400),
+        _ => ("ago.month", secs / 2_592_000),
+    };
+    trf(lang, key, &[&n.to_string()])
+}
+
 /// 已经过的时间，紧凑且与语言无关：不到 1 分钟 `8s`，不到 1 小时 `1:05`，再长 `1:02:03`。
 pub fn fmt_elapsed(secs: u64) -> String {
     match secs {
@@ -244,5 +257,28 @@ mod tests {
         assert_eq!(fmt_elapsed(3599), "59:59");
         assert_eq!(fmt_elapsed(3600), "1:00:00");
         assert_eq!(fmt_elapsed(3723), "1:02:03");
+    }
+
+    #[test]
+    fn ago_picks_the_largest_sensible_unit() {
+        let en = |s| fmt_ago(Lang::En, s);
+        assert_eq!(en(0), "just now");
+        assert_eq!(en(59), "just now");
+        assert_eq!(en(60), "1 min ago");
+        assert_eq!(en(3599), "59 min ago");
+        assert_eq!(en(3600), "1 h ago");
+        assert_eq!(en(86_399), "23 h ago");
+        assert_eq!(en(86_400), "1 d ago");
+        assert_eq!(en(86_400 * 59), "59 d ago");
+        assert_eq!(en(86_400 * 60), "2 mo ago");
+        assert_eq!(en(86_400 * 400), "13 mo ago");
+    }
+
+    #[test]
+    fn ago_is_translated() {
+        assert_eq!(fmt_ago(Lang::ZhCn, 120), "2 分钟前");
+        assert_eq!(fmt_ago(Lang::ZhCn, 10), "刚刚");
+        assert_eq!(fmt_ago(Lang::Ja, 7200), "2 時間前");
+        assert_eq!(fmt_ago(Lang::Es, 86_400 * 3), "hace 3 d");
     }
 }

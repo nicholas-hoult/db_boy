@@ -788,6 +788,35 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
         wait(5000, cx).await;
         let _ = shell.update(cx, |s, _| eprintln!("CONNFAIL toast={:?} ok={}", s.toast.as_ref().map(|t| s.loc(t)), s.toast_ok));
         shot("49-connect-failed", cx);
+        // 历史面板：可搜索，每条带「多久以前 · 连接名 · 耗时 · 行数」
+        let _ = cx.update_window(window, |_, w, cx| shell.update(cx, |s, cx| s.open_history(w, cx)));
+        wait(500, cx).await;
+        let _ = shell.update(cx, |s, _| {
+            if let Modal::History(h) = &s.modal {
+                eprintln!("HIST_ALL {}", h.items.len());
+            }
+        });
+        shot("50-history", cx);
+        let _ = cx.update_window(window, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                if let Modal::History(h) = &s.modal {
+                    h.search.update(cx, |i, cx| i.set_value("people", w, cx));
+                }
+                // set_value 是程序化写入、不触发变更事件；真实键盘输入会触发，这里直接调同一个重新查询的函数
+                s.reload_history(cx);
+            })
+        });
+        wait(500, cx).await;
+        let _ = shell.update(cx, |s, _| {
+            if let Modal::History(h) = &s.modal {
+                eprintln!("HIST_SEARCH people -> {} {:?}", h.items.len(), h.items.iter().map(|i| i.sql.lines().next().unwrap_or("").to_string()).collect::<Vec<_>>());
+            }
+        });
+        shot("50b-history-search", cx);
+        let _ = shell.update(cx, |s, cx| {
+            s.modal = Modal::None;
+            cx.notify();
+        });
         // 浅色主题下新弹窗的对比度：错误详情、列弹窗（该结果不是单表，批量设置图标应置灰）
         let _ = cx.update_window(window, |_, w, cx| shell.update(cx, |s, cx| s.set_dark(false, w, cx)));
         wait(500, cx).await;
