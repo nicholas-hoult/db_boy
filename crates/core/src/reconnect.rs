@@ -21,6 +21,9 @@ pub fn is_connection_lost(err: &str) -> bool {
         "error communicating with the server",
         "unexpected eof",
         "early eof",
+        // mysql crate：连接被服务器杀掉 / 对端关闭时的真实报错（联调抓到的，原来认不出来）
+        "server disconnected",
+        "failed to fill whole buffer",
         "end of file",
         "not connected",
         "closed connection",
@@ -51,6 +54,9 @@ mod tests {
             "terminating connection due to administrator command",
             "unexpected EOF while reading",
             "Connection reset by peer (os error 54)",
+            // 真实 MySQL 8.4：KILL 掉连接之后的报错
+            "IoError { server disconnected }",
+            "IoError { failed to fill whole buffer }",
         ] {
             assert!(is_connection_lost(m), "{m}");
         }

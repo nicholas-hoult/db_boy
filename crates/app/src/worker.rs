@@ -139,6 +139,7 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
             }
             Cmd::Batch { tab, statements } => {
                 let mut done = 0usize;
+                let mut lost = false;
                 let mut result = Ok(0);
                 // 一批放进一个事务：快（只 fsync 一次），且中途失败整批回滚，不留半截数据
                 let tx = !statements.is_empty() && matches!(cfg.engine, core_db::Engine::Sqlite | core_db::Engine::DuckDb | core_db::Engine::Postgres | core_db::Engine::Mysql);
@@ -149,6 +150,7 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
                     match driver.execute(sql, &mut |_| true) {
                         Ok(_) => done += 1,
                         Err(e) => {
+                            lost = core_db::reconnect::is_connection_lost(&e);
                             result = Err(sqlkit::errcode::coded(format!("{e}（本批已成功 {done} 条，已回滚）"), "err.batch_rolled_back", &[&e, &done.to_string()]));
                             break;
                         }
@@ -160,6 +162,12 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
                 if result.is_ok() {
                     result = Ok(done);
                 }
+                // 断线导致的失败：把连接修好，用户再点一次导入 / 传输就能用，不用手动断开重连
+                if lost {
+                    if let Some(d) = reconnect(&cfg, &events) {
+                        driver = d;
+                    }
+                }
                 let _ = events.send(Event::BatchDone { tab, result });
             }
             Cmd::Script { tab, statements } => {
@@ -167,11 +175,12 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
                 if atomic {
                     let _ = driver.execute("BEGIN", &mut |_| true);
                 }
-                let (mut done, mut failed) = (0usize, None);
+                let (mut done, mut failed, mut lost) = (0usize, None, false);
                 for sql in &statements {
                     match driver.execute(sql, &mut |_| true) {
                         Ok(_) => done += 1,
                         Err(e) => {
+                            lost = core_db::reconnect::is_connection_lost(&e);
                             failed = Some(script_error(atomic, done, statements.len(), &e));
                             break;
                         }
@@ -179,6 +188,11 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
                 }
                 if atomic {
                     let _ = driver.execute(if failed.is_none() { "COMMIT" } else { "ROLLBACK" }, &mut |_| true);
+                }
+                if lost {
+                    if let Some(d) = reconnect(&cfg, &events) {
+                        driver = d;
+                    }
                 }
                 let _ = events.send(Event::BatchDone { tab, result: failed.map_or(Ok(done), Err) });
             }
@@ -202,15 +216,16 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
                     })
                 };
                 let mut result = run_once(&mut driver, &mut sent, &mut truncated);
-                // 断线：只对读语句、且还没有返回过任何行时，重连并重试一次（写语句重试可能造成重复数据）
+                // 断线：一律先把连接修好（否则这条连接会一直是死的，用户重试同一条写语句会反复失败）；
+                // 只有读语句、且还没有返回过任何行时才自动重试一次，写语句重试可能造成重复数据，交给用户确认
                 if let Err(e) = &result {
-                    let kind = if cfg.engine == core_db::Engine::Redis { core_db::redis_cmd::redis_kind(&sql) } else { sqlkit::classify::classify(&sql) };
-                    if core_db::reconnect::is_connection_lost(e) && core_db::reconnect::safe_to_retry(kind) && sent == 0 {
-                        if let Ok(mut d) = drivers::open(&cfg) {
-                            let _ = events.send(Event::Connected { conn: cfg.id.clone(), cancel: d.cancel_handle() });
-                            let _ = events.send(Event::Reconnected);
-                            result = run_once(&mut d, &mut sent, &mut truncated);
+                    if core_db::reconnect::is_connection_lost(e) {
+                        let kind = if cfg.engine == core_db::Engine::Redis { core_db::redis_cmd::redis_kind(&sql) } else { sqlkit::classify::classify(&sql) };
+                        let retry = core_db::reconnect::safe_to_retry(kind) && sent == 0;
+                        let e = e.clone();
+                        if let Some(d) = reconnect(&cfg, &events) {
                             driver = d;
+                            result = if retry { run_once(&mut driver, &mut sent, &mut truncated) } else { Err(sqlkit::errcode::coded(format!("{e}（连接已断开，已自动重新连接；这条语句没有自动重试，请确认后重新执行）"), "err.conn_lost_healed", &[&e])) };
                         }
                     }
                 }
@@ -218,6 +233,15 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
             }
         }
     }
+}
+
+/// 连接断了就重新建立，让后面的命令能用。成功返回新驱动，并通知界面「已重新连接」。
+/// 这里只负责修复连接；刚才那条命令要不要重试由调用方按读 / 写决定（写语句自动重试可能造成重复数据）。
+fn reconnect(cfg: &ConnectionConfig, events: &Sender<Event>) -> Option<Box<dyn Driver>> {
+    let d = drivers::open(cfg).ok()?;
+    let _ = events.send(Event::Connected { conn: cfg.id.clone(), cancel: d.cancel_handle() });
+    let _ = events.send(Event::Reconnected);
+    Some(d)
 }
 
 /// 结构变更能不能整体回滚：PostgreSQL / SQLite / DuckDB 的 DDL 在事务里；MySQL 的 DDL 会隐式提交，回滚不了。
@@ -247,6 +271,101 @@ mod tests {
         assert!(script_atomic(Engine::DuckDb));
         assert!(!script_atomic(Engine::Mysql));
         assert!(!script_atomic(Engine::ClickHouse));
+    }
+
+    // ---------- 真实数据库：断线后的重连与重试（默认忽略，需要 DBBOY_TEST_PG_URL / DBBOY_TEST_MYSQL_URL） ----------
+
+    /// 发一条语句给工作线程，等它的 Done，顺便记下期间有没有收到 Reconnected
+    fn run_on(w: &Worker, rx: &Receiver<Event>, sql: &str) -> (Result<ExecSummary, String>, bool) {
+        const TAB: u64 = 7;
+        let _ = w.tx.send(Cmd::Execute { tab: TAB, sql: sql.to_string(), limit: 100 });
+        let mut reconnected = false;
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(Event::Reconnected) => reconnected = true,
+                Ok(Event::Done { tab: TAB, result, .. }) => return (result, reconnected),
+                _ => {}
+            }
+            assert!(Instant::now() < deadline, "等不到 Done：{sql}");
+        }
+    }
+
+    /// 为什么测：断线后重连只在「读语句」上做过；写语句遇到断线连接不修，用户重试同一条写语句会一直失败。
+    /// 期望：读语句——自动重连并重试，成功；写语句——连接修好、报错里说明没有自动重试；再发一次写语句——成功。
+    fn lost_flow(url_var: &str, kill_others: impl Fn(&mut Box<dyn Driver>), label: &str) {
+        let url = std::env::var(url_var).unwrap_or_else(|_| panic!("缺少 {url_var}"));
+        let cfg = ConnectionConfig::from_url("t", &url).unwrap();
+        let (tx, rx) = channel::<Event>();
+        let w = spawn(cfg.clone(), tx);
+        // 等连上
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+                Ok(Event::Connected { .. }) => break,
+                Ok(Event::ConnectFailed { error, .. }) => panic!("[{label}] 连接失败：{error}"),
+                _ => {}
+            }
+        }
+        let mut admin = drivers::open(&cfg).unwrap();
+        let mut kill = || {
+            kill_others(&mut admin);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        };
+        let (r, _) = run_on(&w, &rx, "create table if not exists lf_lost(id int primary key, note text)");
+        r.unwrap_or_else(|e| panic!("[{label}] 建表失败：{e}"));
+        // 1. 读语句：杀掉连接后，应自动重连并重试成功
+        kill();
+        let (r, reconnected) = run_on(&w, &rx, "select 1");
+        assert!(r.is_ok(), "[{label}] 断线后的读语句应自动重试成功：{r:?}");
+        assert!(reconnected, "[{label}] 应收到 Reconnected");
+        // 2. 写语句：杀掉连接后，连接要被修好，但这条不自动重试，报错里要说明
+        kill();
+        let (r, reconnected) = run_on(&w, &rx, "update lf_lost set note = 'x' where id = -1");
+        let err = r.expect_err(&format!("[{label}] 断线后的写语句不该被悄悄重试"));
+        assert!(reconnected, "[{label}] 写语句断线后也应把连接修好（收到 Reconnected）");
+        assert!(sqlkit::errcode::plain(&err).contains("没有自动重试"), "[{label}] 报错里应说明没有自动重试：{err}");
+        assert!(err.contains("err.conn_lost_healed"), "[{label}] 应是带翻译键的错误：{err:?}");
+        // 3. 同一条写语句再发一次：连接已经修好，应成功（原来会一直失败）
+        let (r, _) = run_on(&w, &rx, "update lf_lost set note = 'x' where id = -1");
+        assert!(r.is_ok(), "[{label}] 连接修好后再执行写语句应成功：{r:?}");
+        let _ = run_on(&w, &rx, "drop table if exists lf_lost");
+        let _ = w.tx.send(Cmd::Close);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_postgres_write_after_connection_lost() {
+        lost_flow(
+            "DBBOY_TEST_PG_URL",
+            |admin| {
+                admin.execute("select count(pg_terminate_backend(pid)) from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid()", &mut |_| true).unwrap();
+            },
+            "pg",
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn live_mysql_write_after_connection_lost() {
+        // MySQL 一条语句只能 KILL 一个连接：先查出除自己以外的连接，再逐个杀
+        lost_flow(
+            "DBBOY_TEST_MYSQL_URL",
+            |admin| {
+                let mut ids: Vec<String> = vec![];
+                admin
+                    .execute("select id from information_schema.processlist where id <> connection_id()", &mut |e| {
+                        if let ExecEvent::Rows(rows) = e {
+                            ids.extend(rows.iter().map(|r| r[0].display()));
+                        }
+                        true
+                    })
+                    .unwrap();
+                for id in ids {
+                    let _ = admin.execute(&format!("kill {id}"), &mut |_| true);
+                }
+            },
+            "mysql",
+        );
     }
 
     #[test]

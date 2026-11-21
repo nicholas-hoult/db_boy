@@ -783,6 +783,11 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut
             cx.notify();
         });
         wait(1500, cx).await;
+        // 连接失败应告诉用户原因（原来只有侧栏一个红点）：去连那个不可达的生产库
+        let _ = shell.update(cx, |s, cx| s.connect("prod", cx));
+        wait(5000, cx).await;
+        let _ = shell.update(cx, |s, _| eprintln!("CONNFAIL toast={:?} ok={}", s.toast.as_ref().map(|t| s.loc(t)), s.toast_ok));
+        shot("49-connect-failed", cx);
         // 浅色主题下新弹窗的对比度：错误详情、列弹窗（该结果不是单表，批量设置图标应置灰）
         let _ = cx.update_window(window, |_, w, cx| shell.update(cx, |s, cx| s.set_dark(false, w, cx)));
         wait(500, cx).await;

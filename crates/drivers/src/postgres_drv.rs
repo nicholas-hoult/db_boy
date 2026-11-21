@@ -35,7 +35,7 @@ fn make_connector(c: &ConnectionConfig, pol: &sqlkit::sslmode::TlsPolicy) -> Res
             b.disable_built_in_roots(true);
         }
     }
-    let tls = b.build().map_err(|e| e.to_string())?;
+    let tls = b.build().map_err(|e| crate::error_chain(&e))?;
     Ok(postgres_native_tls::MakeTlsConnector::new(tls))
 }
 
@@ -79,7 +79,7 @@ impl PostgresDriver {
                     let cancel = client.cancel_token();
                     return Ok(Self { client, cancel, tls });
                 }
-                Err(e) => last_err = e.to_string(),
+                Err(e) => last_err = crate::error_chain(&e),
             }
         }
         Err(last_err)
@@ -99,7 +99,7 @@ pub fn text_to_value(type_name: &str, raw: Option<&str>) -> Value {
 }
 
 fn pg_rows(c: &mut Client, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
-    let msgs = c.simple_query(sql).map_err(|e| e.to_string())?;
+    let msgs = c.simple_query(sql).map_err(|e| crate::error_chain(&e))?;
     Ok(msgs
         .into_iter()
         .filter_map(|m| if let SimpleQueryMessage::Row(r) = m { Some((0..r.len()).map(|i| r.get(i).map(str::to_string)).collect()) } else { None })
@@ -150,13 +150,13 @@ impl Driver for PostgresDriver {
     }
 
     fn ping(&mut self) -> Result<(), String> {
-        self.client.simple_query("select 1").map(|_| ()).map_err(|e| e.to_string())
+        self.client.simple_query("select 1").map(|_| ()).map_err(|e| crate::error_chain(&e))
     }
 
     fn schema(&mut self, path: &SchemaPath) -> Result<Vec<SchemaNode>, String> {
         let esc = |s: &str| s.replace('\'', "''");
         let rows = |c: &mut Client, sql: String| -> Result<Vec<Vec<Option<String>>>, String> {
-            let msgs = c.simple_query(&sql).map_err(|e| e.to_string())?;
+            let msgs = c.simple_query(&sql).map_err(|e| crate::error_chain(&e))?;
             Ok(msgs
                 .into_iter()
                 .filter_map(|m| if let SimpleQueryMessage::Row(r) = m { Some((0..r.len()).map(|i| r.get(i).map(str::to_string)).collect()) } else { None })
@@ -199,9 +199,9 @@ impl Driver for PostgresDriver {
 
     fn execute(&mut self, sql: &str, sink: &mut dyn FnMut(ExecEvent) -> bool) -> Result<ExecSummary, String> {
         let mut sum = ExecSummary::default();
-        let stmt = self.client.prepare(sql).map_err(|e| e.to_string())?;
+        let stmt = self.client.prepare(sql).map_err(|e| crate::error_chain(&e))?;
         if stmt.columns().is_empty() {
-            let n = self.client.execute(&stmt, &[]).map_err(|e| e.to_string())?;
+            let n = self.client.execute(&stmt, &[]).map_err(|e| crate::error_chain(&e))?;
             sum.rows_affected = Some(n);
             return Ok(sum);
         }
@@ -211,12 +211,12 @@ impl Driver for PostgresDriver {
             sum.cancelled = true;
             return Ok(sum);
         }
-        let mut tx = self.client.transaction().map_err(|e| e.to_string())?;
+        let mut tx = self.client.transaction().map_err(|e| crate::error_chain(&e))?;
         let declared = tx.batch_execute(&format!("DECLARE db_boy_cur NO SCROLL CURSOR FOR {sql}")).is_ok();
         if !declared {
             // 不能声明游标（EXPLAIN / SHOW 等）：回退一次性读取。失败的事务需要先结束。
             drop(tx);
-            let msgs = self.client.simple_query(sql).map_err(|e| e.to_string())?;
+            let msgs = self.client.simple_query(sql).map_err(|e| crate::error_chain(&e))?;
             let rows: Vec<Vec<Value>> = msgs.iter().filter_map(|m| if let SimpleQueryMessage::Row(r) = m { Some(row_values(&types, r)) } else { None }).collect();
             sum.rows_returned = rows.len() as u64;
             for chunk in rows.chunks(BATCH) {
@@ -234,7 +234,7 @@ impl Driver for PostgresDriver {
                     sum.cancelled = true;
                     break;
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(crate::error_chain(&e)),
             };
             let rows: Vec<Vec<Value>> = msgs.iter().filter_map(|m| if let SimpleQueryMessage::Row(r) = m { Some(row_values(&types, r)) } else { None }).collect();
             if rows.is_empty() {
@@ -329,6 +329,19 @@ mod tests {
         // 表达式索引里函数调用的逗号不能被切开
         assert_eq!(parse_pg_indexdef("CREATE INDEX e ON t USING btree (lower(coalesce(a, b)), c)").1, vec!["lower(coalesce(a, b))".to_string(), "c".to_string()]);
         assert_eq!(parse_pg_indexdef("garbage"), (false, vec![]));
+    }
+
+    /// 为什么测：连不上时用户只看到「error connecting to server」，域名解析失败 / 被拒绝 / 超时全分不出来。
+    /// `.invalid` 是保留的顶级域，解析必然失败，不依赖外网。
+    #[test]
+    fn connect_failure_says_why() {
+        let cfg = ConnectionConfig::from_url("t", "postgres://u:p@no-such-host.invalid:5432/x").unwrap();
+        let e = match PostgresDriver::connect(&cfg) {
+            Ok(_) => panic!("不可能连上"),
+            Err(e) => e,
+        };
+        eprintln!("CONNECT_ERR = {e:?}");
+        assert!(e.contains("no-such-host") || e.to_lowercase().contains("lookup") || e.to_lowercase().contains("resolve") || e.to_lowercase().contains("not known") || e.to_lowercase().contains("nodename"), "连接失败的报错里没有任何具体原因：{e}");
     }
 
     /// 需要真实服务器：`DBBOY_TEST_PG_URL=postgres://u:p@h/db cargo test -p drivers -- --ignored`

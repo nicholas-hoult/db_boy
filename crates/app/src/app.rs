@@ -496,6 +496,10 @@ impl Shell {
                     }
                 }
                 Event::ConnectFailed { conn, error } => {
+                    // 失败原因必须让用户看到：之前只在侧栏画一个红点，密码错了 / 主机连不上 / SSH 隧道起不来都不知道为什么
+                    let name = self.connections.iter().find(|c| c.id == conn).map(|c| c.name.clone()).unwrap_or_else(|| conn.clone());
+                    self.toast = Some(trf(self.lang, "conn.failed", &[&name, &error]));
+                    self.toast_ok = false;
                     if let Some(s) = self.sessions.get_mut(&conn) {
                         s.state = ConnState::Failed(error);
                     }

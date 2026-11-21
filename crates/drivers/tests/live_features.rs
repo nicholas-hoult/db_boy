@@ -350,3 +350,39 @@ fn live_mysql_schema_sync() {
     }
     sync_roundtrip(&mut d, Dialect::Mysql, "use sync_b", "sync_a", "sync_b", "mysql");
 }
+
+// ---------- 断线：真实服务器把连接杀掉之后，错误文字要能被 is_connection_lost 认出来 ----------
+
+/// 为什么需要：重连只在 `is_connection_lost` 认出错误文字时才触发。认不出，用户睡一觉回来每条语句都报错、只能手动断开重连；
+/// 单测里的文字是照记忆写的，必须拿真实服务器杀连接后的真实报错验证。
+fn kill_and_check(var: &str, pid_sql: &str, kill_sql: impl Fn(&str) -> String, label: &str) {
+    let mut victim = connect(var);
+    let mut admin = connect(var);
+    let id = q(&mut victim, pid_sql).unwrap().1[0][0].clone();
+    q(&mut admin, &kill_sql(&id)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    for sql in ["select 1", "update lf_kill set note = note where id = -1"] {
+        let e = q(&mut victim, sql).expect_err(&format!("[{label}] 连接被杀后执行 {sql} 应该报错"));
+        assert!(core_db::reconnect::is_connection_lost(&e), "[{label}] 真实断线报错没被认出来（{sql}）：{e}");
+    }
+    // 重新连接后能正常用
+    let mut again = connect(var);
+    assert_eq!(q(&mut again, "select 1").unwrap().1[0][0], "1");
+}
+
+#[test]
+#[ignore]
+fn live_postgres_connection_lost_is_recognised() {
+    // 断线测试用自己专用的表：别的联调测试会 drop / 重建 lf_orders，并行时会互相踩
+    let mut d = connect("DBBOY_TEST_PG_URL");
+    q(&mut d, "create table if not exists lf_kill(id int primary key, note text)").unwrap();
+    kill_and_check("DBBOY_TEST_PG_URL", "select pg_backend_pid()", |id| format!("select pg_terminate_backend({id})"), "pg");
+}
+
+#[test]
+#[ignore]
+fn live_mysql_connection_lost_is_recognised() {
+    let mut d = connect("DBBOY_TEST_MYSQL_URL");
+    q(&mut d, "create table if not exists lf_kill(id int primary key, note text)").unwrap();
+    kill_and_check("DBBOY_TEST_MYSQL_URL", "select connection_id()", |id| format!("kill {id}"), "mysql");
+}
