@@ -18,7 +18,14 @@ jobs:
     name: Rust（.）
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    # duckdb（bundled）+ 调试信息会把 runner 的磁盘写满（第一轮 No space left on device）：去掉调试信息、关增量编译、清掉用不到的预装大目录
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
+      - name: 腾磁盘
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost
       - uses: actions/checkout@v4
       - name: 系统库
         run: |
