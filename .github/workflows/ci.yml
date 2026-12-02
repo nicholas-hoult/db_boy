@@ -1,0 +1,35 @@
+# 由基座 #19 的 apply_ci.py 生成（可手改）。只跑 Linux；iOS / Mac 打包不在这里（见 ci_scripts/ 与基座接入说明）。
+name: CI
+
+on:
+  push:
+    branches: [master, ci-setup]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust（.）
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: 系统库
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - name: 测试
+        working-directory: .
+        run: cargo test --locked --workspace --exclude db_boy
