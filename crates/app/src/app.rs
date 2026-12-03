@@ -956,17 +956,10 @@ impl Shell {
         self.new_tab(conn, &sql, window, cx);
     }
 
+    /// 关一个标签：和右键菜单走同一套逻辑（sqlkit::tabs::close_plan 已单测）。
+    /// 原来这里只做 `active.min(len - 1)`：关掉活动标签之前的标签时，选中会指到另一个标签。
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if ix >= self.tabs.len() {
-            return;
-        }
-        self.stop(ix);
-        self.tabs.remove(ix);
-        if self.tabs.is_empty() {
-            self.new_tab(None, "", window, cx);
-        }
-        self.active = self.active.min(self.tabs.len() - 1);
-        cx.notify();
+        self.close_tabs(sqlkit::tabs::CloseMode::This, ix, window, cx);
     }
 
     fn stop(&mut self, ix: usize) {
@@ -1611,7 +1604,7 @@ fn label_text(cx: &App) -> Hsla {
 }
 
 impl Shell {
-    fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.rows();
         let n = rows.len();
         let theme = cx.theme().clone();

@@ -88,7 +88,7 @@ fn perf(window: AnyWindowHandle, shell: Entity<Shell>, cx: &mut gpui_kit::App) {
         let load_ms = t0.elapsed().as_millis();
         let rss_loaded = rss();
         let idle_after = (0..5).map(|_| frame(cx)).sum::<f64>() / 5.0;
-        let mut at = |row: usize, cx: &mut AsyncApp| -> f64 {
+        let at = |row: usize, cx: &mut AsyncApp| -> f64 {
             let _ = shell.update(cx, |s, cx| {
                 let t = s.tabs[s.active].table.clone();
                 t.update(cx, |t, cx| t.scroll_to_row(row, cx));

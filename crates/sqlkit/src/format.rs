@@ -177,7 +177,6 @@ fn format_one(sql: &str) -> String {
         if let Some(n) = nl {
             if !out.is_empty() {
                 out.push_str(n);
-                at_line_start = true;
             }
         } else if !at_line_start && !out.is_empty() {
             let prev_t = prev.map(|p| &p.t);

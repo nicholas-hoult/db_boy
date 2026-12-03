@@ -201,7 +201,7 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
                 let mut sent: usize = 0;
                 let mut truncated = false;
                 let ev = events.clone();
-                let mut run_once = |driver: &mut Box<dyn Driver>, sent: &mut usize, truncated: &mut bool| {
+                let run_once = |driver: &mut Box<dyn Driver>, sent: &mut usize, truncated: &mut bool| {
                     driver.execute(&sql, &mut |e| match e {
                     ExecEvent::Columns(columns) => ev.send(Event::Columns { tab, columns }).is_ok(),
                     ExecEvent::Rows(mut rows) => {

@@ -53,7 +53,7 @@ pub fn parse_csv(text: &str, delim: char) -> Result<CsvTable, String> {
     let mut in_q = false;
     let mut was_quoted = false;
     let mut chars = text.chars().peekable();
-    let mut push_rec = |rec: &mut Vec<String>, field: &mut String, quoted: bool, records: &mut Vec<Vec<String>>| {
+    let push_rec = |rec: &mut Vec<String>, field: &mut String, quoted: bool, records: &mut Vec<Vec<String>>| {
         rec.push(std::mem::take(field));
         // 跳过空行（只有一个空字段且没引号）
         if !(rec.len() == 1 && rec[0].is_empty() && !quoted) {

@@ -53,7 +53,9 @@ pub fn write_xlsx<'a>(path: &Path, sheet: &str, cols: &[Column], rows: impl Iter
             .map_err(|e| e.to_string())?;
         }
     }
-    ws.autofit_to_max_width(60);
+    // 单位是像素（库文档推荐 300 左右）；原来传 60 把每一列都卡在 60 像素
+    ws.set_autofit_max_width(400);
+    ws.autofit();
     wb.save(path).map_err(|e| e.to_string())?;
     Ok(n)
 }
@@ -102,6 +104,20 @@ mod tests {
         assert!(strings.contains("=SUM(A1)"), "以 = 开头的文本是字符串，不能被当成公式执行");
         assert!(!sheet.contains("<f>"), "不能出现公式");
         assert!(read_entry(&p, "xl/workbook.xml").contains("订单"));
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// 为什么测：自动列宽的单位是像素，原来传的 60 被当成了 60 个字符，结果每一列最宽只有 60 像素（约 8 个字符），
+    /// 导出的表里稍长的文字全被截断。
+    #[test]
+    fn autofit_widths_are_not_capped_at_a_few_characters() {
+        let p = std::env::temp_dir().join(format!("dbboy-xlsx-width-{}.xlsx", std::process::id()));
+        let rows = vec![vec![Value::Int(1), Value::Text("a fairly long customer name 123".into()), Value::Null, Value::Null]];
+        write_xlsx(&p, "s", &cols(), rows.iter()).unwrap();
+        let sheet = read_entry(&p, "xl/worksheets/sheet1.xml");
+        let col = sheet.split("<col ").find(|c| c.starts_with("min=\"2\"")).expect("第二列要有列宽设置");
+        let width: f64 = col.split("width=\"").nth(1).and_then(|w| w.split('"').next()).and_then(|w| w.parse().ok()).expect("要有 width");
+        assert!(width >= 20.0, "30 个字符的文本，列宽（字符单位）至少该有 20，实际 {width}");
         let _ = std::fs::remove_file(p);
     }
 
