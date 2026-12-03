@@ -12,7 +12,7 @@ core_db = { path = "../core" }
 sqlkit = { path = "../sqlkit" }
 rusqlite = { version = "0.37", features = ["bundled", "column_decltype"] }
 postgres = "0.19"
-mysql = { version = "26", default-features = false, features = ["minimal"] }
+mysql = { version = "26", default-features = false, features = ["minimal", "native-tls"] }
 native-tls = "0.2"
 postgres-native-tls = "0.5"
 redis = "1.8.1"

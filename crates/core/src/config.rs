@@ -124,7 +124,7 @@ pub struct ConnectionConfig {
     /// SSH 隧道（可选）；旧配置里没有这个字段，反序列化为 None
     #[serde(default)]
     pub ssh: Option<crate::ssh::SshConfig>,
-    /// PostgreSQL sslmode（disable/allow/prefer/require/verify-ca/verify-full），空 = prefer
+    /// PostgreSQL / MySQL 的 sslmode（disable/allow/prefer/require/verify-ca/verify-full），空 = prefer
     #[serde(default)]
     pub ssl_mode: String,
     /// PostgreSQL 根证书（PEM 文件路径），用于 verify-ca / verify-full
@@ -176,6 +176,11 @@ impl ConnectionConfig {
             match k.as_str() {
                 "sslmode" => c.ssl_mode = v.clone(),
                 "sslrootcert" => c.ssl_root_cert = v.clone(),
+                // MySQL 的写法：?ssl-mode=VERIFY_IDENTITY&ssl-ca=/path/ca.pem
+                "ssl-mode" | "ssl_mode" if engine == Engine::Mysql => {
+                    c.ssl_mode = sqlkit::sslmode::from_mysql(v).ok_or_else(|| format!("不支持的 ssl-mode：{v}（可选 DISABLED / PREFERRED / REQUIRED / VERIFY_CA / VERIFY_IDENTITY）"))?.to_string()
+                }
+                "ssl-ca" | "sslca" if engine == Engine::Mysql => c.ssl_root_cert = v.clone(),
                 _ => {}
             }
         }
@@ -226,6 +231,16 @@ mod tests {
         assert!(Engine::DuckDb.is_file() && Engine::Sqlite.is_file() && !Engine::Redis.is_file());
         let c = ConnectionConfig::from_url("1", "duckdb:///data/a.duckdb").unwrap();
         assert_eq!((c.engine, c.database.as_str()), (Engine::DuckDb, "/data/a.duckdb"));
+    }
+
+    /// 为什么测：MySQL 的 ssl-mode 写成 VERIFY_IDENTITY 却被忽略，会按 prefer 连接，等于静默降级安全级别；写错的值要报错而不是猜。
+    #[test]
+    fn mysql_url_ssl_parameters() {
+        let c = ConnectionConfig::from_url("1", "mysql://u:p@h/db?ssl-mode=VERIFY_IDENTITY&ssl-ca=/etc/ca.pem").unwrap();
+        assert_eq!((c.ssl_mode.as_str(), c.ssl_root_cert.as_str()), ("verify-full", "/etc/ca.pem"));
+        assert_eq!(ConnectionConfig::from_url("1", "mysql://u:p@h/db?ssl-mode=REQUIRED").unwrap().ssl_mode, "require");
+        assert_eq!(ConnectionConfig::from_url("1", "mysql://u:p@h/db").unwrap().ssl_mode, "");
+        assert!(ConnectionConfig::from_url("1", "mysql://u:p@h/db?ssl-mode=VERIFY_FULL").is_err());
     }
 
     /// 为什么测：URL 里的 sslmode / sslrootcert 丢了，用户写了 verify-full 实际却按 prefer 连接，等于静默降级安全级别。

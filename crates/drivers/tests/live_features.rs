@@ -439,3 +439,72 @@ fn live_mysql_connect_hints() {
     eprintln!("MySQL bad password = {badpw:?}");
     assert_eq!(sqlkit::hint::connect_hint(&badpw), None, "{badpw}");
 }
+
+// ---------- MySQL 的 TLS：加密是真的、不会悄悄降级 ----------
+
+/// 当前会话实际用的加密套件；空串 = 明文。比「连上了」更可靠：只有它能证明传输真的被加密了。
+fn mysql_cipher(d: &mut Box<dyn Driver>) -> String {
+    q(d, "show session status like 'Ssl_cipher'").unwrap().1.first().map(|r| r[1].clone()).unwrap_or_default()
+}
+
+fn mysql_open(url: &str, mode: &str, root: &str) -> Result<Box<dyn Driver>, String> {
+    let mut cfg = ConnectionConfig::from_url("t", url).unwrap();
+    cfg.ssl_mode = mode.into();
+    cfg.ssl_root_cert = root.into();
+    drivers::open(&cfg)
+}
+
+#[test]
+#[ignore]
+fn live_mysql_tls_modes_on_a_server_with_tls() {
+    let url = std::env::var("DBBOY_TEST_MYSQL_URL").expect("缺少 DBBOY_TEST_MYSQL_URL");
+    let ca = std::env::var("DBBOY_TEST_MYSQL_CA").expect("缺少 DBBOY_TEST_MYSQL_CA（服务器的 ca.pem 路径）");
+    for mode in ["require", "prefer", ""] {
+        let mut d = mysql_open(&url, mode, "").unwrap_or_else(|e| panic!("[{mode:?}] 应能连上：{e}"));
+        assert!(!mysql_cipher(&mut d).is_empty(), "[{mode:?}] 服务器支持 TLS，连接必须是加密的");
+    }
+    let mut d = mysql_open(&url, "disable", "").unwrap();
+    assert_eq!(mysql_cipher(&mut d), "", "disable 必须是明文");
+    // 自签名证书：不给根证书的 verify-ca 必须失败，并给出「证书校验失败」的提示
+    let e = mysql_open(&url, "verify-ca", "").err().expect("verify-ca 没有根证书时不该连上自签名证书的服务器");
+    eprintln!("MySQL verify-ca without root = {e:?}");
+    assert_eq!(sqlkit::hint::connect_hint(&e), Some("hint.ssl_verify"), "{e}");
+    // 给了服务器自己的 CA：verify-ca 通过（不校验主机名）
+    let mut d = mysql_open(&url, "verify-ca", &ca).unwrap_or_else(|e| panic!("verify-ca + 正确的 CA 应能连上：{e}"));
+    assert!(!mysql_cipher(&mut d).is_empty());
+    // verify-full 还要校验主机名：证书里没有 127.0.0.1，必须失败
+    let e = mysql_open(&url, "verify-full", &ca).err().expect("verify-full 不该接受主机名对不上的证书");
+    eprintln!("MySQL verify-full wrong host = {e:?}");
+    // 根证书路径不存在：要明确报错，不能当成没给
+    assert!(mysql_open(&url, "verify-ca", "/no/such/ca.pem").is_err());
+}
+
+#[test]
+#[ignore]
+fn live_mysql_tls_never_silently_downgrades_on_a_server_without_tls() {
+    let url = std::env::var("DBBOY_TEST_MYSQL_NOSSL_URL").expect("缺少 DBBOY_TEST_MYSQL_NOSSL_URL");
+    // 安全回归：服务器不支持 TLS 时，要求 TLS 的模式必须连不上，不能悄悄退回明文
+    for mode in ["require", "verify-ca", "verify-full"] {
+        let e = mysql_open(&url, mode, "").err().unwrap_or_else(|| panic!("[{mode}] 服务器没有 TLS，不该连上"));
+        eprintln!("MySQL [{mode}] on no-TLS server = {e:?}");
+        assert_eq!(sqlkit::hint::connect_hint(&e), Some("hint.ssl_unsupported"), "[{mode}] {e}");
+    }
+    // 对照：prefer / allow 允许退回明文，disable 本来就是明文
+    for mode in ["prefer", "allow", "disable", ""] {
+        let mut d = mysql_open(&url, mode, "").unwrap_or_else(|e| panic!("[{mode:?}] 应能连上没有 TLS 的服务器：{e}"));
+        assert_eq!(mysql_cipher(&mut d), "", "[{mode:?}] 服务器没有 TLS，只能是明文");
+    }
+}
+
+#[test]
+#[ignore]
+fn live_mysql_wrong_password_is_counted_once_not_twice() {
+    // prefer 模式下 TLS 那次尝试被「密码错」拒绝后，原来会再用明文试一遍：服务器记两次失败登录（有账号锁定策略的会更快锁）
+    let url = std::env::var("DBBOY_TEST_MYSQL_URL").expect("缺少 DBBOY_TEST_MYSQL_URL");
+    let mut admin = connect("DBBOY_TEST_MYSQL_URL");
+    let aborted = |d: &mut Box<dyn Driver>| -> i64 { q(d, "show global status like 'Aborted_connects'").unwrap().1[0][1].parse().unwrap() };
+    let before = aborted(&mut admin);
+    let e = mysql_open(&url.replace(":pw@", ":wrong@"), "prefer", "").err().expect("密码错不该连上");
+    assert!(e.contains("Access denied"), "{e}");
+    assert_eq!(aborted(&mut admin) - before, 1, "输错一次密码，服务器应只记一次失败连接（没有用明文再试一遍）");
+}

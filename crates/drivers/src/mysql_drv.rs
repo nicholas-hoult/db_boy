@@ -24,11 +24,52 @@ fn opts_of(c: &ConnectionConfig) -> OptsBuilder {
         .tcp_connect_timeout(Some(std::time::Duration::from_secs(10)))
 }
 
+/// TLS 选项：不校验的模式（prefer / require）加密但不验证证书（与 libpq / libmysqlclient 一致）；
+/// verify-ca 校验证书链，verify-full 再校验主机名；给了根证书就信任它。
+fn ssl_opts_of(c: &ConnectionConfig, pol: &sqlkit::sslmode::TlsPolicy) -> mysql::SslOpts {
+    let mut o = mysql::SslOpts::default();
+    if !pol.verify_chain {
+        o = o.with_danger_accept_invalid_certs(true).with_danger_skip_domain_validation(true);
+    } else if !pol.verify_host {
+        o = o.with_danger_skip_domain_validation(true);
+    }
+    let root = c.ssl_root_cert.trim();
+    if !root.is_empty() {
+        o = o.with_root_cert_path(Some(std::path::PathBuf::from(root)));
+    }
+    o
+}
+
+/// 服务器已经以「用户名密码错 / 没有权限 / 库不存在 / 主机不允许」回应：说明握手已经成功，换另一种方式（明文）重试没有意义，
+/// 只会多记一次失败登录——启用了「失败次数锁定账号」的服务器会把输错一次密码记成两次。
+fn is_credentials_error(code: u16) -> bool {
+    matches!(code, 1044 | 1045 | 1049 | 1130)
+}
+
 impl MysqlDriver {
+    /// 按 `c.ssl_mode`（空 = prefer）决定是否加密、是否校验证书，见 `sqlkit::sslmode`；逻辑与 PostgreSQL 驱动一致。
     pub fn connect(c: &ConnectionConfig) -> Result<Self, String> {
-        let opts = opts_of(c);
-        let conn = Conn::new(opts.clone()).map_err(|e| e.to_string())?;
-        Ok(Self { conn, opts })
+        use sqlkit::sslmode::{policy, Attempt};
+        let pol = policy(&c.ssl_mode, !c.ssl_root_cert.trim().is_empty())?;
+        let mut last_err = String::new();
+        for attempt in pol.attempts() {
+            // 明确指定：没有 ssl_opts 就是明文，有就必须 TLS（服务器不支持会报错，不会悄悄退回明文）
+            let opts = match attempt {
+                Attempt::Plain => opts_of(c).ssl_opts(None::<mysql::SslOpts>),
+                Attempt::Tls => opts_of(c).ssl_opts(Some(ssl_opts_of(c, &pol))),
+            };
+            match Conn::new(opts.clone()) {
+                Ok(conn) => return Ok(Self { conn, opts }),
+                Err(e) => {
+                    let stop = matches!(&e, mysql::Error::MySqlError(me) if is_credentials_error(me.code));
+                    last_err = crate::error_chain(&e);
+                    if stop {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err)
     }
 }
 
@@ -210,6 +251,18 @@ mod tests {
     use mysql::Value as M;
 
     /// 为什么测：MySQL 文本协议返回 Bytes，类型映射错了会让文本变成乱码/二进制，大无符号数溢出。
+    #[test]
+    fn credentials_errors_are_not_retried_in_another_transport() {
+        // 1045 Access denied、1044 库权限、1049 未知库、1130 主机不允许：握手已成功，别重试
+        for code in [1044u16, 1045, 1049, 1130] {
+            assert!(is_credentials_error(code), "{code}");
+        }
+        // 3159 服务器强制加密（allow 模式下明文先试会得到它，必须还能退到 TLS）、2026 SSL 连接错误、0：要继续尝试
+        for code in [3159u16, 2026, 2003, 0] {
+            assert!(!is_credentials_error(code), "{code}");
+        }
+    }
+
     #[test]
     fn value_conversion() {
         assert_eq!(convert(M::NULL), Value::Null);

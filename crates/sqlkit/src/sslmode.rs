@@ -32,6 +32,19 @@ pub fn policy(mode: &str, has_root_cert: bool) -> Result<TlsPolicy, String> {
     }
 }
 
+/// MySQL 的 `ssl-mode`（DISABLED / PREFERRED / REQUIRED / VERIFY_CA / VERIFY_IDENTITY，不分大小写）对应到本程序统一的模式名。
+/// 认不出来返回 None：调用方不能悄悄当成 prefer——用户写了 VERIFY_IDENTITY 却按 prefer 连，等于静默降级安全级别。
+pub fn from_mysql(v: &str) -> Option<&'static str> {
+    match v.trim().to_ascii_uppercase().as_str() {
+        "DISABLED" => Some("disable"),
+        "PREFERRED" => Some("prefer"),
+        "REQUIRED" => Some("require"),
+        "VERIFY_CA" => Some("verify-ca"),
+        "VERIFY_IDENTITY" => Some("verify-full"),
+        _ => None,
+    }
+}
+
 /// 界面上可选的 sslmode，顺序即显示顺序。
 pub const MODES: [&str; 6] = ["prefer", "disable", "allow", "require", "verify-ca", "verify-full"];
 
@@ -155,5 +168,21 @@ mod tests {
     fn root_cert_input_only_for_modes_that_can_use_it() {
         assert!(!uses_root_cert("prefer") && !uses_root_cert("disable") && !uses_root_cert("allow"));
         assert!(uses_root_cert("require") && uses_root_cert("verify-ca") && uses_root_cert("verify-full"));
+    }
+
+    #[test]
+    fn mysql_ssl_mode_names_map_to_ours() {
+        assert_eq!(from_mysql("DISABLED"), Some("disable"));
+        assert_eq!(from_mysql("preferred"), Some("prefer"));
+        assert_eq!(from_mysql(" Required "), Some("require"));
+        assert_eq!(from_mysql("VERIFY_CA"), Some("verify-ca"));
+        assert_eq!(from_mysql("verify_identity"), Some("verify-full"));
+    }
+
+    #[test]
+    fn unknown_mysql_ssl_mode_is_not_guessed() {
+        assert_eq!(from_mysql(""), None);
+        assert_eq!(from_mysql("VERIFY_FULL"), None);
+        assert_eq!(from_mysql("require"), None); // PG 的写法不是 MySQL 的 ssl-mode
     }
 }

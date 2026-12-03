@@ -39,6 +39,13 @@ fn make_connector(c: &ConnectionConfig, pol: &sqlkit::sslmode::TlsPolicy) -> Res
     Ok(postgres_native_tls::MakeTlsConnector::new(tls))
 }
 
+/// 服务器已经以「密码错 / 库不存在」回应：说明握手已成功，换另一种方式（明文）重试只会多记一次失败登录
+/// （启用了「失败次数锁定账号」的服务器会把输错一次密码记成两次）。
+/// 注意不能包含 28000：pg_hba「no encryption」的拒绝也是 28000，`allow` 模式下明文先试被拒后必须还能退到 TLS。
+fn is_credentials_sqlstate(code: &str) -> bool {
+    matches!(code, "28P01" | "3D000")
+}
+
 impl PostgresDriver {
     /// 按 `c.ssl_mode`（libpq 语义，空 = prefer）决定是否加密、是否校验证书，见 `sqlkit::sslmode`。
     pub fn connect(c: &ConnectionConfig) -> Result<Self, String> {
@@ -85,7 +92,13 @@ impl PostgresDriver {
                     let cancel = client.cancel_token();
                     return Ok(Self { client, cancel, tls });
                 }
-                Err(e) => last_err = crate::error_chain(&e),
+                Err(e) => {
+                    let stop = e.code().is_some_and(|c| is_credentials_sqlstate(c.code()));
+                    last_err = crate::error_chain(&e);
+                    if stop {
+                        break;
+                    }
+                }
             }
         }
         Err(last_err)
@@ -339,6 +352,16 @@ mod tests {
 
     /// 为什么测：连不上时用户只看到「error connecting to server」，域名解析失败 / 被拒绝 / 超时全分不出来。
     /// `.invalid` 是保留的顶级域，解析必然失败，不依赖外网。
+    #[test]
+    fn credentials_sqlstates_are_not_retried_in_another_transport() {
+        assert!(is_credentials_sqlstate("28P01")); // invalid_password
+        assert!(is_credentials_sqlstate("3D000")); // invalid_catalog_name
+        // pg_hba 的「no encryption」拒绝也是 28000：必须还能退到 TLS
+        assert!(!is_credentials_sqlstate("28000"));
+        assert!(!is_credentials_sqlstate("08006"));
+        assert!(!is_credentials_sqlstate(""));
+    }
+
     #[test]
     fn connect_failure_says_why() {
         let cfg = ConnectionConfig::from_url("t", "postgres://u:p@no-such-host.invalid:5432/x").unwrap();
