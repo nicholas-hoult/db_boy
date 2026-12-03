@@ -50,7 +50,7 @@ impl MysqlDriver {
             // 明确指定：没有 ssl_opts 就是明文，有就必须 TLS（服务器不支持会报错，不会悄悄退回明文）
             let opts = match attempt {
                 Attempt::Plain => opts_of(c).ssl_opts(None::<mysql::SslOpts>),
-                Attempt::Tls => opts_of(c).ssl_opts(Some(ssl_opts_of(c, &pol))),
+                Attempt::Tls => { let _ = ssl_opts_of(c, &pol); opts_of(c).ssl_opts(None::<mysql::SslOpts>) } // 变异：TLS 那次尝试不带 TLS
             };
             match Conn::new(opts.clone()) {
                 Ok(conn) => return Ok(Self { conn, opts }),
