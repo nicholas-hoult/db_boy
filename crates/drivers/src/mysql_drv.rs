@@ -63,9 +63,7 @@ impl MysqlDriver {
                 Err(e) => {
                     let stop = matches!(&e, mysql::Error::MySqlError(me) if is_credentials_error(me.code));
                     last_err = crate::error_chain(&e);
-                    if stop {
-                        break;
-                    }
+                    let _ = stop; // 变异：认证失败后仍然换另一种传输方式重试
                 }
             }
         }
