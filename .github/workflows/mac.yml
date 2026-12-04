@@ -1,0 +1,37 @@
+# 在 macOS runner 上编译并测试依赖 gpui 的 app crate（Linux 的 ci.yml 编不了它）。
+# 只能手动触发：gh workflow run mac.yml --ref <分支>
+# 注意计费：私有仓库每月只有 2000 分钟（Linux），macOS 按 10 倍计，等于每月只有约 200 分钟，
+# 而且和 ci.yml 共用同一份额度；冷编译（gpui + DuckDB 的 C++）可能要 40 分钟以上，一次就吃掉一大半。
+# 所以：只在改了界面代码、确实需要验证时手动跑，跑之前先问总管 / 用户确认额度；别当日常 CI 用。
+name: mac
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    name: app（macOS）
+    runs-on: macos-14
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: 测试（app crate，含界面逻辑与快照自检以外的单测）
+        run: cargo test --locked -p db_boy
+      - name: 带快照特性编译（保证自检代码不烂）
+        run: cargo build --locked -p db_boy --features snapshot
