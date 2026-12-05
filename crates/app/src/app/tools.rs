@@ -1,8 +1,8 @@
 //! 表设计器、数据生成、数据概要、数据字典、进程列表的界面接线（纯逻辑在 sqlkit::{designer,datagen,inspect}，已单测）。
 //! 这些功能都只「生成语句并放进新标签页」，由用户按 ⌘↵ 执行——走原有的访问模式拦截与破坏性确认，不绕过。
 
-use sqlkit::designer::{self, EditedColumn};
-use sqlkit::diff::{ColumnDef, TableDef};
+use sqlkit::designer::{self, EditedColumn, EditedIndex};
+use sqlkit::diff::{ColumnDef, IndexDef, TableDef};
 
 use super::*;
 
@@ -15,11 +15,21 @@ pub(super) struct DesignRow {
     pk: bool,
 }
 
+/// 设计器里的一行索引。列写成逗号分隔的一个输入框（够用、也最省地方）。
+pub(super) struct IdxRow {
+    orig: Option<String>,
+    name: Entity<InputState>,
+    cols: Entity<InputState>,
+    unique: bool,
+}
+
 pub(super) struct DesignState {
     conn: String,
     table: String,
     original: Vec<ColumnDef>,
+    original_idx: Vec<IndexDef>,
     pub(super) rows: Vec<DesignRow>,
+    idx_rows: Vec<IdxRow>,
 }
 
 impl Shell {
@@ -69,7 +79,7 @@ impl Shell {
             }
             DefsPurpose::Design { conn, table } => {
                 if let Some(t) = defs.into_iter().find(|t| t.name == table) {
-                    self.pending_design = Some((conn, table, t.columns));
+                    self.pending_design = Some((conn, table, t.columns, t.indexes));
                 }
             }
             _ => {}
@@ -79,9 +89,19 @@ impl Shell {
 
     /// 有一份待打开的设计器数据时，建好输入框并打开弹窗（需要 window，所以放在 render 里调用）。
     pub(super) fn take_pending_design(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((conn, table, cols)) = self.pending_design.take() else { return };
+        let Some((conn, table, cols, idxs)) = self.pending_design.take() else { return };
         let rows = cols.iter().map(|c| Self::design_row(Some(c.name.clone()), c, window, cx)).collect();
-        self.modal = Modal::Design(Box::new(DesignState { conn, table, original: cols, rows }));
+        let idx_rows = idxs.iter().map(|i| Self::idx_row(Some(i.name.clone()), i, window, cx)).collect();
+        self.modal = Modal::Design(Box::new(DesignState { conn, table, original: cols, original_idx: idxs, rows, idx_rows }));
+    }
+
+    fn idx_row(orig: Option<String>, i: &IndexDef, window: &mut Window, cx: &mut Context<Self>) -> IdxRow {
+        let mk = |window: &mut Window, cx: &mut Context<Self>, v: String| {
+            let input = cx.new(|cx| InputState::new(window, cx).default_value(v));
+            cx.observe(&input, |_, _, cx| cx.notify()).detach();
+            input
+        };
+        IdxRow { orig, name: mk(window, cx, i.name.clone()), cols: mk(window, cx, i.columns.join(", ")), unique: i.unique }
     }
 
     fn design_row(orig: Option<String>, c: &ColumnDef, window: &mut Window, cx: &mut Context<Self>) -> DesignRow {
@@ -102,7 +122,15 @@ impl Shell {
                 EditedColumn { orig: r.orig.clone(), def: ColumnDef { name: r.name.read(cx).value().trim().to_string(), type_name: r.ty.read(cx).value().trim().to_string(), nullable: r.nullable, default: if default.is_empty() { None } else { Some(default) }, pk: r.pk } }
             })
             .collect();
-        designer::plan(self.dialect_of(&ds.conn), &ds.table, &ds.original, &edited)
+        let edited_idx: Vec<EditedIndex> = ds
+            .idx_rows
+            .iter()
+            .map(|r| {
+                let columns = r.cols.read(cx).value().split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
+                EditedIndex { orig: r.orig.clone(), def: IndexDef { name: r.name.read(cx).value().trim().to_string(), columns, unique: r.unique } }
+            })
+            .collect();
+        designer::plan_all(self.dialect_of(&ds.conn), &ds.table, &ds.original, &edited, &ds.original_idx, &edited_idx)
     }
 
     pub(super) fn render_design(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -111,6 +139,7 @@ impl Shell {
         let plan = self.design_plan(ds, cx);
         let title = format!("{} · {}", self.t("designer.title"), ds.table);
         let rows: Vec<(Entity<InputState>, Entity<InputState>, Entity<InputState>, bool, bool)> = ds.rows.iter().map(|r| (r.name.clone(), r.ty.clone(), r.default.clone(), r.nullable, r.pk)).collect();
+        let idx_rows: Vec<(Entity<InputState>, Entity<InputState>, bool)> = ds.idx_rows.iter().map(|r| (r.name.clone(), r.cols.clone(), r.unique)).collect();
         let head = |s: SharedString| div().text_xs().text_color(theme.muted_foreground).child(s);
         let toggle = |id: &'static str, i: usize, label: SharedString, on: bool, cx: &mut Context<Self>, set: fn(&mut DesignRow)| {
             let b = Button::new((id, i)).small().w(px(56.)).label(label);
@@ -148,6 +177,37 @@ impl Shell {
                     .into_any_element()
             })
             .collect();
+        let l_unique = SharedString::from(self.t("designer.idx_unique"));
+        let idx_els: Vec<AnyElement> = idx_rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, cols, unique))| {
+                let b = Button::new(("iu", i)).small().w(px(72.)).label(l_unique.clone());
+                let b = if unique { b.primary() } else { b.outline() };
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().w(px(220.)).child(Input::new(&name)))
+                    .child(div().flex_1().min_w_0().child(Input::new(&cols)))
+                    .child(b.on_click(cx.listener(move |this, _, _, cx| {
+                        if let Modal::Design(ds) = &mut this.modal {
+                            if let Some(r) = ds.idx_rows.get_mut(i) {
+                                r.unique = !r.unique;
+                            }
+                        }
+                        cx.notify();
+                    })))
+                    .child(Button::new(("id", i)).ghost().small().icon(IconName::Trash).on_click(cx.listener(move |this, _, _, cx| {
+                        if let Modal::Design(ds) = &mut this.modal {
+                            if i < ds.idx_rows.len() {
+                                ds.idx_rows.remove(i);
+                            }
+                        }
+                        cx.notify();
+                    })))
+                    .into_any_element()
+            })
+            .collect();
         let preview = match &plan {
             Ok(v) if v.is_empty() => div().text_sm().text_color(theme.muted_foreground).child(self.t("designer.no_changes")).into_any_element(),
             Ok(v) => div().id("design-sql").max_h(px(200.)).overflow_y_scroll().p_3().rounded(px(5.)).bg(theme.background).border_1().border_color(theme.border).font_family(crate::theme::MONO).text_xs().child(v.join("\n")).into_any_element(),
@@ -169,6 +229,19 @@ impl Shell {
                     let row = Self::design_row(None, &blank, window, cx);
                     if let Modal::Design(ds) = &mut this.modal {
                         ds.rows.push(row);
+                    }
+                    cx.notify();
+                }))),
+            )
+            .child(div().mt_2().text_sm().font_weight(FontWeight::SEMIBOLD).child(self.t("designer.indexes")))
+            .child(h_flex().gap_2().child(div().w(px(220.)).child(head(self.t("designer.idx_name").into()))).child(div().flex_1().child(head(self.t("designer.idx_cols").into()))).child(div().w(px(112.))))
+            .children(idx_els)
+            .child(
+                h_flex().child(Button::new("design-add-idx").outline().small().icon(IconName::Plus).label(self.t("designer.add_idx")).on_click(cx.listener(move |this, _, window, cx| {
+                    let blank = IndexDef { name: String::new(), columns: vec![], unique: false };
+                    let row = Self::idx_row(None, &blank, window, cx);
+                    if let Modal::Design(ds) = &mut this.modal {
+                        ds.idx_rows.push(row);
                     }
                     cx.notify();
                 }))),

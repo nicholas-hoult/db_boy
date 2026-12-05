@@ -230,6 +230,33 @@ mod tests {
         assert_eq!(rows[0][1], Value::Text("a".into()));
     }
 
+    /// 表设计器改索引：在真实 SQLite 上跑生成的语句。
+    /// 为什么测：SQLite 改列类型要重建表，旧索引随旧表消失；若只靠单测里的字符串断言，
+    /// 「语句看着对、实际索引丢了」发现不了。这里直接查 sqlite_master 和数据。
+    #[test]
+    fn designer_index_changes_survive_a_table_rebuild_on_a_real_database() {
+        use sqlkit::designer::{plan_all, EditedColumn, EditedIndex};
+        let mut d = SqliteDriver::open(":memory:").unwrap();
+        run(&mut d, "create table t(id integer primary key, name text, qty integer)");
+        run(&mut d, "create index i_name on t(name)");
+        run(&mut d, "create index i_qty on t(qty)");
+        run(&mut d, "insert into t(name, qty) values ('a', 1), ('b', 2)");
+        let def = d.table_defs("main").unwrap().into_iter().find(|t| t.name == "t").unwrap();
+        let mut cols: Vec<EditedColumn> = def.columns.iter().map(|c| EditedColumn { orig: Some(c.name.clone()), def: c.clone() }).collect();
+        cols[2].def.type_name = "text".into(); // 改列类型 → 重建表
+        // 保留 i_name、删掉 i_qty、新增唯一索引 u_name_qty
+        let idx = vec![
+            EditedIndex { orig: Some("i_name".into()), def: def.indexes.iter().find(|i| i.name == "i_name").unwrap().clone() },
+            EditedIndex { orig: None, def: sqlkit::diff::IndexDef { name: "u_name_qty".into(), columns: vec!["name".into(), "qty".into()], unique: true } },
+        ];
+        exec_all(&mut d, &plan_all(sqlkit::Dialect::Sqlite, "t", &def.columns, &cols, &def.indexes, &idx).unwrap());
+        let (_, rows, _) = run(&mut d, "select name from sqlite_master where type = 'index' and tbl_name = 't' and name not like 'sqlite_%' order by name");
+        let names: Vec<String> = rows.iter().map(|r| match &r[0] { Value::Text(s) => s.to_string(), v => format!("{v:?}") }).collect();
+        assert_eq!(names, ["i_name", "u_name_qty"], "i_qty 被删、i_name 重建后仍在、新索引已建");
+        let (_, rows, _) = run(&mut d, "select count(*) from t");
+        assert_eq!(rows[0][0], Value::Int(2), "重建表不能丢数据");
+    }
+
     /// 数据概要：统计 SQL 真能在数据库里跑，并且数字对。
     #[test]
     fn profile_sql_runs_and_counts_are_right() {

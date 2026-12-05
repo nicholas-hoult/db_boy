@@ -16,6 +16,8 @@ fn make_demo_db(path: &str) {
     for sql in [
         "create table customers(id integer primary key, name text not null, country text, vip boolean)",
         "create table orders(id integer primary key, customer_id integer references customers(id), amount real, status text, note text, created_at text)",
+        "create index idx_orders_customer on orders(customer_id)",
+        "create unique index u_customers_name on customers(name)",
         "create view big_orders as select * from orders where amount > 900",
         "insert into customers select x, 'Customer ' || x, case x % 4 when 0 then 'CN' when 1 then 'JP' when 2 then 'US' else 'ES' end, x % 5 = 0 from (with recursive c(x) as (select 1 union all select x+1 from c where x<200) select x from c)",
         "insert into orders select x, 1 + x % 200, round((x * 37 % 1000) + 0.5, 2), case x % 3 when 0 then 'paid' when 1 then 'pending' else 'shipped' end, case when x % 7 = 0 then null else 'note ' || x end, '2026-11-' || printf('%02d', 1 + x % 28) from (with recursive c(x) as (select 1 union all select x+1 from c where x<50000) select x from c)",

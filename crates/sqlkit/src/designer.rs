@@ -4,7 +4,7 @@
 //! 会丢数据；SQLite 不能直接改列类型，必须重建表且要把旧数据拷过去；
 //! 重名/空名/漏默认值要在生成前就拦住，而不是让数据库报一个看不懂的错。
 
-use crate::diff::{to_sql, Change, ColumnDef};
+use crate::diff::{to_sql, Change, ColumnDef, IndexDef};
 use crate::Dialect;
 
 /// 编辑中的一列。`orig` 是它在原表里的列名（新增的列为 None）——靠它区分改名和删后新增。
@@ -12,6 +12,13 @@ use crate::Dialect;
 pub struct EditedColumn {
     pub orig: Option<String>,
     pub def: ColumnDef,
+}
+
+/// 编辑中的一个索引。`orig` 是它在原表里的索引名（新增的为 None）——靠它区分「改了定义」和「新增」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditedIndex {
+    pub orig: Option<String>,
+    pub def: IndexDef,
 }
 
 fn same_def(a: &ColumnDef, b: &ColumnDef) -> bool {
@@ -107,6 +114,78 @@ pub fn plan(d: Dialect, table: &str, original: &[ColumnDef], edited: &[EditedCol
     Ok(out)
 }
 
+/// 列和索引一起规划。索引语句的顺序：先删（含「改了定义」的旧索引）→ 列语句 → 再建，
+/// 这样删列之前旧索引已不在，新索引建在新增 / 改名后的列上。错误值是 i18n 键。
+pub fn plan_all(d: Dialect, table: &str, original: &[ColumnDef], edited: &[EditedColumn], original_idx: &[IndexDef], edited_idx: &[EditedIndex]) -> Result<Vec<String>, &'static str> {
+    let mut out_cols = plan(d, table, original, edited)?;
+
+    // 索引里写的列名：已经是新列名就用它；写的是被改名的旧列名，按改名后的新名字算；都不是就是不存在的列
+    let new_names: Vec<&str> = edited.iter().map(|e| e.def.name.as_str()).collect();
+    let renames: Vec<(&str, &str)> = edited.iter().filter_map(|e| e.orig.as_deref().map(|o| (o, e.def.name.as_str()))).filter(|(o, n)| o != n).collect();
+    let resolve = |c: &str| -> Option<String> {
+        if new_names.contains(&c) {
+            return Some(c.to_string());
+        }
+        renames.iter().find(|(o, _)| *o == c).map(|(_, n)| n.to_string())
+    };
+
+    let mut seen: Vec<String> = vec![];
+    let mut resolved: Vec<EditedIndex> = vec![];
+    for e in edited_idx {
+        let name = e.def.name.trim();
+        if name.is_empty() {
+            return Err("designer.err_idx_name");
+        }
+        if e.def.columns.is_empty() || e.def.columns.iter().any(|c| c.trim().is_empty()) {
+            return Err("designer.err_idx_cols");
+        }
+        let low = name.to_lowercase();
+        if seen.contains(&low) {
+            return Err("designer.err_idx_dup");
+        }
+        seen.push(low);
+        let cols: Option<Vec<String>> = e.def.columns.iter().map(|c| resolve(c.trim())).collect();
+        let cols = cols.ok_or("designer.err_idx_unknown_col")?;
+        resolved.push(EditedIndex { orig: e.orig.clone(), def: IndexDef { name: name.to_string(), columns: cols, unique: e.def.unique } });
+    }
+
+    // 原有索引按改名后的列名比较；引用了已删列的原索引保持原样（它必然不等于任何编辑结果，要么被删、要么被上面的校验拦下）
+    let mapped_orig = |i: &IndexDef| IndexDef { name: i.name.clone(), columns: i.columns.iter().map(|c| resolve(c).unwrap_or_else(|| c.clone())).collect(), unique: i.unique };
+    let kept: Vec<&str> = resolved.iter().filter_map(|e| e.orig.as_deref()).collect();
+
+    let mut drops: Vec<String> = vec![];
+    let mut adds: Vec<IndexDef> = vec![];
+    let mut unchanged: Vec<IndexDef> = vec![];
+    for o in original_idx {
+        if !kept.contains(&o.name.as_str()) {
+            drops.push(to_sql(d, &Change::DropIndex { table: table.into(), name: o.name.clone() }));
+        }
+    }
+    for e in &resolved {
+        match e.orig.as_deref().and_then(|n| original_idx.iter().find(|o| o.name == n)) {
+            Some(o) if mapped_orig(o) == e.def => unchanged.push(e.def.clone()),
+            Some(o) => {
+                drops.push(to_sql(d, &Change::DropIndex { table: table.into(), name: o.name.clone() }));
+                adds.push(e.def.clone());
+            }
+            None => adds.push(e.def.clone()),
+        }
+    }
+
+    // SQLite 重建表（DROP TABLE + 改名）会带走旧索引：没被用户删掉、没改动的也要重新建出来，所以不用再提醒手动重建
+    if d == Dialect::Sqlite && out_cols.iter().any(|s| s.starts_with("DROP TABLE")) {
+        out_cols.retain(|s| !s.starts_with("-- 注意：重建表不会带上"));
+        let mut all = unchanged;
+        all.append(&mut adds);
+        adds = all;
+    }
+
+    let mut out = drops;
+    out.append(&mut out_cols);
+    out.extend(adds.into_iter().map(|idx| to_sql(d, &Change::AddIndex { table: table.into(), idx })));
+    Ok(out)
+}
+
 /// SQLite 重建表：建新表 → 拷数据 → 删旧表 → 改名。只拷「原来就有」的列，新增列走默认值。
 fn rebuild_sqlite(table: &str, original: &[ColumnDef], edited: &[EditedColumn]) -> Result<Vec<String>, &'static str> {
     let d = Dialect::Sqlite;
@@ -146,6 +225,112 @@ mod tests {
     }
     fn base() -> Vec<ColumnDef> {
         vec![ColumnDef { pk: true, nullable: false, ..col("id", "integer") }, col("name", "text"), col("note", "text")]
+    }
+
+    fn ix(n: &str, cols: &[&str], unique: bool) -> IndexDef {
+        IndexDef { name: n.into(), columns: cols.iter().map(|c| c.to_string()).collect(), unique }
+    }
+    fn keep_ix(i: &IndexDef) -> EditedIndex {
+        EditedIndex { orig: Some(i.name.clone()), def: i.clone() }
+    }
+    fn new_ix(i: IndexDef) -> EditedIndex {
+        EditedIndex { orig: None, def: i }
+    }
+    fn all(d: Dialect, o: &[ColumnDef], e: &[EditedColumn], oi: &[IndexDef], ei: &[EditedIndex]) -> Result<Vec<String>, &'static str> {
+        plan_all(d, "t", o, e, oi, ei)
+    }
+
+    // 为什么测：索引改动没动时不该生成任何语句，否则「打开设计器什么都没改」也会弹出一串 DROP / CREATE INDEX；
+    // 而索引变动夹在列变动中间，顺序错了会在生产库上报错（给还没加的列建索引、删了列再删它的索引）。
+    #[test]
+    fn untouched_indexes_add_nothing() {
+        let o = base();
+        let e: Vec<_> = o.iter().map(keep).collect();
+        let oi = vec![ix("i_name", &["name"], false), ix("u_note", &["note", "name"], true)];
+        let ei: Vec<_> = oi.iter().map(keep_ix).collect();
+        for d in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite] {
+            assert_eq!(all(d, &o, &e, &oi, &ei).unwrap(), Vec::<String>::new(), "{d:?}");
+        }
+    }
+
+    #[test]
+    fn new_index_is_created_after_the_column_statements() {
+        let o = base();
+        let mut e: Vec<_> = o.iter().map(keep).collect();
+        e.push(EditedColumn { orig: None, def: col("age", "integer") });
+        let ei = vec![new_ix(ix("i_age", &["age"], false))];
+        let sql = all(Dialect::Postgres, &o, &e, &[], &ei).unwrap();
+        assert_eq!(sql, vec![r#"ALTER TABLE "t" ADD COLUMN "age" integer;"#, r#"CREATE INDEX "i_age" ON "t" ("age");"#]);
+    }
+
+    #[test]
+    fn removed_index_is_dropped_before_the_column_statements() {
+        let o = base();
+        let mut e: Vec<_> = o.iter().map(keep).collect();
+        e.remove(2); // 删 note 列
+        let oi = vec![ix("i_note", &["note"], false)];
+        let sql = all(Dialect::Mysql, &o, &e, &oi, &[]).unwrap();
+        assert_eq!(sql, vec!["DROP INDEX `i_note` ON `t`;", "ALTER TABLE `t` DROP COLUMN `note`;"]);
+    }
+
+    #[test]
+    fn changed_index_is_dropped_then_recreated_under_the_new_definition() {
+        let o = base();
+        let e: Vec<_> = o.iter().map(keep).collect();
+        let oi = vec![ix("i_name", &["name"], false)];
+        // 改成唯一 + 多一列；同时改名
+        let ei = vec![EditedIndex { orig: Some("i_name".into()), def: ix("u_name_note", &["name", "note"], true) }];
+        let sql = all(Dialect::Postgres, &o, &e, &oi, &ei).unwrap();
+        assert_eq!(sql, vec![r#"DROP INDEX "i_name";"#, r#"CREATE UNIQUE INDEX "u_name_note" ON "t" ("name", "note");"#]);
+    }
+
+    #[test]
+    fn renaming_an_indexed_column_does_not_touch_the_index() {
+        // 数据库在 RENAME COLUMN 时会自动更新索引；索引框里还写着旧列名也不该报错、不该重建
+        let o = base();
+        let mut e: Vec<_> = o.iter().map(keep).collect();
+        e[1].def.name = "full_name".into();
+        let oi = vec![ix("i_name", &["name"], false)];
+        let ei: Vec<_> = oi.iter().map(keep_ix).collect(); // 仍写旧列名 name
+        let sql = all(Dialect::Postgres, &o, &e, &oi, &ei).unwrap();
+        assert_eq!(sql, vec![r#"ALTER TABLE "t" RENAME COLUMN "name" TO "full_name";"#]);
+    }
+
+    #[test]
+    fn index_validation_errors_are_i18n_keys() {
+        let o = base();
+        let e: Vec<_> = o.iter().map(keep).collect();
+        let run = |ei: Vec<EditedIndex>| all(Dialect::Postgres, &o, &e, &[], &ei);
+        assert_eq!(run(vec![new_ix(ix("  ", &["name"], false))]), Err("designer.err_idx_name"));
+        assert_eq!(run(vec![new_ix(ix("i", &[], false))]), Err("designer.err_idx_cols"));
+        assert_eq!(run(vec![new_ix(ix("i", &["nope"], false))]), Err("designer.err_idx_unknown_col"));
+        assert_eq!(run(vec![new_ix(ix("i", &["name"], false)), new_ix(ix("I", &["note"], false))]), Err("designer.err_idx_dup"));
+    }
+
+    #[test]
+    fn index_still_pointing_at_a_dropped_column_is_rejected() {
+        // 删了 note 列、却还留着引用它的索引：生成语句前就拦住，而不是让数据库报错
+        let o = base();
+        let mut e: Vec<_> = o.iter().map(keep).collect();
+        e.remove(2);
+        let oi = vec![ix("i_note", &["note"], false)];
+        let ei: Vec<_> = oi.iter().map(keep_ix).collect();
+        assert_eq!(all(Dialect::Postgres, &o, &e, &oi, &ei), Err("designer.err_idx_unknown_col"));
+    }
+
+    #[test]
+    fn sqlite_rebuild_recreates_the_surviving_indexes() {
+        // SQLite 改列类型要重建表，旧索引随旧表一起没了：必须把保留的索引重新建出来，而不是只留一句「注意」
+        let o = base();
+        let mut e: Vec<_> = o.iter().map(keep).collect();
+        e[1].def.type_name = "varchar(20)".into();
+        let oi = vec![ix("i_name", &["name"], false), ix("i_gone", &["note"], false)];
+        let ei = vec![keep_ix(&oi[0])]; // 用户删掉了 i_gone
+        let sql = all(Dialect::Sqlite, &o, &e, &oi, &ei).unwrap();
+        assert!(sql.iter().any(|s| s.starts_with("DROP TABLE")), "{sql:?}");
+        assert_eq!(sql.last().unwrap(), r#"CREATE INDEX "i_name" ON "t" ("name");"#, "{sql:?}");
+        assert!(!sql.iter().any(|s| s.contains("i_gone") && s.starts_with("CREATE")), "{sql:?}");
+        assert!(!sql.iter().any(|s| s.starts_with("-- 注意：重建表不会带上")), "已经重新建出来了，就不该再提醒用户手动重建：{sql:?}");
     }
 
     #[test]
