@@ -308,7 +308,7 @@ pub struct Shell {
     defs_wait: HashMap<u64, DefsPurpose>,
     next_token: u64,
     pending_tabs: Vec<(Option<String>, String, String, bool)>,
-    pending_design: Option<(String, String, Vec<sqlkit::diff::ColumnDef>, Vec<sqlkit::diff::IndexDef>)>,
+    pending_design: Option<(String, String, sqlkit::diff::TableDef)>,
     explain_next: bool,
     /// 正在等计划结果的标签页；结果落地后弹出计划树
     explain_tab: Option<u64>,

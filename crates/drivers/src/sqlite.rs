@@ -249,12 +249,35 @@ mod tests {
             EditedIndex { orig: Some("i_name".into()), def: def.indexes.iter().find(|i| i.name == "i_name").unwrap().clone() },
             EditedIndex { orig: None, def: sqlkit::diff::IndexDef { name: "u_name_qty".into(), columns: vec!["name".into(), "qty".into()], unique: true } },
         ];
-        exec_all(&mut d, &plan_all(sqlkit::Dialect::Sqlite, "t", &def.columns, &cols, &def.indexes, &idx).unwrap());
+        exec_all(&mut d, &plan_all(sqlkit::Dialect::Sqlite, "t", &def.columns, &cols, &def.indexes, &idx, &def.foreign_keys).unwrap());
         let (_, rows, _) = run(&mut d, "select name from sqlite_master where type = 'index' and tbl_name = 't' and name not like 'sqlite_%' order by name");
         let names: Vec<String> = rows.iter().map(|r| match &r[0] { Value::Text(s) => s.to_string(), v => format!("{v:?}") }).collect();
         assert_eq!(names, ["i_name", "u_name_qty"], "i_qty 被删、i_name 重建后仍在、新索引已建");
         let (_, rows, _) = run(&mut d, "select count(*) from t");
         assert_eq!(rows[0][0], Value::Int(2), "重建表不能丢数据");
+    }
+
+    /// 表设计器改列类型（SQLite 重建表）后，外键约束还在。
+    /// 为什么测：单测只看生成的字符串；这里查 `pragma foreign_key_list`，确认数据库真的还认这条外键。
+    #[test]
+    fn designer_rebuild_keeps_foreign_keys_on_a_real_database() {
+        use sqlkit::designer::{plan_all, EditedColumn};
+        let mut d = SqliteDriver::open(":memory:").unwrap();
+        run(&mut d, "create table customers(id integer primary key)");
+        run(&mut d, "create table t(id integer primary key, customer_id integer references customers(id), note text)");
+        run(&mut d, "insert into customers(id) values (1)");
+        run(&mut d, "insert into t(customer_id, note) values (1, 'x')");
+        let def = d.table_defs("main").unwrap().into_iter().find(|t| t.name == "t").unwrap();
+        assert_eq!(def.foreign_keys.len(), 1, "前提：原表有一条外键");
+        let mut cols: Vec<EditedColumn> = def.columns.iter().map(|c| EditedColumn { orig: Some(c.name.clone()), def: c.clone() }).collect();
+        cols[2].def.type_name = "varchar(20)".into(); // 改类型 → 重建表
+        exec_all(&mut d, &plan_all(sqlkit::Dialect::Sqlite, "t", &def.columns, &cols, &def.indexes, &[], &def.foreign_keys).unwrap());
+        let (_, rows, _) = run(&mut d, "select \"table\", \"from\", \"to\" from pragma_foreign_key_list('t')");
+        assert_eq!(rows.len(), 1, "重建表后外键还在");
+        assert_eq!(rows[0][0], Value::Text("customers".into()));
+        assert_eq!(rows[0][1], Value::Text("customer_id".into()));
+        let (_, rows, _) = run(&mut d, "select count(*) from t");
+        assert_eq!(rows[0][0], Value::Int(1), "重建表不能丢数据");
     }
 
     /// 数据概要：统计 SQL 真能在数据库里跑，并且数字对。

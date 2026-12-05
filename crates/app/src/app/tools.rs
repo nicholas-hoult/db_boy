@@ -2,7 +2,7 @@
 //! 这些功能都只「生成语句并放进新标签页」，由用户按 ⌘↵ 执行——走原有的访问模式拦截与破坏性确认，不绕过。
 
 use sqlkit::designer::{self, EditedColumn, EditedIndex};
-use sqlkit::diff::{ColumnDef, IndexDef, TableDef};
+use sqlkit::diff::{ColumnDef, ForeignKey, IndexDef, TableDef};
 
 use super::*;
 
@@ -28,6 +28,7 @@ pub(super) struct DesignState {
     table: String,
     original: Vec<ColumnDef>,
     original_idx: Vec<IndexDef>,
+    original_fks: Vec<ForeignKey>,
     pub(super) rows: Vec<DesignRow>,
     idx_rows: Vec<IdxRow>,
 }
@@ -79,7 +80,7 @@ impl Shell {
             }
             DefsPurpose::Design { conn, table } => {
                 if let Some(t) = defs.into_iter().find(|t| t.name == table) {
-                    self.pending_design = Some((conn, table, t.columns, t.indexes));
+                    self.pending_design = Some((conn, table, t));
                 }
             }
             _ => {}
@@ -89,10 +90,11 @@ impl Shell {
 
     /// 有一份待打开的设计器数据时，建好输入框并打开弹窗（需要 window，所以放在 render 里调用）。
     pub(super) fn take_pending_design(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((conn, table, cols, idxs)) = self.pending_design.take() else { return };
+        let Some((conn, table, def)) = self.pending_design.take() else { return };
+        let (cols, idxs, fks) = (def.columns, def.indexes, def.foreign_keys);
         let rows = cols.iter().map(|c| Self::design_row(Some(c.name.clone()), c, window, cx)).collect();
         let idx_rows = idxs.iter().map(|i| Self::idx_row(Some(i.name.clone()), i, window, cx)).collect();
-        self.modal = Modal::Design(Box::new(DesignState { conn, table, original: cols, original_idx: idxs, rows, idx_rows }));
+        self.modal = Modal::Design(Box::new(DesignState { conn, table, original: cols, original_idx: idxs, original_fks: fks, rows, idx_rows }));
     }
 
     fn idx_row(orig: Option<String>, i: &IndexDef, window: &mut Window, cx: &mut Context<Self>) -> IdxRow {
@@ -130,7 +132,7 @@ impl Shell {
                 EditedIndex { orig: r.orig.clone(), def: IndexDef { name: r.name.read(cx).value().trim().to_string(), columns, unique: r.unique } }
             })
             .collect();
-        designer::plan_all(self.dialect_of(&ds.conn), &ds.table, &ds.original, &edited, &ds.original_idx, &edited_idx)
+        designer::plan_all(self.dialect_of(&ds.conn), &ds.table, &ds.original, &edited, &ds.original_idx, &edited_idx, &ds.original_fks)
     }
 
     pub(super) fn render_design(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {

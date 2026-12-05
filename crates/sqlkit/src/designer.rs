@@ -4,7 +4,7 @@
 //! 会丢数据；SQLite 不能直接改列类型，必须重建表且要把旧数据拷过去；
 //! 重名/空名/漏默认值要在生成前就拦住，而不是让数据库报一个看不懂的错。
 
-use crate::diff::{to_sql, Change, ColumnDef, IndexDef};
+use crate::diff::{to_sql, Change, ColumnDef, ForeignKey, IndexDef};
 use crate::Dialect;
 
 /// 编辑中的一列。`orig` 是它在原表里的列名（新增的列为 None）——靠它区分改名和删后新增。
@@ -50,6 +50,11 @@ fn validate(edited: &[EditedColumn]) -> Result<(), &'static str> {
 /// 生成把 `original` 改成 `edited` 的语句序列。顺序：改名 → 改定义 → 新增 → 删除（删除放最后，中途失败不会先丢数据）。
 /// 错误值是 i18n 键。
 pub fn plan(d: Dialect, table: &str, original: &[ColumnDef], edited: &[EditedColumn]) -> Result<Vec<String>, &'static str> {
+    plan_columns(d, table, original, edited, &[])
+}
+
+/// `plan` 的内部版本：多带原表的外键，SQLite 重建表时用来把外键带到新表上。
+fn plan_columns(d: Dialect, table: &str, original: &[ColumnDef], edited: &[EditedColumn], fks: &[ForeignKey]) -> Result<Vec<String>, &'static str> {
     validate(edited)?;
     let q = |s: &str| d.quote_ident(s);
     let find_orig = |name: &str| original.iter().find(|c| c.name == name);
@@ -69,7 +74,7 @@ pub fn plan(d: Dialect, table: &str, original: &[ColumnDef], edited: &[EditedCol
     let any_alter = edited.iter().any(|e| e.orig.as_deref().and_then(find_orig).is_some_and(|o| !same_def(o, &e.def)));
 
     if d == Dialect::Sqlite && (any_alter || pk_changed) {
-        return rebuild_sqlite(table, original, edited);
+        return rebuild_sqlite(table, original, edited, fks);
     }
 
     let mut out = vec![];
@@ -116,8 +121,8 @@ pub fn plan(d: Dialect, table: &str, original: &[ColumnDef], edited: &[EditedCol
 
 /// 列和索引一起规划。索引语句的顺序：先删（含「改了定义」的旧索引）→ 列语句 → 再建，
 /// 这样删列之前旧索引已不在，新索引建在新增 / 改名后的列上。错误值是 i18n 键。
-pub fn plan_all(d: Dialect, table: &str, original: &[ColumnDef], edited: &[EditedColumn], original_idx: &[IndexDef], edited_idx: &[EditedIndex]) -> Result<Vec<String>, &'static str> {
-    let mut out_cols = plan(d, table, original, edited)?;
+pub fn plan_all(d: Dialect, table: &str, original: &[ColumnDef], edited: &[EditedColumn], original_idx: &[IndexDef], edited_idx: &[EditedIndex], original_fks: &[ForeignKey]) -> Result<Vec<String>, &'static str> {
+    let mut out_cols = plan_columns(d, table, original, edited, original_fks)?;
 
     // 索引里写的列名：已经是新列名就用它；写的是被改名的旧列名，按改名后的新名字算；都不是就是不存在的列
     let new_names: Vec<&str> = edited.iter().map(|e| e.def.name.as_str()).collect();
@@ -187,7 +192,7 @@ pub fn plan_all(d: Dialect, table: &str, original: &[ColumnDef], edited: &[Edite
 }
 
 /// SQLite 重建表：建新表 → 拷数据 → 删旧表 → 改名。只拷「原来就有」的列，新增列走默认值。
-fn rebuild_sqlite(table: &str, original: &[ColumnDef], edited: &[EditedColumn]) -> Result<Vec<String>, &'static str> {
+fn rebuild_sqlite(table: &str, original: &[ColumnDef], edited: &[EditedColumn], fks: &[ForeignKey]) -> Result<Vec<String>, &'static str> {
     let d = Dialect::Sqlite;
     let q = |s: &str| d.quote_ident(s);
     if edited.iter().any(|e| e.orig.is_none() && !e.def.nullable && e.def.default.is_none()) {
@@ -195,7 +200,16 @@ fn rebuild_sqlite(table: &str, original: &[ColumnDef], edited: &[EditedColumn]) 
     }
     let tmp = format!("{table}__new");
     let defs: Vec<ColumnDef> = edited.iter().map(|e| e.def.clone()).collect();
-    let create = to_sql(d, &Change::AddTable(crate::diff::TableDef { name: tmp.clone(), columns: defs, indexes: vec![], foreign_keys: vec![] }));
+    // 外键跟着列走：列被改名就用新名字，列被删掉这条外键也就没了
+    let new_name = |c: &str| edited.iter().find(|e| e.orig.as_deref() == Some(c)).map(|e| e.def.name.clone());
+    let foreign_keys: Vec<ForeignKey> = fks
+        .iter()
+        .filter_map(|f| {
+            let columns: Option<Vec<String>> = f.columns.iter().map(|c| new_name(c)).collect();
+            columns.map(|columns| ForeignKey { columns, ref_table: f.ref_table.clone(), ref_columns: f.ref_columns.clone() })
+        })
+        .collect();
+    let create = to_sql(d, &Change::AddTable(crate::diff::TableDef { name: tmp.clone(), columns: defs, indexes: vec![], foreign_keys }));
     let pairs: Vec<(&str, &str)> = edited.iter().filter_map(|e| e.orig.as_deref().filter(|o| original.iter().any(|c| c.name == *o)).map(|o| (o, e.def.name.as_str()))).collect();
     let mut out = vec![create];
     if !pairs.is_empty() {
@@ -237,7 +251,59 @@ mod tests {
         EditedIndex { orig: None, def: i }
     }
     fn all(d: Dialect, o: &[ColumnDef], e: &[EditedColumn], oi: &[IndexDef], ei: &[EditedIndex]) -> Result<Vec<String>, &'static str> {
-        plan_all(d, "t", o, e, oi, ei)
+        plan_all(d, "t", o, e, oi, ei, &[])
+    }
+    fn all_fk(d: Dialect, o: &[ColumnDef], e: &[EditedColumn], fks: &[ForeignKey]) -> Result<Vec<String>, &'static str> {
+        plan_all(d, "t", o, e, &[], &[], fks)
+    }
+    fn fk(cols: &[&str], t: &str, rcols: &[&str]) -> ForeignKey {
+        ForeignKey { columns: cols.iter().map(|c| c.to_string()).collect(), ref_table: t.into(), ref_columns: rcols.iter().map(|c| c.to_string()).collect() }
+    }
+
+    // 为什么测：SQLite 改列类型要重建表。重建时若不带上外键，表上的外键约束会悄悄消失，
+    // 之后删父表行不再被拦、ER 图里的连线也没了——而用户只是改了一个列的类型。
+    #[test]
+    fn sqlite_rebuild_keeps_the_foreign_keys() {
+        let o = vec![ColumnDef { pk: true, nullable: false, ..col("id", "integer") }, col("customer_id", "integer"), col("note", "text")];
+        let mut e: Vec<_> = o.iter().map(keep).collect();
+        e[2].def.type_name = "varchar(10)".into(); // 改别的列 → 重建表
+        let sql = all_fk(Dialect::Sqlite, &o, &e, &[fk(&["customer_id"], "customers", &["id"])]).unwrap();
+        let create = sql.iter().find(|s| s.starts_with("CREATE TABLE")).expect("重建表要先建新表");
+        assert!(create.contains(r#"FOREIGN KEY ("customer_id") REFERENCES "customers" ("id")"#), "{create}");
+    }
+
+    #[test]
+    fn sqlite_rebuild_follows_a_renamed_fk_column() {
+        let o = vec![ColumnDef { pk: true, nullable: false, ..col("id", "integer") }, col("customer_id", "integer")];
+        let mut e: Vec<_> = o.iter().map(keep).collect();
+        e[1].def.name = "cust".into();
+        e[1].def.type_name = "bigint".into();
+        let sql = all_fk(Dialect::Sqlite, &o, &e, &[fk(&["customer_id"], "customers", &["id"])]).unwrap();
+        let create = sql.iter().find(|s| s.starts_with("CREATE TABLE")).unwrap();
+        assert!(create.contains(r#"FOREIGN KEY ("cust") REFERENCES "customers" ("id")"#), "{create}");
+    }
+
+    #[test]
+    fn sqlite_rebuild_drops_a_fk_whose_column_was_removed() {
+        let o = vec![ColumnDef { pk: true, nullable: false, ..col("id", "integer") }, col("customer_id", "integer"), col("note", "text")];
+        let mut e: Vec<_> = o.iter().map(keep).collect();
+        e.remove(1); // 删掉外键列
+        e[1].def.type_name = "varchar(10)".into(); // 同时触发重建
+        let sql = all_fk(Dialect::Sqlite, &o, &e, &[fk(&["customer_id"], "customers", &["id"])]).unwrap();
+        let create = sql.iter().find(|s| s.starts_with("CREATE TABLE")).unwrap();
+        assert!(!create.contains("FOREIGN KEY"), "{create}");
+    }
+
+    #[test]
+    fn other_dialects_never_touch_foreign_keys() {
+        // PG / MySQL 增量改列，不重建表，外键本来就在
+        let o = vec![ColumnDef { pk: true, nullable: false, ..col("id", "integer") }, col("customer_id", "integer"), col("note", "text")];
+        let mut e: Vec<_> = o.iter().map(keep).collect();
+        e[2].def.type_name = "varchar(10)".into();
+        for d in [Dialect::Postgres, Dialect::Mysql] {
+            let sql = all_fk(d, &o, &e, &[fk(&["customer_id"], "customers", &["id"])]).unwrap();
+            assert!(!sql.iter().any(|s| s.contains("FOREIGN KEY") || s.starts_with("CREATE TABLE")), "{d:?} {sql:?}");
+        }
     }
 
     // 为什么测：索引改动没动时不该生成任何语句，否则「打开设计器什么都没改」也会弹出一串 DROP / CREATE INDEX；
