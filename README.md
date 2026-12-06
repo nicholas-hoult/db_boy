@@ -2,6 +2,10 @@
 
 Rust + GPUI 原生数据库管理器。目标：启动快、内存低、百万行结果不卡，界面信息密度高且耐看。
 
+## 背景
+
+起因是想要一款**轻量**的桌面数据库管理工具：像 DataGrip 这样的 IDE 功能很全，但体量也大。db_boy 只做常用的那部分，换来启动快、内存低、百万行结果不卡。
+
 ## 功能
 
 - **引擎**：SQLite · PostgreSQL · MySQL/MariaDB · ClickHouse（HTTP）· Redis · DuckDB（含直接查询 CSV / Parquet / JSON 文件）
