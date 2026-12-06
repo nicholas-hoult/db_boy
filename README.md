@@ -6,6 +6,28 @@ Rust + GPUI 原生数据库管理器。目标：启动快、内存低、百万�
 
 起因是想要一款**轻量**的桌面数据库管理工具：像 DataGrip 这样的 IDE 功能很全，但体量也大。db_boy 只做常用的那部分，换来启动快、内存低、百万行结果不卡。
 
+## 界面
+
+下面的截图都来自自带的演示库（SQLite），不含真实数据。
+
+![查询：多连接树、SQL 编辑器与结果网格，右下角显示行数与耗时](screenshots/query.jpg)
+
+**结果网格**：点表头排序、过滤栏条件都下推给数据库；右侧是行详情。
+
+![排序与过滤：按 amount 降序，过滤 status = 'paid' AND amount > 900](screenshots/filter.jpg)
+
+**单表结果可以直接改值**：先预览生成的 UPDATE，确认后才执行。
+
+![编辑预览：确认这次修改，显示将执行的 UPDATE 语句](screenshots/edit.jpg)
+
+**导入**：CSV / JSON / Excel，自动推断类型，表不存在时自动创建。
+
+![导入：目标表、前 3 行预览与推断出的列类型](screenshots/import.jpg)
+
+**连接**：粘贴 URL 自动填表；访问模式（只读 / 读写 / 完全权限）、SSL 模式、SSH 隧道、连接色条。
+
+![连接编辑：数据库类型、访问模式、SSL / TLS 与 SSH 隧道](screenshots/connection.jpg)
+
 ## 功能
 
 - **引擎**：SQLite · PostgreSQL · MySQL/MariaDB · ClickHouse（HTTP）· Redis · DuckDB（含直接查询 CSV / Parquet / JSON 文件）
