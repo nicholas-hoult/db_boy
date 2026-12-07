@@ -1,0 +1,33 @@
+.github/workflows/mac.yml
+  s_3754a7f7a0f7d8::t_d65ac33f8bdc34 35,37
+.github/workflows/live.yml
+  s_3754a7f7a0f7d8::t_d65ac33f8bdc34 4
+crates/app/Cargo.toml
+  s_3754a7f7a0f7d8::t_869927e1fb0ffc 2,26
+.github/workflows/ci.yml
+  s_3754a7f7a0f7d8::t_d65ac33f8bdc34 51
+scripts/bundle.sh
+  s_3754a7f7a0f7d8::t_59eabbdf33e859 2,8,38
+  s_3754a7f7a0f7d8::t_d65ac33f8bdc34 7,11,26
+README.md
+  s_3754a7f7a0f7d8::t_d65ac33f8bdc34 54,61,65
+  s_3754a7f7a0f7d8::t_59eabbdf33e859 64
+Cargo.lock
+  s_3754a7f7a0f7d8::t_d94d39b02a9281 9245-9262
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2-bit.2+419f699",
+  "base_commit_sha": "e7a57aeeb0c6c9c3a0c59b53cdd302bcab1efca5",
+  "prompts": {},
+  "sessions": {
+    "s_3754a7f7a0f7d8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "5839e31b-8acb-44d3-888e-8a310bc38899",
+        "model": "claude-haiku-5-5"
+      },
+      "human_author": "leo.hu <leo.hu@bybit.com>"
+    }
+  }
+}
