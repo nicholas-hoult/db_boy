@@ -1,0 +1,49 @@
+Cargo.toml
+  s_3754a7f7a0f7d8::t_d99c1cb91f6479 20-23
+vendor/gpui-pre-macos/.cargo-ok
+  s_3754a7f7a0f7d8::t_0734c83e66d602 1
+vendor/gpui-pre-macos/Cargo.lock
+  s_3754a7f7a0f7d8::t_36f51578c00ec8 1-5209
+vendor/gpui-pre-macos/Cargo.toml
+  s_3754a7f7a0f7d8::t_1b89f6d04b9122 1-316
+vendor/gpui-pre-macos/LICENSE-APACHE
+  s_3754a7f7a0f7d8::t_91c3f3f75cff47 1-222
+vendor/gpui-pre-macos/src/display.rs
+  s_3754a7f7a0f7d8::t_378d39f53d3c4b 1-182
+vendor/gpui-pre-macos/src/display_link.rs
+  s_3754a7f7a0f7d8::t_4382c4b50ccc4a 1-586
+vendor/gpui-pre-macos/src/events.rs
+  s_3754a7f7a0f7d8::t_f91b29654e9900 1-572
+vendor/gpui-pre-macos/src/gpui_macos.rs
+  s_3754a7f7a0f7d8::t_38a5f5df2fb5ef 1-126
+vendor/gpui-pre-macos/src/keyboard.rs
+  s_3754a7f7a0f7d8::t_da92940bf924d7 1-1508
+vendor/gpui-pre-macos/src/pasteboard.rs
+  s_3754a7f7a0f7d8::t_c3ce8ab316d33d 1-510
+vendor/gpui-pre-macos/src/platform.rs
+  s_3754a7f7a0f7d8::t_57a9bd2a021958 1-1621
+vendor/gpui-pre-macos/src/screen_capture.rs
+  s_3754a7f7a0f7d8::t_43b3ee9c24ee7e 1-291
+vendor/gpui-pre-macos/src/system_notifications.rs
+  s_3754a7f7a0f7d8::t_3432b15451cee9 1-309
+vendor/gpui-pre-macos/src/window.rs
+  s_3754a7f7a0f7d8::t_f83d47a7035493 1-4056
+vendor/gpui-pre-macos/src/window_appearance.rs
+  s_3754a7f7a0f7d8::t_c892b7ca31c78f 1-36
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2-bit.2+419f699",
+  "base_commit_sha": "44d4b176649b8cfdd7d9b8aaa308dc686dbbaebe",
+  "prompts": {},
+  "sessions": {
+    "s_3754a7f7a0f7d8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "5839e31b-8acb-44d3-888e-8a310bc38899",
+        "model": "claude-haiku-5-5"
+      },
+      "human_author": "leo.hu <leo.hu@bybit.com>"
+    }
+  }
+}
