@@ -1,0 +1,23 @@
+crates/drivers/src/mysql_drv.rs
+  s_3754a7f7a0f7d8::t_0994d1cc42902b 350-375
+  s_3754a7f7a0f7d8::t_ed9b6615da9e2f 261-301
+  s_3754a7f7a0f7d8::t_82b1b67ae40e65 12-14
+  s_3754a7f7a0f7d8::t_d8714404f2b136 15-17
+  s_3754a7f7a0f7d8::t_095d31ff0c5315 142-145
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2-bit.2+419f699",
+  "base_commit_sha": "48db05ac5521824976b74b0d07e6cd4273ac0133",
+  "prompts": {},
+  "sessions": {
+    "s_3754a7f7a0f7d8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "5839e31b-8acb-44d3-888e-8a310bc38899",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "hoult <295512785+nicholas-hoult@users.noreply.github.com>"
+    }
+  }
+}
