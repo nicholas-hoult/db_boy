@@ -18,6 +18,7 @@ pub mod xlsx_read;
 pub use buffer::ResultBuffer;
 pub use ssh::{SshConfig, Tunnel};
 pub use config::{AccessMode, ConnectionConfig, Engine};
-pub use driver::{CancelHandle, Driver, ExecEvent, ExecSummary};
+pub use driver::{CancelHandle, CheckedCancelHandle, Driver, ExecEvent, ExecSummary};
+pub mod query_cancel;
 pub use schema::{SchemaKind, SchemaNode, SchemaPath};
 pub use value::{Column, Value};

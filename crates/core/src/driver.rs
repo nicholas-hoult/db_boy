@@ -21,6 +21,9 @@ pub struct ExecSummary {
 /// 带外取消：可在任意线程调用，让正在执行的查询尽快结束。
 pub type CancelHandle = Arc<dyn Fn() + Send + Sync>;
 
+/// 带取消请求结果的兼容入口；Ok 仅表示请求已发送，查询结束仍以 execute 返回为准。
+pub type CheckedCancelHandle = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
 pub trait Driver: Send {
     fn dialect(&self) -> Dialect;
     fn ping(&mut self) -> Result<(), String>;
@@ -34,4 +37,13 @@ pub trait Driver: Send {
     }
     /// 取消句柄，需在执行前取得
     fn cancel_handle(&self) -> CancelHandle;
+
+    /// 旧驱动默认只报告“已尝试”，不把它当作服务端已停止的确认。
+    fn checked_cancel_handle(&self) -> CheckedCancelHandle {
+        let cancel = self.cancel_handle();
+        Arc::new(move || {
+            cancel();
+            Ok(())
+        })
+    }
 }

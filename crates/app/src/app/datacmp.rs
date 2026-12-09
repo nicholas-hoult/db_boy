@@ -125,8 +125,8 @@ impl Shell {
             d.key = key;
         }
         let (Some(a), Some(b)) = (self.sessions.get(&conn), self.sessions.get(&dst_conn)) else { return self.cmp_fail_key("datacmp.need_target", cx) };
-        let _ = a.worker.tx.send(Cmd::Execute { tab: CMP_SRC, sql: format!("SELECT * FROM {src_ident}"), limit: CMP_LIMIT });
-        let _ = b.worker.tx.send(Cmd::Execute { tab: CMP_DST, sql: format!("SELECT * FROM {dst_ident}"), limit: CMP_LIMIT });
+        let _ = a.worker.tx.send(Cmd::Execute { tab: CMP_SRC, sql: format!("SELECT * FROM {src_ident}"), limit: CMP_LIMIT, cancel: QueryCancel::default() });
+        let _ = b.worker.tx.send(Cmd::Execute { tab: CMP_DST, sql: format!("SELECT * FROM {dst_ident}"), limit: CMP_LIMIT, cancel: QueryCancel::default() });
         cx.notify();
     }
 

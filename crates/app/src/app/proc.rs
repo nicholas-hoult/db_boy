@@ -61,7 +61,7 @@ impl Shell {
         }
         if let Some(s) = self.sessions.get(&k.conn) {
             self.kill_state = Some((k.origin, false));
-            let _ = s.worker.tx.send(Cmd::Execute { tab: 0, sql: k.sql.clone(), limit: 1 });
+            let _ = s.worker.tx.send(Cmd::Execute { tab: 0, sql: k.sql.clone(), limit: 1, cancel: QueryCancel::default() });
         }
         cx.notify();
     }

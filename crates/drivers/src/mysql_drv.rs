@@ -1,13 +1,25 @@
 //! MySQL / MariaDB 驱动（同步 `mysql` crate）。`query_iter` 本身流式读取。
 //! 取消：另开连接执行 `KILL QUERY <connection_id>`。
 
-use core_db::{CancelHandle, Column, ConnectionConfig, Driver, ExecEvent, ExecSummary, SchemaKind, SchemaNode, SchemaPath, Value};
+use core_db::{CancelHandle, CheckedCancelHandle, Column, ConnectionConfig, Driver, ExecEvent, ExecSummary, SchemaKind, SchemaNode, SchemaPath, Value};
 use mysql::prelude::Queryable;
 use mysql::{Conn, OptsBuilder};
 use sqlkit::Dialect;
 use std::sync::Arc;
+use std::time::Duration;
 
 const BATCH: usize = 2000;
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 只限制辅助连接；从实际连接成功的选项复制，保留 host、认证和 TLS。
+fn cancel_opts(opts: &OptsBuilder, timeout: Duration) -> OptsBuilder {
+    opts.clone().tcp_connect_timeout(Some(timeout)).read_timeout(Some(timeout)).write_timeout(Some(timeout))
+}
+
+fn kill_query(opts: OptsBuilder, id: u32) -> Result<(), String> {
+    let mut conn = Conn::new(opts).map_err(|e| e.to_string())?;
+    conn.query_drop(format!("KILL QUERY {id}")).map_err(|e| e.to_string())
+}
 
 pub struct MysqlDriver {
     conn: Conn,
@@ -167,7 +179,15 @@ impl Driver for MysqlDriver {
 
     fn execute(&mut self, sql: &str, sink: &mut dyn FnMut(ExecEvent) -> bool) -> Result<ExecSummary, String> {
         let mut sum = ExecSummary::default();
-        let mut res = self.conn.query_iter(sql).map_err(|e| e.to_string())?;
+        let mut res = match self.conn.query_iter(sql) {
+            Ok(res) => res,
+            // KILL QUERY 也可能在服务器返回首个结果包前发生（如 SELECT SLEEP）。
+            Err(mysql::Error::MySqlError(e)) if e.code == 1317 => {
+                sum.cancelled = true;
+                return Ok(sum);
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         let cols = res.columns();
         let cols = cols.as_ref();
         if cols.is_empty() {
@@ -235,13 +255,16 @@ impl Driver for MysqlDriver {
     }
 
     fn cancel_handle(&self) -> CancelHandle {
-        let id = self.conn.connection_id();
-        let opts = self.opts.clone();
+        let cancel = self.checked_cancel_handle();
         Arc::new(move || {
-            if let Ok(mut c) = Conn::new(opts.clone()) {
-                let _ = c.query_drop(format!("KILL QUERY {id}"));
-            }
+            let _ = cancel();
         })
+    }
+
+    fn checked_cancel_handle(&self) -> CheckedCancelHandle {
+        let id = self.conn.connection_id();
+        let opts = cancel_opts(&self.opts, CANCEL_TIMEOUT);
+        Arc::new(move || kill_query(opts.clone(), id))
     }
 }
 
@@ -249,6 +272,268 @@ impl Driver for MysqlDriver {
 mod tests {
     use super::*;
     use mysql::Value as M;
+
+    // 取消必须走真实 mysql 客户端和本地合成协议；错了会把 1317 显示成查询失败，或吞掉停止失败。
+    // 所有 listener 仅绑定回环地址，不使用环境里的数据库连接。
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn write_packet(stream: &mut TcpStream, seq: u8, payload: &[u8]) {
+        let len = payload.len() as u32;
+        stream.write_all(&[len as u8, (len >> 8) as u8, (len >> 16) as u8, seq]).unwrap();
+        stream.write_all(payload).unwrap();
+    }
+
+    fn read_packet(stream: &mut TcpStream) -> Vec<u8> {
+        let mut header = [0; 4];
+        stream.read_exact(&mut header).unwrap();
+        let len = header[0] as usize | (header[1] as usize) << 8 | (header[2] as usize) << 16;
+        let mut payload = vec![0; len];
+        stream.read_exact(&mut payload).unwrap();
+        payload
+    }
+
+    fn greeting(stream: &mut TcpStream) {
+        greeting_with_version(stream, 10);
+    }
+
+    fn greeting_with_version(stream: &mut TcpStream, version: u8) {
+        let caps = 0x0008_a201u32; // PROTOCOL_41、SECURE_CONNECTION、PLUGIN_AUTH 等
+        let mut payload = vec![version];
+        payload.extend_from_slice(b"8.0.36-synthetic\0");
+        payload.extend_from_slice(&42u32.to_le_bytes());
+        payload.extend_from_slice(b"12345678\0");
+        payload.extend_from_slice(&(caps as u16).to_le_bytes());
+        payload.push(45); // utf8mb4
+        payload.extend_from_slice(&2u16.to_le_bytes()); // autocommit
+        payload.extend_from_slice(&((caps >> 16) as u16).to_le_bytes());
+        payload.push(21);
+        payload.extend_from_slice(&[0; 10]);
+        payload.extend_from_slice(b"abcdefghijkl\0mysql_native_password\0");
+        write_packet(stream, 0, &payload);
+    }
+
+    fn handshake(stream: &mut TcpStream) {
+        greeting(stream);
+        let _response = read_packet(stream);
+        write_packet(stream, 2, &[0, 0, 0, 2, 0, 0, 0]);
+    }
+
+    fn error_packet(code: u16, message: &str) -> Vec<u8> {
+        let mut payload = vec![0xff];
+        payload.extend_from_slice(&code.to_le_bytes());
+        payload.extend_from_slice(b"#HY000");
+        payload.extend_from_slice(message.as_bytes());
+        payload
+    }
+
+    fn synthetic_opts(listener: &TcpListener) -> OptsBuilder {
+        OptsBuilder::new()
+            .ip_or_hostname(Some("127.0.0.1"))
+            .tcp_port(listener.local_addr().unwrap().port())
+            .prefer_socket(false)
+            .max_allowed_packet(Some(1024 * 1024))
+            .read_timeout(Some(Duration::from_secs(2)))
+            .write_timeout(Some(Duration::from_secs(2)))
+            .tcp_connect_timeout(Some(Duration::from_secs(2)))
+    }
+
+    #[test]
+    fn interrupted_before_query_iter_returns_is_cancelled_and_connection_is_reusable() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let opts = synthetic_opts(&listener);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            handshake(&mut stream);
+            assert_eq!(read_packet(&mut stream), b"\x03SELECT SLEEP(30)");
+            write_packet(&mut stream, 1, &error_packet(1317, "Query execution was interrupted"));
+            assert_eq!(read_packet(&mut stream), b"\x03DO 1");
+            write_packet(&mut stream, 1, &[0, 0, 0, 2, 0, 0, 0]);
+            assert_eq!(read_packet(&mut stream), b"\x01"); // COM_QUIT，只随客户端正常析构
+        });
+        let mut driver = MysqlDriver { conn: Conn::new(opts.clone()).unwrap(), opts };
+        let interrupted = driver.execute("SELECT SLEEP(30)", &mut |_| panic!("取消前不应发送结果"));
+        // 即便断言失败也正常关闭 socket，让合成服务线程结束。
+        let next = driver.execute("DO 1", &mut |_| true);
+        drop(driver);
+        server.join().unwrap();
+        let summary = interrupted.expect("1317 必须返回取消摘要而不是查询错误");
+        assert!(summary.cancelled);
+        assert_eq!(summary.rows_returned, 0);
+        assert!(!next.unwrap().cancelled);
+    }
+
+    #[test]
+    fn ordinary_query_error_is_returned_unchanged() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let opts = synthetic_opts(&listener);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            handshake(&mut stream);
+            assert_eq!(read_packet(&mut stream), b"\x03invalid SQL");
+            write_packet(&mut stream, 1, &error_packet(1064, "synthetic syntax error"));
+            assert_eq!(read_packet(&mut stream), b"\x01");
+        });
+        let mut driver = MysqlDriver { conn: Conn::new(opts.clone()).unwrap(), opts };
+        let result = driver.execute("invalid SQL", &mut |_| true);
+        drop(driver);
+        server.join().unwrap();
+        assert_eq!(result.unwrap_err(), "MySqlError { ERROR 1064 (HY000): synthetic syntax error }");
+    }
+
+    #[test]
+    fn cancel_timeouts_do_not_change_normal_query_or_other_connection_options() {
+        let cfg = ConnectionConfig::from_url("synthetic", "mysql://test:secret@127.0.0.1:3307/test").unwrap();
+        for tls in [None, Some(mysql::SslOpts::default().with_root_cert_path(Some(std::path::PathBuf::from("synthetic-ca.pem"))).with_danger_skip_domain_validation(true))] {
+            let opts = opts_of(&cfg).ssl_opts(tls).prefer_socket(false).init(vec!["SET @synthetic = 1"]);
+            let normal: mysql::Opts = opts.clone().into();
+            assert_eq!(normal.get_tcp_connect_timeout(), Some(Duration::from_secs(10)));
+            assert_eq!(normal.get_read_timeout(), None);
+            assert_eq!(normal.get_write_timeout(), None);
+            let cancelled: mysql::Opts = cancel_opts(&opts, CANCEL_TIMEOUT).into();
+            assert_eq!(cancelled.get_tcp_connect_timeout(), Some(Duration::from_secs(5)));
+            assert_eq!(cancelled.get_read_timeout(), Some(&Duration::from_secs(5)));
+            assert_eq!(cancelled.get_write_timeout(), Some(&Duration::from_secs(5)));
+            let restored: mysql::Opts = OptsBuilder::from_opts(cancelled)
+                .tcp_connect_timeout(normal.get_tcp_connect_timeout())
+                .read_timeout(normal.get_read_timeout().copied())
+                .write_timeout(normal.get_write_timeout().copied())
+                .into();
+            assert_eq!(restored, normal, "取消只准改三个超时，必须保留 host/TLS/认证/其他选项");
+            assert_eq!(mysql::Opts::from(opts), normal, "原选项不能被修改");
+        }
+    }
+
+    #[test]
+    fn cancel_connection_handshake_wait_is_bounded() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let opts = synthetic_opts(&listener);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            // 不发握手，直到客户端完成；红灯也最多阻塞 500ms，不拖慢测试。
+            let _ = done_rx.recv_timeout(Duration::from_millis(500));
+        });
+        let start = Instant::now();
+        let result = kill_query(cancel_opts(&opts, Duration::from_millis(80)), 42);
+        let elapsed = start.elapsed();
+        let _ = done_tx.send(());
+        server.join().unwrap();
+        eprintln!("synthetic handshake timeout elapsed={elapsed:?}, result={result:?}");
+        assert!(result.is_err(), "握手失败必须上报");
+        assert!(elapsed < Duration::from_millis(400), "辅助连接没有应用短测试预算: {elapsed:?}");
+    }
+
+    #[test]
+    fn cancel_connection_authentication_error_is_returned_unchanged() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let opts = synthetic_opts(&listener);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            greeting(&mut stream);
+            let _response = read_packet(&mut stream);
+            write_packet(&mut stream, 2, &error_packet(1045, "synthetic access denied"));
+        });
+        let result = kill_query(cancel_opts(&opts, Duration::from_secs(1)), 42);
+        server.join().unwrap();
+        assert_eq!(result.unwrap_err(), "MySqlError { ERROR 1045 (HY000): synthetic access denied }");
+    }
+
+    #[test]
+    fn cancel_connection_invalid_protocol_error_is_returned_unchanged() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let opts = synthetic_opts(&listener);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // 协议 v9 是已知无效输入；在发送任何认证/KILL 前就会被客户端拒绝。
+            greeting_with_version(&mut stream, 9);
+        });
+        let result = kill_query(cancel_opts(&opts, Duration::from_secs(1)), 42);
+        server.join().unwrap();
+        let expected = mysql::Error::DriverError(mysql::DriverError::UnsupportedProtocol(9)).to_string();
+        assert_eq!(result.unwrap_err(), expected);
+    }
+
+    #[test]
+    fn cancel_kill_error_is_returned_unchanged() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let opts = synthetic_opts(&listener);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            handshake(&mut stream);
+            assert_eq!(read_packet(&mut stream), b"\x03KILL QUERY 42");
+            write_packet(&mut stream, 1, &error_packet(1095, "synthetic kill denied"));
+            assert_eq!(read_packet(&mut stream), b"\x01");
+        });
+        let result = kill_query(cancel_opts(&opts, Duration::from_secs(1)), 42);
+        server.join().unwrap();
+        assert_eq!(result.unwrap_err(), "MySqlError { ERROR 1095 (HY000): synthetic kill denied }");
+    }
+
+    #[test]
+    fn cancel_kill_reply_wait_is_bounded() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let opts = synthetic_opts(&listener);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            handshake(&mut stream);
+            assert_eq!(read_packet(&mut stream), b"\x03KILL QUERY 42");
+            let _ = done_rx.recv_timeout(Duration::from_millis(500));
+        });
+        let start = Instant::now();
+        let result = kill_query(cancel_opts(&opts, Duration::from_millis(80)), 42);
+        let elapsed = start.elapsed();
+        let _ = done_tx.send(());
+        server.join().unwrap();
+        eprintln!("synthetic KILL reply timeout elapsed={elapsed:?}, result={result:?}");
+        assert!(result.is_err(), "KILL 不回应必须上报失败");
+        assert!(elapsed < Duration::from_millis(400), "KILL 回复等待没有应用短测试预算: {elapsed:?}");
+    }
+
+    #[test]
+    fn checked_and_legacy_handles_only_kill_query_and_keep_original_connection_alive() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let opts = synthetic_opts(&listener);
+        let server = thread::spawn(move || {
+            let (mut original, _) = listener.accept().unwrap();
+            original.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            handshake(&mut original);
+            for denied in [false, true, true] {
+                let (mut auxiliary, _) = listener.accept().unwrap();
+                auxiliary.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                handshake(&mut auxiliary);
+                assert_eq!(read_packet(&mut auxiliary), b"\x03KILL QUERY 42");
+                if denied {
+                    write_packet(&mut auxiliary, 1, &error_packet(1095, "synthetic kill denied"));
+                } else {
+                    write_packet(&mut auxiliary, 1, &[0, 0, 0, 2, 0, 0, 0]);
+                }
+                assert_eq!(read_packet(&mut auxiliary), b"\x01");
+            }
+            assert_eq!(read_packet(&mut original), b"\x03DO 1");
+            write_packet(&mut original, 1, &[0, 0, 0, 2, 0, 0, 0]);
+            assert_eq!(read_packet(&mut original), b"\x01");
+        });
+        let mut driver = MysqlDriver { conn: Conn::new(opts.clone()).unwrap(), opts };
+        let checked = driver.checked_cancel_handle();
+        let success = checked();
+        let denied = checked();
+        driver.cancel_handle()(); // 旧接口按约定忽略错误，但仍执行相同的 KILL QUERY。
+        let next = driver.execute("DO 1", &mut |_| true);
+        drop(driver);
+        server.join().unwrap();
+        assert_eq!(success, Ok(()));
+        assert_eq!(denied.unwrap_err(), "MySqlError { ERROR 1095 (HY000): synthetic kill denied }");
+        assert!(!next.unwrap().cancelled);
+    }
 
     /// 为什么测：MySQL 文本协议返回 Bytes，类型映射错了会让文本变成乱码/二进制，大无符号数溢出。
     #[test]

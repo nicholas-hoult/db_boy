@@ -5,6 +5,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use core_db::{AccessMode, ConnectionConfig, Engine, ExecSummary, SchemaKind, SchemaNode};
+use core_db::query_cancel::QueryCancel;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     input::{EditorState, Input, InputEvent, InputState, Editor},
@@ -38,6 +39,8 @@ mod bulkedit;
 mod snapshot;
 #[cfg(feature = "snapshot")]
 pub use snapshot::run as snapshot_run;
+#[cfg(all(test, feature = "snapshot"))]
+mod query_state_tests;
 
 actions!(db_boy, [RunQuery, RunAll, StopQuery, NewTab, CloseTab, OpenPalette, CloseModal, PaletteUp, PaletteDown, FindInResults]);
 
@@ -96,6 +99,9 @@ struct Tab {
     editor: Entity<EditorState>,
     table: Entity<TableState<GridDelegate>>,
     running: bool,
+    cancel: Option<QueryCancel>,
+    cancel_pending: bool,
+    cancel_error: Option<String>,
     /// 这次执行开始的时间：状态栏显示「已运行多久」
     started: Option<std::time::Instant>,
     queue: VecDeque<String>,
@@ -485,6 +491,21 @@ impl Shell {
         for e in events {
             dirty = true;
             match e {
+                Event::Started { tab, cancel } => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab && t.cancel.as_ref().is_some_and(|current| current.same_request(&cancel))) {
+                        t.started = Some(std::time::Instant::now());
+                    }
+                }
+                Event::CancelResult { tab, cancel, result } => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab && t.cancel.as_ref().is_some_and(|current| current.same_request(&cancel))) {
+                        if let Err(error) = result {
+                            t.cancel_pending = false;
+                            t.cancel_error = Some(error.clone());
+                            self.toast = Some(trf(self.lang, "status.cancel_failed", &[&error]));
+                            self.toast_ok = false;
+                        }
+                    }
+                }
                 Event::Connected { conn, cancel } => {
                     if let Some(s) = self.sessions.get_mut(&conn) {
                         s.state = ConnState::Ready;
@@ -618,7 +639,8 @@ impl Shell {
                 Event::Rows { tab, rows } => pending_rows.entry(tab).or_default().extend(rows),
                 Event::Done { tab: 0, result, .. } if self.kill_state.is_some() => self.after_kill(result, cx),
                 Event::Done { tab: 0, result, .. } => self.after_update(result, cx),
-                Event::Done { tab, result, elapsed_ms, truncated } => {
+                Event::Done { tab, cancel, result, elapsed_ms, truncated } => {
+                    if !self.tabs.iter().any(|t| t.id == tab && t.cancel.as_ref().is_some_and(|current| current.same_request(&cancel))) { continue; }
                     // 先把积压的行写入，再收尾
                     if let Some(rows) = pending_rows.remove(&tab) {
                         self.append_rows(tab, rows, cx);
@@ -668,6 +690,9 @@ impl Shell {
         let rows_in_buffer = self.tabs[ix].table.read(cx).delegate().buffer.len() as u64;
         let t = &mut self.tabs[ix];
         t.running = false;
+        t.cancel = None;
+        t.cancel_pending = false;
+        t.cancel_error = None;
         t.started = None;
         match &result {
             Ok(s) => {
@@ -922,7 +947,7 @@ impl Shell {
             }
         }));
         let n = self.tabs.len() + 1;
-        self.tabs.push(Tab { id, title: n.to_string(), conn, editor, table, running: false, started: None, queue: VecDeque::new(), summary: None, affected: None, error: None, cancelled: false, base_sql: None, order: vec![], filter, selected: None, lint: (0, 0, 0), applied_filter: String::new(), catalog, _subs: subs });
+        self.tabs.push(Tab { id, title: n.to_string(), conn, editor, table, running: false, cancel: None, cancel_pending: false, cancel_error: None, started: None, queue: VecDeque::new(), summary: None, affected: None, error: None, cancelled: false, base_sql: None, order: vec![], filter, selected: None, lint: (0, 0, 0), applied_filter: String::new(), catalog, _subs: subs });
         self.refresh_lint(id, cx);
         self.refresh_catalogs();
         self.active = self.tabs.len() - 1;
@@ -963,15 +988,30 @@ impl Shell {
     }
 
     fn stop(&mut self, ix: usize) {
-        if let Some(t) = self.tabs.get_mut(ix) {
-            t.queue.clear();
-            if t.running {
-                if let Some(c) = t.conn.as_ref().and_then(|c| self.sessions.get(c)).and_then(|s| s.worker.cancel.clone()) {
-                    std::thread::spawn(move || c());
-                }
-            }
+        let Some(t) = self.tabs.get_mut(ix) else { return };
+        t.queue.clear();
+        if !t.running || t.cancel_pending { return; }
+        let Some(cancel) = t.cancel.clone() else { return };
+        if cancel.cancel_queued() {
+            t.running = false;
+            t.cancel = None;
+            t.started = None;
+            t.cancelled = true;
+            t.cancel_error = None;
+            self.last_sql.remove(&t.id);
+            return;
         }
+        if !cancel.request() { return; }
+        t.cancel_pending = true;
+        t.cancel_error = None;
+        let events = self.events_tx.clone();
+        let tab = t.id;
+        std::thread::spawn(move || {
+            let result = cancel.invoke();
+            let _ = events.send(Event::CancelResult { tab, cancel, result });
+        });
     }
+
 
     /// 当前活动标签用的连接 id：标签绑定的，否则第一个已连接的
     fn tab_conn(&self, ix: usize) -> Option<String> {
@@ -1094,8 +1134,12 @@ impl Shell {
         let Some(conn) = self.tab_conn(ix) else { return };
         let Some(sess) = self.sessions.get(&conn) else { return };
         let t = &mut self.tabs[ix];
+        let cancel = QueryCancel::default();
         t.running = true;
-        t.started = Some(std::time::Instant::now());
+        t.cancel = Some(cancel.clone());
+        t.cancel_pending = false;
+        t.cancel_error = None;
+        t.started = None;
         t.error = None;
         t.summary = None;
         t.affected = None;
@@ -1105,7 +1149,16 @@ impl Shell {
             table.refresh(cx);
         });
         self.last_sql.insert(t.id, sql.clone());
-        let _ = sess.worker.tx.send(Cmd::Execute { tab: t.id, sql, limit: ROW_LIMIT });
+        let tab = t.id;
+        if sess.worker.tx.send(Cmd::Execute { tab, sql, limit: ROW_LIMIT, cancel }).is_err() {
+            // #24：工作线程已退出，不会再发 Done；不能让标签永久停留在执行中。
+            let error = self.t("err.target_closed").to_string();
+            if let Some(sess) = self.sessions.get_mut(&conn) {
+                sess.state = ConnState::Failed(error.clone());
+                sess.worker.cancel = None;
+            }
+            self.finish(tab, Err(error), 0, false, cx);
+        }
         cx.notify();
     }
 
@@ -1282,7 +1335,7 @@ impl Shell {
         self.update_origin = Some(tab);
         if let Some(conn) = self.tab_conn(tab) {
             if let Some(s) = self.sessions.get(&conn) {
-                let _ = s.worker.tx.send(Cmd::Execute { tab: 0, sql, limit: 1 });
+                let _ = s.worker.tx.send(Cmd::Execute { tab: 0, sql, limit: 1, cancel: QueryCancel::default() });
             }
         }
         cx.notify();
@@ -1843,6 +1896,7 @@ impl Shell {
     fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let running = self.tabs.get(self.active).is_some_and(|t| t.running);
+        let cancelling = self.tabs.get(self.active).is_some_and(|t| t.cancel_pending);
         let active_conn = self.tabs.get(self.active).and_then(|t| t.conn.clone());
         let chips: Vec<_> = self
             .connections
@@ -1859,7 +1913,7 @@ impl Shell {
             .border_b_1()
             .border_color(theme.border)
             .child(if running {
-                Button::new("stop").danger().small().icon(IconName::Square).label(self.t("editor.stop")).on_click(cx.listener(|this, _, _, cx| {
+                Button::new("stop").danger().small().icon(IconName::Square).disabled(cancelling).label(self.t(if cancelling { "status.cancelling" } else { "editor.stop" })).on_click(cx.listener(|this, _, _, cx| {
                     this.stop(this.active);
                     cx.notify();
                 }))
@@ -2076,6 +2130,9 @@ impl Shell {
         let theme = cx.theme().clone();
         let tab = self.tabs.get(self.active);
         let text: String = match tab {
+            Some(t) if t.running && t.cancel_error.is_some() => trf(self.lang, "status.cancel_failed", &[t.cancel_error.as_deref().unwrap_or_default()]),
+            Some(t) if t.running && t.cancel_pending => self.t("status.cancelling").to_string(),
+            Some(t) if t.running && t.started.is_none() => self.t("status.queued").to_string(),
             Some(t) if t.running => {
                 // 已读取的行数随流式到达实时增长；还没有行时只显示时长
                 let rows = t.table.read(cx).delegate().buffer.len();

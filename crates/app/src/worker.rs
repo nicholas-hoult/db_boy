@@ -4,6 +4,7 @@
 use core_db::{CancelHandle, Column, ConnectionConfig, Driver, ExecEvent, ExecSummary, SchemaNode, SchemaPath, Value};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
+use core_db::query_cancel::QueryCancel;
 
 /// 传输批次的特殊标签：中间批次只关心错误，结尾的空批次表示目标库已执行完
 pub const TRANSFER_BATCH: u64 = u64::MAX - 1;
@@ -26,7 +27,7 @@ pub enum DumpTarget {
 
 pub enum Cmd {
     Schema { path: SchemaPath },
-    Execute { tab: u64, sql: String, limit: usize },
+    Execute { tab: u64, sql: String, limit: usize, cancel: QueryCancel },
     /// 依次执行多条语句（导入等），任何一条失败即停止
     Batch { tab: u64, statements: Vec<String> },
     /// 结构变更脚本：依次执行，失败即停。能回滚的引擎放进一个事务（要么全成要么不动），
@@ -43,7 +44,9 @@ pub enum Event {
     Schema { conn: String, path: SchemaPath, result: Result<Vec<SchemaNode>, String> },
     Columns { tab: u64, columns: Vec<Column> },
     Rows { tab: u64, rows: Vec<Vec<Value>> },
-    Done { tab: u64, result: Result<ExecSummary, String>, elapsed_ms: u64, truncated: bool },
+    Done { tab: u64, cancel: QueryCancel, result: Result<ExecSummary, String>, elapsed_ms: u64, truncated: bool },
+    Started { tab: u64, cancel: QueryCancel },
+    CancelResult { tab: u64, cancel: QueryCancel, result: Result<(), String> },
     TestResult { ok: Result<(), String> },
     /// 表头点击排序：0 = 取消，1 = 升序，2 = 降序
     Sort { tab: u64, col: usize, dir: u8 },
@@ -196,15 +199,25 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
                 }
                 let _ = events.send(Event::BatchDone { tab, result: failed.map_or(Ok(done), Err) });
             }
-            Cmd::Execute { tab, sql, limit } => {
+            Cmd::Execute { tab, sql, limit, cancel } => {
                 let started = Instant::now();
+                if !cancel.start(driver.checked_cancel_handle()) {
+                    cancel.finish();
+                    let _ = events.send(Event::Done { tab, cancel: cancel.clone(), result: Ok(ExecSummary { cancelled: true, ..Default::default() }), elapsed_ms: 0, truncated: false });
+                    continue;
+                }
+                let _ = events.send(Event::Started { tab, cancel: cancel.clone() });
                 let mut sent: usize = 0;
                 let mut truncated = false;
                 let ev = events.clone();
                 let run_once = |driver: &mut Box<dyn Driver>, sent: &mut usize, truncated: &mut bool| {
+                    if cancel.requested() {
+                        return Ok(ExecSummary { cancelled: true, ..Default::default() });
+                    }
                     driver.execute(&sql, &mut |e| match e {
-                    ExecEvent::Columns(columns) => ev.send(Event::Columns { tab, columns }).is_ok(),
+                    ExecEvent::Columns(columns) => !cancel.requested() && ev.send(Event::Columns { tab, columns }).is_ok(),
                     ExecEvent::Rows(mut rows) => {
+                        if cancel.requested() { return false; }
                         if *sent + rows.len() > limit {
                             rows.truncate(limit - *sent);
                             *truncated = true;
@@ -219,17 +232,27 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
                 // 断线：一律先把连接修好（否则这条连接会一直是死的，用户重试同一条写语句会反复失败）；
                 // 只有读语句、且还没有返回过任何行时才自动重试一次，写语句重试可能造成重复数据，交给用户确认
                 if let Err(e) = &result {
-                    if core_db::reconnect::is_connection_lost(e) {
+                    if !cancel.requested() && core_db::reconnect::is_connection_lost(e) {
+                        // 重连前解除旧句柄，并等待在途取消返回；新句柄不能被旧请求复用。
+                        cancel.prepare_retry();
                         let kind = if cfg.engine == core_db::Engine::Redis { core_db::redis_cmd::redis_kind(&sql) } else { sqlkit::classify::classify(&sql) };
                         let retry = core_db::reconnect::safe_to_retry(kind) && sent == 0;
                         let e = e.clone();
                         if let Some(d) = reconnect(&cfg, &events) {
                             driver = d;
-                            result = if retry { run_once(&mut driver, &mut sent, &mut truncated) } else { Err(sqlkit::errcode::coded(format!("{e}（连接已断开，已自动重新连接；这条语句没有自动重试，请确认后重新执行）"), "err.conn_lost_healed", &[&e])) };
+                            result = if retry && cancel.start(driver.checked_cancel_handle()) {
+                                let _ = events.send(Event::Started { tab, cancel: cancel.clone() });
+                                run_once(&mut driver, &mut sent, &mut truncated)
+                            } else if cancel.requested() {
+                                Ok(ExecSummary { cancelled: true, ..Default::default() })
+                            } else {
+                                Err(sqlkit::errcode::coded(format!("{e}（连接已断开，已自动重新连接；这条语句没有自动重试，请确认后重新执行）"), "err.conn_lost_healed", &[&e]))
+                            };
                         }
                     }
                 }
-                let _ = events.send(Event::Done { tab, result, elapsed_ms: started.elapsed().as_millis() as u64, truncated });
+                cancel.finish();
+                let _ = events.send(Event::Done { tab, cancel, result, elapsed_ms: started.elapsed().as_millis() as u64, truncated });
             }
         }
     }
@@ -278,7 +301,7 @@ mod tests {
     /// 发一条语句给工作线程，等它的 Done，顺便记下期间有没有收到 Reconnected
     fn run_on(w: &Worker, rx: &Receiver<Event>, sql: &str) -> (Result<ExecSummary, String>, bool) {
         const TAB: u64 = 7;
-        let _ = w.tx.send(Cmd::Execute { tab: TAB, sql: sql.to_string(), limit: 100 });
+        let _ = w.tx.send(Cmd::Execute { tab: TAB, sql: sql.to_string(), limit: 100, cancel: QueryCancel::default() });
         let mut reconnected = false;
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
         loop {
