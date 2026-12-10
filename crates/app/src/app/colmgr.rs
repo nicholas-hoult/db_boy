@@ -95,6 +95,12 @@ impl Shell {
             .py_3()
             .border_t_1()
             .border_color(theme.border)
+            .child(Button::new("col-none").ghost().small().label(self.t("grid.hide_all")).on_click(cx.listener(move |this, _, _, cx| {
+                this.edit_layout(tab, cx, |l, all| {
+                    l.hide_all(all);
+                    true
+                });
+            })))
             .child(Button::new("col-all").ghost().small().label(self.t("grid.show_all")).on_click(cx.listener(move |this, _, _, cx| {
                 this.edit_layout(tab, cx, |l, _| {
                     l.show_all();

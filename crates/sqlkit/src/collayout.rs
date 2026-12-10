@@ -50,6 +50,12 @@ impl ColumnLayout {
         self.hidden.clear();
     }
 
+    /// 全部隐藏。和逐列切换不同：这是明确的批量操作，允许网格暂时没有列。
+    /// 固定状态保留，之后「全部显示」仍会把固定列放在前面。
+    pub fn hide_all(&mut self, all: &[String]) {
+        self.hidden = all.to_vec();
+    }
+
     /// 显示顺序：固定列在前（按原列序），其余按原列序；隐藏的列不出现。
     /// 返回的是"数据里的列序号"，下标 i 就是显示层的第 i 列。
     pub fn visible_order(&self, names: &[String]) -> Vec<usize> {
@@ -168,6 +174,20 @@ mod tests {
         l.show_all();
         assert!(l.hidden.is_empty());
         assert!(l.is_pinned("c"));
+    }
+
+    #[test]
+    fn hide_all_hides_every_column_until_show_all() {
+        let mut l = ColumnLayout::default();
+        let all = names(&["a", "b", "c"]);
+        l.toggle_pinned("b");
+        l.hide_all(&all);
+        assert_eq!(l.visible_order(&all), Vec::<usize>::new());
+        assert!(all.iter().all(|n| l.is_hidden(n)));
+        l.show_all();
+        assert_eq!(l.visible_order(&all), vec![1, 0, 2]);
+        l.hide_all(&[]);
+        assert!(l.hidden.is_empty());
     }
 
     #[test]
