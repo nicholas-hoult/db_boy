@@ -1,0 +1,29 @@
+crates/app/src/app/colmgr.rs
+  s_3754a7f7a0f7d8::t_b25dbb2bc41aac 98-103
+crates/i18n/src/tables.rs
+  s_3754a7f7a0f7d8::t_c0643029b42352 1597
+  s_3754a7f7a0f7d8::t_b34833ef994784 487
+  s_3754a7f7a0f7d8::t_6de1512bde9b99 1227
+  s_3754a7f7a0f7d8::t_b503de663a7cc1 117
+  s_3754a7f7a0f7d8::t_08aa2ac354e41f 857
+crates/sqlkit/src/collayout.rs
+  s_3754a7f7a0f7d8::t_0f4d5d1df43c4a 180-192
+  s_3754a7f7a0f7d8::t_bd7fd4aa2e5709 53-58
+  s_3754a7f7a0f7d8::t_8fac77df7f13d1 179
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2-bit.2+419f699",
+  "base_commit_sha": "abf0832cf019fa842e377d45baa0d9bc9be756b5",
+  "prompts": {},
+  "sessions": {
+    "s_3754a7f7a0f7d8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "5839e31b-8acb-44d3-888e-8a310bc38899",
+        "model": "grok-4.7"
+      },
+      "human_author": "hoult <295512785+nicholas-hoult@users.noreply.github.com>"
+    }
+  }
+}
