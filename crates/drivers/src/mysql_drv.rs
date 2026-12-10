@@ -21,6 +21,12 @@ fn kill_query(opts: OptsBuilder, id: u32) -> Result<(), String> {
     conn.query_drop(format!("KILL QUERY {id}")).map_err(|e| e.to_string())
 }
 
+// #20：Database 限定浏览范围；留空才枚举全部库。它不是跨库 SQL 的权限边界。
+fn database_nodes(database: &str, enumerate: impl FnOnce() -> Result<Vec<String>, String>) -> Result<Vec<SchemaNode>, String> {
+    let names = if database.is_empty() { enumerate()? } else { vec![database.to_string()] };
+    Ok(names.into_iter().map(|name| SchemaNode::new(SchemaKind::Database, name)).collect())
+}
+
 pub struct MysqlDriver {
     conn: Conn,
     opts: OptsBuilder,
@@ -145,8 +151,10 @@ impl Driver for MysqlDriver {
         let esc = |s: &str| s.replace('\\', "\\\\").replace('\'', "''");
         match path.len() {
             0 => {
-                let v: Vec<String> = self.conn.query("select schema_name from information_schema.schemata order by 1").map_err(|e| e.to_string())?;
-                Ok(v.into_iter().map(|n| SchemaNode::new(SchemaKind::Database, n)).collect())
+                let opts = mysql::Opts::from(self.opts.clone());
+                database_nodes(opts.get_db_name().unwrap_or_default(), || {
+                    self.conn.query("select schema_name from information_schema.schemata order by 1").map_err(|e| e.to_string())
+                })
             }
             1 => {
                 let v: Vec<(String, String)> = self
@@ -535,6 +543,47 @@ mod tests {
         assert!(!next.unwrap().cancelled);
     }
 
+    // #20：单独测试库树范围，不依赖 MySQL 服务。错了时界面会忽略 Database，列出服务器上的全部库。
+    #[test]
+    fn configured_database_excludes_other_databases() {
+        let nodes = database_nodes("shop", || Ok(vec!["account".into(), "shop".into(), "mysql".into()])).unwrap();
+        assert_eq!(nodes, vec![SchemaNode::new(SchemaKind::Database, "shop")]);
+        assert!(nodes[0].expandable);
+    }
+
+    #[test]
+    fn configured_database_skips_server_enumeration() {
+        let nodes = database_nodes("shop", || Err("不应枚举全部库".into())).unwrap();
+        assert_eq!(nodes, vec![SchemaNode::new(SchemaKind::Database, "shop")]);
+    }
+
+    #[test]
+    fn configured_database_preserves_its_exact_name() {
+        for database in ["Sales", "客户库", "a'b\\c", " shop "] {
+            let nodes = database_nodes(database, || Ok(vec!["other".into()])).unwrap();
+            assert_eq!(nodes, vec![SchemaNode::new(SchemaKind::Database, database)]);
+        }
+    }
+
+    #[test]
+    fn empty_database_keeps_server_enumeration() {
+        let names = vec!["account".to_string(), "shop".to_string()];
+        let nodes = database_nodes("", || Ok(names.clone())).unwrap();
+        assert_eq!(nodes, names.into_iter().map(|name| SchemaNode::new(SchemaKind::Database, name)).collect::<Vec<_>>());
+        assert!(database_nodes("", || Ok(vec![])).unwrap().is_empty());
+        assert_eq!(database_nodes("", || Err("无权枚举".into())), Err("无权枚举".into()));
+    }
+
+    #[test]
+    fn connection_options_keep_configured_database() {
+        let mut cfg = ConnectionConfig::new("test", "test", core_db::Engine::Mysql);
+        cfg.database = "shop".into();
+        let opts = mysql::Opts::from(opts_of(&cfg));
+        assert_eq!(opts.get_db_name(), Some("shop"));
+        cfg.database.clear();
+        assert_eq!(mysql::Opts::from(opts_of(&cfg)).get_db_name(), None);
+    }
+
     /// 为什么测：MySQL 文本协议返回 Bytes，类型映射错了会让文本变成乱码/二进制，大无符号数溢出。
     #[test]
     fn credentials_errors_are_not_retried_in_another_transport() {
@@ -581,6 +630,32 @@ mod tests {
         assert_eq!(convert_typed(b("nan"), T::MYSQL_TYPE_DOUBLE), Value::Text("nan".into()));
         assert_eq!(convert_typed(M::NULL, T::MYSQL_TYPE_LONG), Value::Null);
         assert_eq!(convert_typed(M::Int(5), T::MYSQL_TYPE_LONG), Value::Int(5));
+    }
+
+    // #20：真实驱动路径验证默认库、根节点和表列表一致。只读元数据，不创建或删除库表。
+    #[test]
+    #[ignore]
+    fn live_database_scope() {
+        let url = std::env::var("DBBOY_TEST_MYSQL_URL").expect("缺少 DBBOY_TEST_MYSQL_URL");
+        let mut cfg = ConnectionConfig::from_url("t", &url).unwrap();
+        assert!(!cfg.database.is_empty(), "测试 URL 必须指定数据库");
+        let mut d = MysqlDriver::connect(&cfg).unwrap();
+        let current: Option<String> = d.conn.query_first("select database()").unwrap();
+        assert_eq!(current.as_deref(), Some(cfg.database.as_str()));
+        let expected = vec![SchemaNode::new(SchemaKind::Database, cfg.database.clone())];
+        assert_eq!(d.schema(&vec![]).unwrap(), expected);
+        let tables = d.schema(&vec![cfg.database.clone()]).unwrap();
+        assert!(tables.iter().all(|n| matches!(n.kind, SchemaKind::Table | SchemaKind::View)));
+
+        cfg.database.clear();
+        let mut server = MysqlDriver::connect(&cfg).unwrap();
+        let all = server.schema(&vec![]).unwrap();
+        assert!(all.contains(&expected[0]));
+        // 手动 USE 只改变 SQL 默认库，不应把连接的库树范围也悄悄切走。
+        if let Some(other) = all.iter().find(|n| n.name != expected[0].name) {
+            d.conn.query_drop(format!("USE `{}`", other.name.replace('`', "``"))).unwrap();
+            assert_eq!(d.schema(&vec![]).unwrap(), expected);
+        }
     }
 
     /// `DBBOY_TEST_MYSQL_URL=mysql://u:p@h/db cargo test -p drivers -- --ignored`
