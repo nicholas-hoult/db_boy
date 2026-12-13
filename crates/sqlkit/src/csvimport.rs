@@ -106,7 +106,8 @@ pub fn parse_csv(text: &str, delim: char) -> Result<CsvTable, String> {
         push_rec(&mut rec, &mut field, was_quoted, &mut records);
     }
     let mut it = records.into_iter();
-    let header = it.next().ok_or_else(|| crate::errcode::coded("没有表头", "err.csv_no_header", &[]))?;
+    // 和 Excel 导入一样规范化表头（#1，12-14 按推荐默认）：空白 / 重名表头原样拿去建表会报错
+    let header = normalize_header(&it.next().ok_or_else(|| crate::errcode::coded("没有表头", "err.csv_no_header", &[]))?);
     let n = header.len();
     let rows = it
         .map(|mut r| {
@@ -398,6 +399,30 @@ mod tests {
 
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// 为什么测：CSV 的表头原来原样返回，空白 / 重名表头拿去 CREATE TABLE 会报错（Excel 导入早就规范化了）。
+    #[test]
+    fn csv_headers_are_normalized_like_excel_ones() {
+        let t = parse_csv("id,,name,Name, age \n1,2,3,4,5\n", ',').unwrap();
+        assert_eq!(t.header, v(&["id", "col2", "name", "Name_2", "age"]));
+        assert_eq!(t.rows, vec![v(&["1", "2", "3", "4", "5"])], "数据行不受影响");
+    }
+
+    #[test]
+    fn csv_clean_headers_and_short_rows_are_unchanged() {
+        let t = parse_csv("a,b,c\n1\n", ',').unwrap();
+        assert_eq!(t.header, v(&["a", "b", "c"]));
+        assert_eq!(t.rows, vec![v(&["1", "", ""])], "短行补齐到表头宽度");
+    }
+
+    #[test]
+    fn csv_normalized_headers_make_a_valid_create_table() {
+        let t = parse_csv("id,,id\n1,2,3\n", ',').unwrap();
+        let sql = create_table_sql(Dialect::Sqlite, "t", &t.header, &[Inferred::Text, Inferred::Text, Inferred::Text]);
+        for name in ["\"id\"", "\"col2\"", "\"id_2\""] {
+            assert!(sql.contains(name), "{name} 应在建表语句里：{sql}");
+        }
     }
 
     #[test]
