@@ -123,9 +123,11 @@ impl Store {
     }
 
     pub fn history(&self, search: &str, limit: i64) -> Result<Vec<HistoryItem>, String> {
-        let mut st = self.db.prepare("select id,conn_id,sql,at_ms,elapsed_ms,rows,ok from history where sql like '%' || ?1 || '%' order by at_ms desc, id desc limit ?2").map_err(|e| e.to_string())?;
+        // 搜索词按字面匹配：`%` / `_` 是 LIKE 的通配符，搜 `100%` 或 `user_id` 不能把别的语句也带出来
+        let pattern = format!("%{}%", search.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        let mut st = self.db.prepare("select id,conn_id,sql,at_ms,elapsed_ms,rows,ok from history where sql like ?1 escape '\\' order by at_ms desc, id desc limit ?2").map_err(|e| e.to_string())?;
         let v = st
-            .query_map(params![search, limit], |r| Ok(HistoryItem { id: r.get(0)?, conn_id: r.get(1)?, sql: r.get(2)?, at_ms: r.get(3)?, elapsed_ms: r.get(4)?, rows: r.get(5)?, ok: r.get(6)? }))
+            .query_map(params![pattern, limit], |r| Ok(HistoryItem { id: r.get(0)?, conn_id: r.get(1)?, sql: r.get(2)?, at_ms: r.get(3)?, elapsed_ms: r.get(4)?, rows: r.get(5)?, ok: r.get(6)? }))
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
@@ -260,6 +262,21 @@ mod tests {
     }
 
     /// 同一条 SQL 在不同连接、不同时间执行是不同的历史，不能被误当成重复。
+    #[test]
+    fn history_search_matches_wildcard_characters_literally() {
+        // 搜索词里的 `%` `_` 原来是 LIKE 通配符：搜 `user_id` 会带出 `userXid`，搜 `100%` 会带出所有含 100 的语句
+        let s = store();
+        for (i, q) in ["select user_id from t", "select userXid from t", "update t set p = 100%", "update t set p = 1000", "select 'a\\b'", "select 'ab'"].iter().enumerate() {
+            s.add_history(&hist("c", q, i as i64)).unwrap();
+        }
+        let find = |k: &str| s.history(k, 10).unwrap().into_iter().map(|h| h.sql).collect::<Vec<_>>();
+        assert_eq!(find("user_id"), ["select user_id from t"]);
+        assert_eq!(find("100%"), ["update t set p = 100%"]);
+        assert_eq!(find("a\\b"), ["select 'a\\b'"]);
+        assert_eq!(find("").len(), 6, "空搜索词仍然返回全部");
+        assert_eq!(find("USERXID"), ["select userXid from t"], "仍然不分大小写");
+    }
+
     #[test]
     fn history_dedup_distinguishes_connection_and_time() {
         let s = store();
