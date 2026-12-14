@@ -21,17 +21,33 @@ where
         return Vec::new();
     }
     let needle_l = if opts.case_sensitive { needle.to_string() } else { needle.to_lowercase() };
+    let needle_ascii = needle_l.is_ascii();
     let mut out = Vec::new();
     for r in 0..rows {
         for &c in cols {
             let Some(t) = text_at(r, c) else { continue };
-            let hit = if opts.case_sensitive { t.contains(&needle_l) } else { t.to_lowercase().contains(&needle_l) };
+            let hit = if opts.case_sensitive { t.contains(&needle_l) } else { contains_ignore_case(&t, &needle_l, needle_ascii) };
             if hit {
                 out.push((r, c));
             }
         }
     }
     out
+}
+
+/// 不区分大小写的子串判断，`needle_l` 已转小写。
+/// 为什么有快路径（12-14 实测）：100 万行 × 5 列搜索时，每格 `to_lowercase()` 分配一次，整轮 735 ms，输入每个字符都卡一下。
+/// 关键字和单元格都是 ASCII（绝大多数数据）时按字节比较，不分配；任一方含非 ASCII 走原来的 Unicode 折叠
+/// （不能一律走快路径：开尔文符号 K 转小写后是 ASCII 的 k，原行为能搜到）。
+fn contains_ignore_case(hay: &str, needle_l: &str, needle_ascii: bool) -> bool {
+    if !(needle_ascii && hay.is_ascii()) {
+        return hay.to_lowercase().contains(needle_l);
+    }
+    let (h, n) = (hay.as_bytes(), needle_l.as_bytes());
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 /// 方向
@@ -114,6 +130,26 @@ mod tests {
         let g = vec![vec![Some("ÄPFEL".to_string())]];
         let m = find_matches(1, &[0], |r, c| g[r][c].clone(), "äpf", SearchOpts::default());
         assert_eq!(m, vec![(0, 0)]);
+    }
+
+    #[test]
+    fn ascii_fast_path_agrees_with_unicode_folding() {
+        // 快路径只能更快，不能改结果：逐对比较「原来的做法」
+        let hays = ["", "a", "Alice", "ALICE's friend", "xxALIxx", "ÄPFEL", "straße", "İstanbul", "\u{212A}elvin", "kelvin", "日本語 Alice", "tail ali"];
+        let needles = ["a", "ali", "ALI", "ice", "e", "ß", "ss", "äpf", "k", "kelvin", "语", "zzz", "alice's friend!!"];
+        for h in hays {
+            for n in needles {
+                let nl = n.to_lowercase();
+                let want = h.to_lowercase().contains(&nl);
+                assert_eq!(contains_ignore_case(h, &nl, nl.is_ascii()), want, "hay={h:?} needle={n:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn kelvin_sign_still_matches_ascii_k() {
+        let g = vec![vec![Some("\u{212A}elvin".to_string())]];
+        assert_eq!(find_matches(1, &[0], |r, c| g[r][c].clone(), "kelvin", SearchOpts::default()), vec![(0, 0)]);
     }
 
     #[test]
