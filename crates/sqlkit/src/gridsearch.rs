@@ -148,7 +148,7 @@ mod tests {
 
     #[test]
     fn kelvin_sign_still_matches_ascii_k() {
-        let g = vec![vec![Some("\u{212A}elvin".to_string())]];
+        let g = [[Some("\u{212A}elvin".to_string())]];
         assert_eq!(find_matches(1, &[0], |r, c| g[r][c].clone(), "kelvin", SearchOpts::default()), vec![(0, 0)]);
     }
 

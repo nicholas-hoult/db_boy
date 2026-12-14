@@ -74,7 +74,7 @@ pub fn classify(sql: &str) -> Kind {
     // WITH：看括号外的最终语句关键字
     let head = if first == "with" {
         let mut depth = 0i32;
-        let mut last = "select";
+        let last = "select";
         let mut cur = String::new();
         let mut found = None;
         for ch in clean.chars().chain(std::iter::once(' ')) {
@@ -97,12 +97,14 @@ pub fn classify(sql: &str) -> Kind {
                 }
             }
         }
-        match found {
-            Some(f) => {
-                last = Box::leak(f.into_boxed_str());
-                last
-            }
-            None => last,
+        // 返回 &'static str：原来对每次 WITH 查询都 Box::leak 一个字符串，用一天泄漏一天
+        match found.as_deref() {
+            Some("insert") => "insert",
+            Some("update") => "update",
+            Some("delete") => "delete",
+            Some("merge") => "merge",
+            Some("values") => "values",
+            _ => last,
         }
     } else {
         first

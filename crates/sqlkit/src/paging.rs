@@ -17,13 +17,61 @@ pub struct Query {
 }
 
 fn clean_base(base: &str) -> Result<String, String> {
-    let b = base.trim().trim_end_matches(';').trim().to_string();
-    if crate::split::split(&b).len() > 1 {
+    // 用拆分结果而不是 trim_end_matches(';')：`select 1; -- 备注` 这类「分号后面还有注释」也只算一条，
+    // 而且拆出来的语句不带结尾分号（带着分号包进子查询会直接报语法错）
+    let mut stmts = crate::split::split(base);
+    if stmts.len() > 1 {
         return Err(crate::errcode::coded("只能对单条查询排序/过滤", "err.page_single", &[]));
     }
+    let b = stmts.pop().map(|s| s.text).unwrap_or_default();
     match crate::classify::leading_keyword(&b).as_str() {
         "select" | "with" => Ok(b),
         _ => Err(crate::errcode::coded("只有 SELECT 查询可以排序/过滤", "err.page_select", &[])),
+    }
+}
+
+/// 语句是否以未结束的行注释收尾（`select * from t -- 最近的`）。
+/// 包进子查询时右括号会被这条注释吞掉，数据库报语法错——点列头排序、翻页数总数都会中招。
+fn ends_in_line_comment(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\'' | b'"' | b'`' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                if i >= b.len() {
+                    return true;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// 把基础查询包成 `(…)`；结尾是行注释时先换行，免得右括号被吞
+fn subquery(base: &str) -> String {
+    if ends_in_line_comment(base) {
+        format!("({base}\n)")
+    } else {
+        format!("({base})")
     }
 }
 
@@ -74,7 +122,7 @@ pub fn build(d: Dialect, q: &Query) -> Result<String, String> {
     if filter.is_none() && q.order.is_empty() && q.limit.is_none() && q.offset == 0 {
         return Ok(base);
     }
-    let mut sql = format!("SELECT * FROM ({base}) AS _q");
+    let mut sql = format!("SELECT * FROM {} AS _q", subquery(&base));
     if let Some(f) = filter {
         sql.push_str(&format!(" WHERE {f}"));
     }
@@ -96,7 +144,7 @@ pub fn build(d: Dialect, q: &Query) -> Result<String, String> {
 }
 
 pub fn count_query(base: &str) -> Result<String, String> {
-    Ok(format!("SELECT COUNT(*) FROM ({}) AS _q", clean_base(base)?))
+    Ok(format!("SELECT COUNT(*) FROM {} AS _q", subquery(&clean_base(base)?)))
 }
 
 #[cfg(test)]
@@ -151,6 +199,29 @@ mod tests {
     fn blank_filter_is_ignored() {
         let query = Query { base: "select 1".into(), filter: Some("   ".into()), ..Default::default() };
         assert_eq!(build(Dialect::Postgres, &query).unwrap(), "select 1");
+    }
+
+    #[test]
+    fn trailing_line_comment_does_not_swallow_the_closing_paren() {
+        // 用户在查询末尾写了注释，再点列头排序：右括号不能落在注释里
+        let query = Query { base: "select * from t -- 最近的".into(), order: vec![("id".into(), true)], ..Default::default() };
+        assert_eq!(build(Dialect::Postgres, &query).unwrap(), "SELECT * FROM (select * from t -- 最近的\n) AS _q ORDER BY \"id\" DESC");
+        assert_eq!(count_query("select 1 -- c").unwrap(), "SELECT COUNT(*) FROM (select 1 -- c\n) AS _q");
+    }
+
+    #[test]
+    fn comment_markers_inside_strings_or_closed_comments_add_no_newline() {
+        assert_eq!(count_query("select '--' from t").unwrap(), "SELECT COUNT(*) FROM (select '--' from t) AS _q");
+        assert_eq!(count_query("select 1 /* x -- y */").unwrap(), "SELECT COUNT(*) FROM (select 1 /* x -- y */) AS _q");
+        assert_eq!(count_query("select 1 -- c\nfrom t").unwrap(), "SELECT COUNT(*) FROM (select 1 -- c\nfrom t) AS _q");
+    }
+
+    #[test]
+    fn semicolon_followed_by_a_comment_is_still_one_statement() {
+        let query = Query { base: "select * from t; -- done".into(), limit: Some(10), ..Default::default() };
+        assert_eq!(build(Dialect::Postgres, &query).unwrap(), "SELECT * FROM (select * from t) AS _q LIMIT 10");
+        assert_eq!(count_query("select 1;;").unwrap(), "SELECT COUNT(*) FROM (select 1) AS _q");
+        assert!(count_query("select 1; select 2").is_err());
     }
 
     #[test]
