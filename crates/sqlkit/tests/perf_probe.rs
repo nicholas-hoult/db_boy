@@ -64,3 +64,39 @@ fn probe() {
     let _ = ty;
     t("detect_delimiter", || sqlkit::csvimport::detect_delimiter(&csv));
 }
+
+#[test]
+#[ignore]
+fn probe_more() {
+    // 美元引用：pg_dump 风格，N 个函数体
+    for n in [2_000usize, 8_000] {
+        let mut dq = String::new();
+        for i in 0..n {
+            dq.push_str(&format!("CREATE FUNCTION f{i}() RETURNS int AS $$ BEGIN RETURN {i}; END $$ LANGUAGE plpgsql;\n"));
+        }
+        eprintln!("dollar script bytes = {} ({n} blocks)", dq.len());
+        t(&format!("format dollar-quote {n} blocks"), || sqlkit::format::format(&dq));
+        t(&format!("split dollar-quote {n} blocks"), || sqlkit::split::split(&dq));
+    }
+    // 超长 IN 列表
+    let inlist = format!("select * from t where id in ({})", (0..100_000).map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+    t("format IN list 100k", || sqlkit::format::format(&inlist));
+    // 数据比对：20 万行 × 6 列，改动 1%
+    use sqlkit::datadiff::{compare, sync_sql, DataTable, SyncOpts};
+    let cols: Vec<String> = ["id", "a", "b", "c", "d", "e"].iter().map(|s| s.to_string()).collect();
+    let mk = |shift: i64| DataTable {
+        columns: cols.clone(),
+        rows: (0..200_000i64)
+            .map(|i| vec![Lit::Int(i), Lit::Text(format!("n{i}")), Lit::Float(i as f64 + 0.5), Lit::Null, Lit::Text("x".into()), Lit::Int(if i % 100 == 0 { i + shift } else { i })])
+            .collect(),
+    };
+    let (src, dst) = (mk(0), mk(1));
+    let d = t("datadiff::compare 200k×6", || compare(&src, &dst, &["id".to_string()]).unwrap());
+    eprintln!("changed={}", d.changed.len());
+    t("datadiff::sync_sql", || sync_sql(Dialect::Postgres, "\"t\"", &d, SyncOpts::default()));
+    // 其它
+    let big = vec![0xABu8; 65536];
+    t("hexview::dump 64KB", || sqlkit::hexview::dump(&big, 65536, 16));
+    let cjk = "数据库管理器 db_boy 结果".repeat(200_000);
+    t("display_width 5MB", || sqlkit::collayout::display_width(&cjk));
+}

@@ -319,6 +319,16 @@ mod tests {
     }
 
     #[test]
+    fn dollar_quoted_bodies_stay_verbatim() {
+        // 美元引用里的关键字 / 分号 / 多字节字符原样保留；没有结束标记时吞到末尾（与 split 一致）
+        let out = format("select $$ select  from; 中文 $$, 1");
+        assert_eq!(out, "SELECT $$ select  from; 中文 $$,\n  1;\n");
+        let tagged = format("do $b$ x $$ y $b$");
+        assert_eq!(tagged, "do $b$ x $$ y $b$;\n");
+        assert_eq!(format("select $z$ open"), "SELECT $z$ open;\n");
+    }
+
+    #[test]
     fn cast_and_concat_operators() {
         assert_eq!(format("select a::int, b||c from t"), "SELECT a::int,\n  b || c\nFROM t;\n");
     }

@@ -54,6 +54,8 @@ pub fn split(sql: &str) -> Vec<Stmt> {
                 }
                 i += 2;
             }
+            // 标识符中间的 `$`（PG 允许 `a$b$`）不是美元引用的开头
+            b'$' if i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') => i += 1,
             b'$' => {
                 // $tag$ ... $tag$
                 let mut j = i + 1;
@@ -157,6 +159,15 @@ mod tests {
         assert!(t[0].starts_with("create function") && t[0].ends_with("plpgsql"));
         let tagged = "do $body$ select ';' $body$; select 3";
         assert_eq!(texts(tagged), vec!["do $body$ select ';' $body$", "select 3"]);
+    }
+
+    #[test]
+    fn dollar_inside_an_identifier_does_not_open_a_quote() {
+        // PG 标识符里可以带 `$`：`a$b$` 是列名，不是 `$b$` 引用的开头，后面的分号照常切分
+        assert_eq!(texts("select 1 as a$b$; select 2"), vec!["select 1 as a$b$", "select 2"]);
+        assert_eq!(texts("select x$1, y$1 from t; select 2"), vec!["select x$1, y$1 from t", "select 2"]);
+        // 真正的美元引用不受影响（前面是空白 / 括号 / 等号）
+        assert_eq!(texts("select($$a;b$$); select 2"), vec!["select($$a;b$$)", "select 2"]);
     }
 
     #[test]
