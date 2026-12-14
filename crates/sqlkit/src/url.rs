@@ -20,9 +20,11 @@ fn pct_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
+        // 只认 `%` 后面紧跟两个十六进制数字。不能用 `&s[i + 1..i + 3]` 切 &str：`%` 后面是中文等多字节字符时
+        // 切在字符中间会 panic（`100%中文` 的密码粘进来整个程序崩）；`from_str_radix` 还会把 `+1` 当成合法数字。
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            if let (Some(h), Some(l)) = ((b[i + 1] as char).to_digit(16), (b[i + 2] as char).to_digit(16)) {
+                out.push((h * 16 + l) as u8);
                 i += 3;
                 continue;
             }
@@ -125,6 +127,19 @@ mod tests {
         assert_eq!(u.password.as_deref(), Some("p@ss:w/rd"));
         assert_eq!(u.host.as_deref(), Some("127.0.0.1"));
         assert_eq!(u.port, None);
+    }
+
+    #[test]
+    fn a_bare_percent_is_kept_and_never_panics() {
+        // `%` 后面是多字节字符：原来按字节切 &str 会在字符中间 panic
+        assert_eq!(parse("postgres://u:100%25%E4%B8%AD@h/db").unwrap().password.as_deref(), Some("100%中"));
+        assert_eq!(parse("postgres://u:100%中文@h/db").unwrap().password.as_deref(), Some("100%中文"));
+        assert_eq!(parse("postgres://u:a%é@h/db").unwrap().password.as_deref(), Some("a%é"));
+        // 不是合法十六进制的 `%xx` 原样保留（`+1` 不能被当成 0x01）
+        assert_eq!(parse("postgres://u:a%+1b@h/db").unwrap().password.as_deref(), Some("a%+1b"));
+        assert_eq!(parse("postgres://u:a%zzb%4@h/db").unwrap().password.as_deref(), Some("a%zzb%4"));
+        // 末尾刚好是完整的 `%41`
+        assert_eq!(parse("postgres://u:x%41@h/db").unwrap().password.as_deref(), Some("xA"));
     }
 
     #[test]
