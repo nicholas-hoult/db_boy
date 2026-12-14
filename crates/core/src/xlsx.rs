@@ -48,7 +48,7 @@ pub fn write_xlsx<'a>(path: &Path, sheet: &str, cols: &[Column], rows: impl Iter
                 Value::Int(i) => ws.write_string(row, col, i.to_string()).map(|_| ()), // 超过 2^53 会丢精度，按文本写
                 Value::Float(f) if f.is_finite() => ws.write_number(row, col, *f).map(|_| ()),
                 Value::Float(_) => continue,
-                other => ws.write_string(row, col, clip(&other.display())).map(|_| ()),
+                other => ws.write_string(row, col, clip(&crate::export::plain_full(other))).map(|_| ()),
             }
             .map_err(|e| e.to_string())?;
         }
@@ -140,5 +140,16 @@ mod tests {
         let e = write_xlsx(&p, "s", &cols(), it).unwrap_err();
         assert!(e.contains("CSV"), "{e}");
         assert!(!p.exists(), "出错时不能留下半截文件");
+    }
+    /// 为什么测：`Value::display()` 对二进制只留前 32 字节（给网格看的），xlsx 导出直接用它，BLOB 列会被截成 `0x… (40 B)`。
+    #[test]
+    fn blobs_are_written_as_full_hex() {
+        let p = std::env::temp_dir().join(format!("dbboy-xlsx-blob-{}.xlsx", std::process::id()));
+        let big: Vec<u8> = (0..40u8).collect();
+        let rows = vec![vec![Value::Int(1), Value::Bytes(big.into()), Value::Null, Value::Null]];
+        write_xlsx(&p, "s", &cols(), rows.iter()).unwrap();
+        let strings = read_entry(&p, "xl/sharedStrings.xml");
+        assert!(strings.contains("0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627"), "{strings}");
+        let _ = std::fs::remove_file(p);
     }
 }

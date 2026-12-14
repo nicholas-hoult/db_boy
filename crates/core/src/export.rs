@@ -77,7 +77,7 @@ fn hex(b: &[u8]) -> String {
 
 /// 导出文本：二进制给完整十六进制。`Value::display()` 只留前 32 字节（给网格看的），
 /// 用它导出会让 BLOB 列悄悄被截断。
-fn plain_full(v: &Value) -> String {
+pub(crate) fn plain_full(v: &Value) -> String {
     match v {
         Value::Bytes(b) => format!("0x{}", hex(b)),
         other => other.to_plain(),
