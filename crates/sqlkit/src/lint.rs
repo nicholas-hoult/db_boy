@@ -118,7 +118,8 @@ fn tokenize(d: Dialect, sql: &str, out: &mut Vec<Finding>) -> Vec<Tok> {
                 }
                 toks.push(Tok { kind: if q == b'\'' { T::Str } else { T::Ident }, start, end: i });
             }
-            b'$' if !mysql => {
+            // 标识符中间的 `$`（PG 允许 `a$b$`）不是美元引用的开头，否则后面整段都被当成字符串而漏掉诊断
+            b'$' if !mysql && !(i > 0 && is_word_byte(b[i - 1])) => {
                 let mut j = i + 1;
                 while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
                     j += 1;
@@ -319,6 +320,15 @@ mod tests {
         assert_eq!(f[0].code, "eq_null");
         assert_eq!(f[0].severity, Severity::Warn);
         assert_eq!(slice(sql, &f[0]), "= NULL");
+    }
+
+    #[test]
+    fn dollar_inside_an_identifier_does_not_swallow_the_rest() {
+        // PG 标识符里可以带 `$`：`a$b$` 不是美元引用的开头；原来后面整段被当成字符串，诊断全漏
+        assert_eq!(pg("select a$b$ from t where c = null"), vec!["eq_null"]);
+        // 真正的美元引用里的内容仍然不扫
+        assert_eq!(pg("select $$ where c = null $$"), Vec::<&str>::new());
+        assert_eq!(pg("select 1 where c = $q$ x $q$ and d = null"), vec!["eq_null"]);
     }
 
     #[test]

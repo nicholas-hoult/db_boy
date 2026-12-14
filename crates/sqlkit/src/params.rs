@@ -51,6 +51,8 @@ pub fn scan(sql: &str) -> Vec<Span> {
                 }
                 i += 2;
             }
+            // 标识符中间的 `$`（`a$b$`）不是美元引用的开头
+            b'$' if i > 0 && ident_char(b[i - 1]) => i += 1,
             // 美元引用：$tag$ … $tag$（tag 可为空）
             b'$' => {
                 let mut j = i + 1;
@@ -189,6 +191,14 @@ mod tests {
     fn ignores_dollar_quoted_bodies() {
         assert!(n("create function f() returns int as $$ select :a $$ language sql").is_empty());
         assert!(n("do $body$ begin perform :a; end $body$").is_empty());
+    }
+
+    #[test]
+    fn dollar_inside_an_identifier_does_not_hide_later_params() {
+        // PG / MySQL 标识符里可以带 `$`：`a$b$` 不是美元引用的开头。原来后面整段被当成引用体，
+        // `:id` 没被识别，执行时数据库收到字面的 `:id` 报语法错
+        assert_eq!(n("select a$b$ from t where x = :id"), vec!["id"]);
+        assert_eq!(n("select x$1 from t where y = :a"), vec!["a"]);
     }
 
     #[test]
