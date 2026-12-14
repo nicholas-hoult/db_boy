@@ -47,7 +47,7 @@ pub fn iso_to_ms(s: &str) -> Option<i64> {
         return None;
     }
     // 小数位按"秒的小数"取前 3 位并右补零：".12" 是 120 毫秒，不是 12 毫秒
-    let ms: i64 = if frac.is_empty() { 0 } else { format!("{:0<3}", &frac[..frac.len().min(3)]).parse().ok()? };
+    let ms: i64 = if frac.is_empty() { 0 } else { format!("{:0<3}", frac.chars().take(3).collect::<String>()).parse().ok()? };
     // 公历日期 → 自 1970-01-01 起的天数（Howard Hinnant 的 days_from_civil）
     let y2 = if mo <= 2 { y - 1 } else { y };
     let era = y2.div_euclid(400);
@@ -58,8 +58,15 @@ pub fn iso_to_ms(s: &str) -> Option<i64> {
     Some(((days * 24 + h) * 60 + mi) * 60_000 + se * 1000 + ms)
 }
 
+/// provider / driver 是 DBeaver 自己写的标识，可信；URL 里的库名、主机名可能带着别的引擎的名字
+/// （MySQL 连到名为 `postgres_backup` 的库，原来会被认成 Postgres，导入后连到完全不同的引擎）。
+/// 所以先看前两者，认不出再只看 URL 的协议部分（`jdbc:xxx`）。
 fn engine_of(provider: &str, driver: &str, url: &str) -> Option<Engine> {
-    let all = format!("{provider} {driver} {url}").to_lowercase();
+    engine_in(&format!("{provider} {driver}")).or_else(|| engine_in(&url.splitn(3, ':').take(2).collect::<Vec<_>>().join(":")))
+}
+
+fn engine_in(text: &str) -> Option<Engine> {
+    let all = text.to_lowercase();
     if all.contains("postgres") || all.contains("cockroach") {
         Some(Engine::Postgres)
     } else if all.contains("mysql") || all.contains("mariadb") {
@@ -485,6 +492,31 @@ mod tests {
         "lite": {"provider":"sqlite","driver":"sqlite_jdbc","name":"notes","configuration":{"url":"jdbc:sqlite:/Users/me/notes.db"}},
         "ora": {"provider":"oracle","driver":"oracle_thin","name":"legacy","configuration":{"host":"o"}}
       }}"#;
+
+    #[test]
+    fn engine_comes_from_provider_not_from_names_inside_the_url() {
+        // MySQL 连到名为 postgres_backup 的库：原来整串里搜 "postgres" 会认成 Postgres
+        let j = r#"{"connections":{
+            "a":{"provider":"mysql","driver":"mysql8","name":"m","configuration":{"host":"h","url":"jdbc:mysql://h:3306/postgres_backup"}},
+            "b":{"provider":"sqlite","driver":"sqlite_jdbc","name":"s","configuration":{"url":"jdbc:sqlite:/data/mysql_dump.db"}},
+            "c":{"provider":"oracle","driver":"oracle_thin","name":"o","configuration":{"url":"jdbc:oracle:thin:@h/postgres"}},
+            "d":{"name":"u","configuration":{"url":"jdbc:postgresql://h/mysql"}}}}"#;
+        let r = parse_dbeaver(j).unwrap();
+        let by = |n: &str| r.connections.iter().find(|c| c.name == n).map(|c| c.engine);
+        assert_eq!(by("m"), Some(Engine::Mysql));
+        assert_eq!(by("s"), Some(Engine::Sqlite));
+        assert_eq!(by("o"), None, "Oracle 要进 skipped，不能因为库名带 postgres 被认成 Postgres");
+        assert!(r.skipped.iter().any(|x| x.contains("o（")), "{:?}", r.skipped);
+        // provider / driver 都没写时，退回看 URL 的协议部分
+        assert_eq!(by("u"), Some(Engine::Postgres));
+    }
+
+    #[test]
+    fn timestamps_with_multibyte_fraction_are_rejected_not_panicking() {
+        // 小数位里有多字节字符：原来 `&frac[..3]` 切在字符中间会 panic
+        assert_eq!(iso_to_ms("2026-10-15T17:26:06.éééZ"), None);
+        assert_eq!(iso_to_ms("2026-10-15T17:26:06.12Z"), iso_to_ms("2026-10-15T17:26:06Z").map(|t| t + 120));
+    }
 
     #[test]
     fn maps_engines_hosts_ports_and_folders() {
