@@ -62,7 +62,35 @@ fn json_value(v: &Value) -> String {
         Value::Float(f) if f.is_finite() => f.to_string(),
         Value::Float(_) => "null".into(),
         Value::Json(s) => s.to_string(), // 已是合法 JSON 文本
+        Value::Bytes(_) => json_str(&plain_full(v)),
         other => json_str(&other.display()),
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        s.push_str(&format!("{x:02x}"));
+    }
+    s
+}
+
+/// 导出文本：二进制给完整十六进制。`Value::display()` 只留前 32 字节（给网格看的），
+/// 用它导出会让 BLOB 列悄悄被截断。
+fn plain_full(v: &Value) -> String {
+    match v {
+        Value::Bytes(b) => format!("0x{}", hex(b)),
+        other => other.to_plain(),
+    }
+}
+
+/// INSERT 里的值。二进制必须写成各方言的二进制字面量写回原字节
+/// （不能走 `to_lit` 的文本：那是展示用的截断文本，写回去就成了一段 `'0xab…'` 字符串）。
+fn lit_sql(d: Dialect, v: &Value) -> String {
+    match (v, d) {
+        (Value::Bytes(b), Dialect::Postgres) => format!("'\\x{}'::bytea", hex(b)),
+        (Value::Bytes(b), _) => format!("X'{}'", hex(b)),
+        _ => literal(d, &to_lit(v)),
     }
 }
 
@@ -84,7 +112,7 @@ pub fn export<'a>(fmt: Format, d: Dialect, table: &str, cols: &[Column], rows: i
             let sep = if fmt == Format::Csv { ',' } else { '\t' };
             out(&format!("{}\n", cols.iter().map(|c| csv_field(&c.name, sep)).collect::<Vec<_>>().join(&sep.to_string())));
             for r in rows {
-                out(&format!("{}\n", r.iter().map(|v| csv_field(&v.to_plain(), sep)).collect::<Vec<_>>().join(&sep.to_string())));
+                out(&format!("{}\n", r.iter().map(|v| csv_field(&plain_full(v), sep)).collect::<Vec<_>>().join(&sep.to_string())));
             }
         }
         Format::Json => {
@@ -106,7 +134,7 @@ pub fn export<'a>(fmt: Format, d: Dialect, table: &str, cols: &[Column], rows: i
         Format::Insert => {
             let names = cols.iter().map(|c| d.quote_ident(&c.name)).collect::<Vec<_>>().join(", ");
             for r in rows {
-                let vals = r.iter().map(|v| literal(d, &to_lit(v))).collect::<Vec<_>>().join(", ");
+                let vals = r.iter().map(|v| lit_sql(d, v)).collect::<Vec<_>>().join(", ");
                 out(&format!("INSERT INTO {} ({names}) VALUES ({vals});\n", d.quote_ident(table)));
             }
         }
@@ -118,7 +146,7 @@ pub fn insert_statements(d: Dialect, table: &str, cols: &[Column], rows: &[Vec<V
     let names = cols.iter().map(|c| d.quote_ident(&c.name)).collect::<Vec<_>>().join(", ");
     rows.chunks(per_stmt.max(1))
         .map(|chunk| {
-            let vals = chunk.iter().map(|r| format!("({})", r.iter().map(|v| literal(d, &to_lit(v))).collect::<Vec<_>>().join(", "))).collect::<Vec<_>>().join(", ");
+            let vals = chunk.iter().map(|r| format!("({})", r.iter().map(|v| lit_sql(d, v)).collect::<Vec<_>>().join(", "))).collect::<Vec<_>>().join(", ");
             format!("INSERT INTO {} ({names}) VALUES {vals};", d.quote_ident(table))
         })
         .collect()
@@ -202,5 +230,39 @@ mod tests {
         assert!(s.contains("VALUES (3, NULL);"));
         let m = export_string(Format::Insert, Dialect::Mysql, "t", &cols(), vec![vec![Value::Int(1), Value::Text("it's \\".into())]].iter());
         assert_eq!(m, "INSERT INTO `t` (`id`, `note`) VALUES (1, 'it''s \\\\');\n");
+    }
+    // 二进制列：导出 / 备份必须带上全部字节。`display()` 只留前 32 字节（给网格看的），
+    // 原来 CSV / JSON 被截断成 `0x…… (40 B)`，INSERT 写成一段文本，整库导出再导入后 BLOB 全坏了。
+    fn blob_rows() -> (Vec<Column>, Vec<Vec<Value>>) {
+        let c = vec![Column { name: "id".into(), type_name: String::new() }, Column { name: "b".into(), type_name: String::new() }];
+        let big: Vec<u8> = (0..40u8).collect();
+        (c, vec![vec![Value::Int(1), Value::Bytes(big.into())], vec![Value::Int(2), Value::Bytes(vec![0xde, 0xad].into())], vec![Value::Int(3), Value::Bytes(Vec::<u8>::new().into())]])
+    }
+    const BIG_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627";
+
+    #[test]
+    fn csv_and_json_keep_every_byte_of_a_blob() {
+        let (c, r) = blob_rows();
+        let csv = export_string(Format::Csv, Dialect::Sqlite, "t", &c, r.iter());
+        assert_eq!(csv, format!("id,b\n1,0x{BIG_HEX}\n2,0xdead\n3,0x\n"));
+        let json = export_string(Format::Json, Dialect::Sqlite, "t", &c, r.iter());
+        assert!(json.contains(&format!(r#"{{"id":1,"b":"0x{BIG_HEX}"}}"#)), "{json}");
+        assert!(json.contains(r#"{"id":2,"b":"0xdead"}"#), "{json}");
+    }
+
+    #[test]
+    fn insert_writes_blobs_back_as_binary_literals() {
+        let (c, r) = blob_rows();
+        let pg = export_string(Format::Insert, Dialect::Postgres, "t", &c, r.iter());
+        assert!(pg.contains(&format!("VALUES (1, '\\x{BIG_HEX}'::bytea);")), "{pg}");
+        assert!(pg.contains("VALUES (2, '\\xdead'::bytea);") && pg.contains("VALUES (3, '\\x'::bytea);"), "{pg}");
+        for d in [Dialect::Sqlite, Dialect::Mysql] {
+            let s = export_string(Format::Insert, d, "t", &c, r.iter());
+            assert!(s.contains(&format!("VALUES (1, X'{BIG_HEX}');")) && s.contains("VALUES (2, X'dead');") && s.contains("VALUES (3, X'');"), "{s}");
+        }
+        // 整库导出走的是多行 INSERT
+        let multi = insert_statements(Dialect::Mysql, "t", &c, &r, 10);
+        assert_eq!(multi.len(), 1);
+        assert!(multi[0].contains(&format!("(1, X'{BIG_HEX}'), (2, X'dead'), (3, X'')")), "{}", multi[0]);
     }
 }
