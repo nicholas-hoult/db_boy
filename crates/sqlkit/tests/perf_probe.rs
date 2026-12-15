@@ -100,3 +100,31 @@ fn probe_more() {
     let cjk = "数据库管理器 db_boy 结果".repeat(200_000);
     t("display_width 5MB", || sqlkit::collayout::display_width(&cjk));
 }
+
+#[test]
+#[ignore]
+fn probe_schema() {
+    use sqlkit::diff::{ColumnDef, ForeignKey, TableDef};
+    let mk = |n: usize, shift: usize| -> Vec<TableDef> {
+        (0..n)
+            .map(|i| TableDef {
+                name: format!("table_{}", i + shift),
+                columns: (0..30).map(|c| ColumnDef { name: format!("col_{c}"), type_name: "int".into(), nullable: true, default: None, pk: c == 0 }).collect(),
+                indexes: vec![],
+                foreign_keys: vec![ForeignKey { columns: vec!["col_1".into()], ref_table: format!("table_{}", (i * 7 + 1) % n + shift), ref_columns: vec!["col_0".into()] }],
+            })
+            .collect()
+    };
+    for n in [1000usize, 3000, 6000] {
+        let (a, b) = (mk(n, 0), mk(n, 10));
+        let ch = t(&format!("diff {n} tables (10 differ)"), || sqlkit::diff::diff(&a, &b));
+        eprintln!("changes={}", ch.len());
+        t(&format!("er::layout {n} tables"), || sqlkit::er::layout(&a));
+        t(&format!("inspect::dictionary_markdown {n} tables"), || sqlkit::inspect::dictionary_markdown("db", &a));
+    }
+    use sqlkit::datagen::{generate, GenColumn};
+    let gc = |n: &str, ty: &str| GenColumn { name: n.into(), type_name: ty.into(), nullable: true, pk: false };
+    let cols = vec![gc("id", "int"), gc("name", "varchar"), gc("city", "text"), gc("amount", "numeric"), gc("created_at", "timestamp"), gc("ok", "boolean")];
+    let out = t("datagen 200k rows × 6 cols", || generate(Dialect::Postgres, "t", &cols, 200_000, 42, 0, 500));
+    eprintln!("stmts={}", out.len());
+}
