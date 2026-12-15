@@ -32,19 +32,35 @@ pub struct RawFk {
 }
 
 pub fn assemble(tables: &[String], cols: Vec<RawCol>, idxs: Vec<RawIdx>, fks: Vec<RawFk>) -> Vec<TableDef> {
+    // 先按表名分组再装配：原来每张表都把全部列 / 索引 / 外键扫一遍，是「表数 × 行数」——
+    // 3000 张表 9 万列要 4.7 秒，6000 张表 22 秒（连接大库后一直卡在加载表结构）。
+    // 分组保持各自的原始顺序（调用方保证列顺序），所以结果和原来逐表过滤完全一致。
+    use std::collections::HashMap;
+    let mut cols_by: HashMap<&str, Vec<&RawCol>> = HashMap::new();
+    for c in &cols {
+        cols_by.entry(c.table.as_str()).or_default().push(c);
+    }
+    let mut idxs_by: HashMap<&str, Vec<&RawIdx>> = HashMap::new();
+    for r in &idxs {
+        idxs_by.entry(r.table.as_str()).or_default().push(r);
+    }
+    let mut fks_by: HashMap<&str, Vec<&RawFk>> = HashMap::new();
+    for r in &fks {
+        fks_by.entry(r.table.as_str()).or_default().push(r);
+    }
     tables
         .iter()
         .map(|t| {
-            let columns = cols.iter().filter(|c| &c.table == t).map(|c| ColumnDef { name: c.name.clone(), type_name: c.type_name.clone(), nullable: c.nullable, default: c.default.clone(), pk: c.pk }).collect();
+            let columns = cols_by.get(t.as_str()).into_iter().flatten().map(|c| ColumnDef { name: c.name.clone(), type_name: c.type_name.clone(), nullable: c.nullable, default: c.default.clone(), pk: c.pk }).collect();
             let mut indexes: Vec<IndexDef> = vec![];
-            for r in idxs.iter().filter(|r| &r.table == t) {
+            for r in idxs_by.get(t.as_str()).into_iter().flatten() {
                 match indexes.iter_mut().find(|i| i.name == r.index) {
                     Some(i) => i.columns.push(r.column.clone()),
                     None => indexes.push(IndexDef { name: r.index.clone(), columns: vec![r.column.clone()], unique: r.unique }),
                 }
             }
             let mut foreign_keys: Vec<(String, ForeignKey)> = vec![];
-            for r in fks.iter().filter(|r| &r.table == t) {
+            for r in fks_by.get(t.as_str()).into_iter().flatten() {
                 match foreign_keys.iter_mut().find(|(n, _)| *n == r.constraint) {
                     Some((_, f)) => {
                         f.columns.push(r.column.clone());
@@ -90,6 +106,23 @@ mod tests {
         assert_eq!(defs[0].foreign_keys.len(), 2);
         assert_eq!(defs[0].foreign_keys[0].columns, ["a1", "a2"]);
         assert_eq!(defs[0].foreign_keys[0].ref_columns, ["x", "y"]);
+    }
+
+    #[test]
+    fn rows_of_unlisted_tables_are_ignored_and_interleaved_rows_keep_their_order() {
+        let i = |t: &str, n: &str, c: &str| RawIdx { table: t.into(), index: n.into(), column: c.into(), unique: false };
+        let defs = assemble(
+            &["a".into(), "b".into()],
+            vec![rc("a", "a1", false), rc("zzz", "ghost", false), rc("b", "b1", false), rc("a", "a2", false), rc("b", "b2", false)],
+            vec![i("b", "ix", "b2"), i("a", "ix", "a1"), i("b", "ix", "b1"), i("a", "ix", "a2")],
+            vec![],
+        );
+        assert_eq!(defs.len(), 2, "没列出的表不出现");
+        assert_eq!(defs[0].columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["a1", "a2"]);
+        assert_eq!(defs[1].columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["b1", "b2"]);
+        // 同名索引在不同表里各自是一个索引，列顺序按各自出现的顺序
+        assert_eq!(defs[0].indexes[0].columns, ["a1", "a2"]);
+        assert_eq!(defs[1].indexes[0].columns, ["b2", "b1"]);
     }
 
     #[test]
