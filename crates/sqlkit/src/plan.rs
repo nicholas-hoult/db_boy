@@ -56,6 +56,9 @@ pub fn parse_pg(lines: &[String]) -> Plan {
             plan.nodes.push(pg_node(0, text));
         } else if indent == 0 {
             plan.footer.push(text.to_string());
+        } else if !plan.footer.is_empty() {
+            // 收尾部分的缩进行（`JIT:` 下面的 `Functions: 3` / `Options: …`）属于收尾，不能挂到最后一个计划节点上
+            plan.footer.push(format!("  {text}"));
         } else if let Some(last) = plan.nodes.last_mut() {
             last.detail.push(text.to_string());
         }
@@ -330,5 +333,24 @@ Planning Time: 0.1 ms";
     fn hottest_is_none_without_costs() {
         assert_eq!(hottest(&parse_sqlite(&[(1, 0, "SCAN t".to_string()), (2, 0, "SCAN u".to_string())]).nodes), None);
         assert_eq!(hottest(&parse_pg(&lines("A  (cost=0.00..1.00 rows=1 width=4)")).nodes), None);
+    }
+    #[test]
+    fn indented_lines_after_the_footer_stay_in_the_footer() {
+        // 开了 JIT 的真实 EXPLAIN ANALYZE：`JIT:` 下面缩进的几行属于收尾，原来被当成最后一个节点的附加行
+        let lines: Vec<String> = [
+            "Seq Scan on t  (cost=0.00..5.00 rows=100 width=4) (actual time=0.01..0.05 rows=100 loops=1)",
+            "Planning Time: 0.1 ms",
+            "JIT:",
+            "  Functions: 3",
+            "  Options: Inlining false, Optimization false",
+            "Execution Time: 12.3 ms",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let p = parse_pg(&lines);
+        assert_eq!(p.nodes.len(), 1);
+        assert!(p.nodes[0].detail.is_empty(), "{:?}", p.nodes[0].detail);
+        assert_eq!(p.footer, ["Planning Time: 0.1 ms", "JIT:", "  Functions: 3", "  Options: Inlining false, Optimization false", "Execution Time: 12.3 ms"]);
     }
 }
