@@ -45,9 +45,12 @@ pub(crate) fn strip_literals(sql: &str) -> String {
                 i += 2;
                 out.push(' ');
             }
-            c => {
-                out.push(c as char);
-                i += 1;
+            _ => {
+                // 按字符推进：`b[i] as char` 会把 UTF-8 的每个字节当成一个 Latin-1 字符，
+                // 中文 / 日文标识符被拆成乱码（补全认不出 `订单`，长度也和原文对不上）
+                let ch = sql[i..].chars().next().unwrap_or(' ');
+                out.push(ch);
+                i += ch.len_utf8();
             }
         }
     }
@@ -173,5 +176,11 @@ mod tests {
     fn unknown_is_other() {
         assert_eq!(classify("vacuum"), Kind::Other);
         assert_eq!(classify(""), Kind::Other);
+    }
+    #[test]
+    fn strip_literals_keeps_non_ascii_text_intact() {
+        // 原来逐字节转成 Latin-1 字符：`名字` 变成乱码，长度也变了
+        assert_eq!(strip_literals("select 名字 -- c\n from 表"), "select 名字 \n from 表");
+        assert_eq!(strip_literals("select 'x' , 名 from t"), "select   , 名 from t");
     }
 }

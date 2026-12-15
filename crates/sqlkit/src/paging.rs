@@ -80,14 +80,9 @@ fn check_filter(f: &str) -> Result<(), String> {
     if crate::split::split(f).len() > 1 {
         return Err(crate::errcode::coded("过滤条件里不能包含多条语句", "err.filter_multi", &[]));
     }
-    let stripped = crate::classify::strip_literals(f);
-    // strip_literals 已去掉注释内容，原文更长说明里面有注释
-    if stripped.len() != f.len() && (f.contains("--") || f.contains("/*")) {
-        let outside = stripped.replace(' ', "");
-        let _ = outside;
-        if has_comment_outside_quotes(f) {
-            return Err(crate::errcode::coded("过滤条件里不能包含注释", "err.filter_comment", &[]));
-        }
+    // 直接判断，不再靠「去掉字面量后的长度和原文是否相等」来猜：非 ASCII 字符会让两边长度恰好对上，注释就漏过去了
+    if has_comment_outside_quotes(f) {
+        return Err(crate::errcode::coded("过滤条件里不能包含注释", "err.filter_comment", &[]));
     }
     Ok(())
 }
@@ -192,6 +187,18 @@ mod tests {
         assert!(build(Dialect::Postgres, &query).is_err());
         // 分号在字符串里是允许的
         let ok = Query { base: "select 1".into(), filter: Some("a = 'x;y'".into()), ..Default::default() };
+        assert!(build(Dialect::Postgres, &ok).is_ok());
+    }
+
+    #[test]
+    fn filter_comment_is_refused_even_with_non_ascii_text() {
+        // 原来靠「去掉字面量后长度是否和原文相等」判断有没有注释：`名=1--x` 里中文逐字节展开 +3、注释 -3，
+        // 长度恰好相等，注释漏过检查，会把后面的 ORDER BY / 右括号吞掉
+        for f in ["名=1--x", "a = 1 -- 备注", "名 = 1 /* x */", "a = '中' -- c"] {
+            let q = Query { base: "select 1".into(), filter: Some(f.into()), ..Default::default() };
+            assert!(build(Dialect::Postgres, &q).is_err(), "{f}");
+        }
+        let ok = Query { base: "select 1".into(), filter: Some("名 = '-- 不是注释' and 年 > 1".into()), ..Default::default() };
         assert!(build(Dialect::Postgres, &ok).is_ok());
     }
 

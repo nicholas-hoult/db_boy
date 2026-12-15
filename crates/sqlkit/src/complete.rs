@@ -187,6 +187,17 @@ mod tests {
     }
 
     #[test]
+    fn non_ascii_identifiers_complete_like_ascii_ones() {
+        // 中文 / 日文表名、列名：原来预处理把它们拆成乱码，前缀认不出、别名映射丢失
+        assert_eq!(context("select * from 订"), (Ctx::Table, "订".into()));
+        assert_eq!(context("select 名字, 年"), (Ctx::Column { qualifier: None }, "年".into()));
+        assert_eq!(context("select * from 订单 o where o.状"), (Ctx::Column { qualifier: Some("o".into()) }, "状".into()));
+        let a = aliases("select * from 订单 o join 客户 as c on 1=1");
+        assert_eq!(a.get("o").map(String::as_str), Some("订单"));
+        assert_eq!(a.get("c").map(String::as_str), Some("客户"));
+    }
+
+    #[test]
     fn ranking_prefers_prefix_then_contains() {
         let items: Vec<String> = ["created_at", "user_id", "id", "idx_name", "Name"].iter().map(|s| s.to_string()).collect();
         assert_eq!(rank("id", &items), ["id", "idx_name", "user_id"]);
