@@ -29,6 +29,7 @@ pub mod split;
 pub mod sslmode;
 pub mod tabs;
 pub mod target;
+pub mod textenc;
 pub mod url;
 
 pub use dialect::Dialect;
