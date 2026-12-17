@@ -1378,6 +1378,30 @@ impl Shell {
         cx.notify();
     }
 
+    /// Esc：由内到外一层层关，一次只关一层（查找条 → 单元格编辑 → 弹窗 → 行详情面板）。
+    fn on_escape(&mut self, cx: &mut Context<Self>) {
+        if self.find_open && matches!(self.modal, Modal::None) && self.edit.is_none() {
+            self.close_find(cx);
+            return;
+        }
+        if self.edit.is_some() {
+            self.edit = None;
+            cx.notify();
+            return;
+        }
+        if !matches!(self.modal, Modal::None) {
+            self.modal = Modal::None;
+            self.toast = None;
+            cx.notify();
+            return;
+        }
+        // 最外层：右侧行详情面板（有选中行时才显示）
+        if self.detail_open && self.tabs.get(self.active).is_some_and(|t| t.selected.is_some()) {
+            self.detail_open = false;
+            cx.notify();
+        }
+    }
+
     fn render_detail(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ix = self.active;
         let t = self.tabs.get(ix)?;
@@ -1412,6 +1436,12 @@ impl Shell {
                 .w(px(340.))
                 .h_full()
                 .flex_shrink_0()
+                // 点面板以外的地方关闭；不拦截这次点击，点别的行仍会选中它并重新打开面板
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.detail_open = false;
+                    this.edit = None;
+                    cx.notify();
+                }))
                 .border_l_1()
                 .border_color(theme.border)
                 .bg(theme.sidebar)
@@ -3856,22 +3886,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &FindInResults, w, cx| this.open_find(w, cx)))
             .on_action(cx.listener(|this, _: &PaletteUp, _, cx| this.palette_move(-1, cx)))
             .on_action(cx.listener(|this, _: &PaletteDown, _, cx| this.palette_move(1, cx)))
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
-                if this.find_open && matches!(this.modal, Modal::None) && this.edit.is_none() {
-                    this.close_find(cx);
-                    return;
-                }
-                if this.edit.is_some() {
-                    this.edit = None;
-                    cx.notify();
-                    return;
-                }
-                if !matches!(this.modal, Modal::None) {
-                    this.modal = Modal::None;
-                    this.toast = None;
-                    cx.notify();
-                }
-            }))
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.on_escape(cx)))
             .child(
                 h_resizable("shell")
                     .child(resizable_panel().size(px(280.)).size_range(px(200.)..px(520.)).child(self.render_sidebar(window, cx)))
