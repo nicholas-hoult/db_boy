@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::channel;
 use store::Store;
 
-fn fixture_shell(name: &str, group: &str, window: &mut Window, cx: &mut Context<Shell>) -> Shell {
+pub(super) fn fixture_shell(name: &str, group: &str, window: &mut Window, cx: &mut Context<Shell>) -> Shell {
     let store = Store::open(":memory:", Box::new(store::MemorySecrets::default())).unwrap();
     let (events_tx, events_rx) = channel();
     let search = cx.new(|cx| InputState::new(window, cx));
