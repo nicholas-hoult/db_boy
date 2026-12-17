@@ -247,3 +247,94 @@ fn accepted_query_keeps_running_until_worker_finishes(cx: &mut TestAppContext) {
         assert!(matches!(shell.modal, Modal::None));
     });
 }
+
+// #31：详情面板（右侧行详情）只能点右上角 X 关。Esc 应该关它，但不能抢走更内层的 Esc
+// （弹窗、单元格编辑、查找条先关）。错了在界面上就是按 Esc 没反应，或把弹窗和面板一起关掉。
+#[gpui_kit::test]
+fn escape_closes_detail_panel_after_inner_layers(cx: &mut TestAppContext) {
+    cx.update(|cx| gpui_kit::init(cx));
+    let (shell, _) = cx.add_window_view(|window, cx| {
+        let mut shell = fixture_shell("shop", "", window, cx);
+        shell.new_tab(Some("fixture".into()), "select 1", window, cx);
+        shell.tabs[0].selected = Some(0);
+        shell.detail_open = true;
+        shell
+    });
+    // 有弹窗时，第一下 Esc 只关弹窗，面板保留
+    shell.update(cx, |shell, cx| {
+        shell.modal = Modal::Settings;
+        shell.on_escape(cx);
+        assert!(matches!(shell.modal, Modal::None));
+        assert!(shell.detail_open, "弹窗还开着时 Esc 不该同时关面板");
+    });
+    // 没有更内层的东西时，Esc 关面板
+    shell.update(cx, |shell, cx| {
+        shell.on_escape(cx);
+        assert!(!shell.detail_open, "Esc 应关闭详情面板");
+    });
+    // 面板关了再按 Esc 不出错
+    shell.update(cx, |shell, cx| shell.on_escape(cx));
+}
+
+// #31：点详情面板以外的地方应关闭面板（和弹窗一样的通用习惯）；点面板里面不能关；
+// 关闭这次点击不能被吞掉，背景控件仍收到点击。用真实鼠标事件和生产的 render_detail。
+struct DetailFixture {
+    shell: gpui_kit::Entity<Shell>,
+    background_clicks: usize,
+}
+
+impl gpui_kit::Render for DetailFixture {
+    fn render(&mut self, _window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) -> impl gpui_kit::IntoElement {
+        use gpui_kit::prelude::*;
+        let panel = self.shell.update(cx, |shell, cx| shell.render_detail(cx));
+        gpui_kit::component::h_flex()
+            .size_full()
+            .child(gpui_kit::div().id("background").flex_1().h_full().on_click(cx.listener(|this, _, _, cx| {
+                this.background_clicks += 1;
+                cx.notify();
+            })))
+            .children(panel)
+    }
+}
+
+fn detail_fixture(cx: &mut TestAppContext) -> (gpui_kit::Entity<DetailFixture>, &mut gpui_kit::VisualTestContext) {
+    cx.update(|cx| gpui_kit::init(cx));
+    let (fixture, visual) = cx.add_window_view(|window, cx| {
+        let shell = cx.new(|cx| {
+            let mut shell = fixture_shell("shop", "", window, cx);
+            shell.new_tab(Some("fixture".into()), "select 1", window, cx);
+            shell.tabs[0].table.update(cx, |table, _| {
+                let d = table.delegate_mut();
+                d.set_columns(&[core_db::Column { name: "id".into(), type_name: "int".into() }], &[]);
+                d.buffer.push_rows(vec![vec![core_db::Value::Int(1)]]);
+            });
+            shell.tabs[0].selected = Some(0);
+            shell.detail_open = true;
+            shell
+        });
+        DetailFixture { shell, background_clicks: 0 }
+    });
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    (fixture, visual)
+}
+
+#[gpui_kit::test]
+fn click_outside_detail_panel_closes_it_and_passes_through(cx: &mut TestAppContext) {
+    let (fixture, visual) = detail_fixture(cx);
+    visual.simulate_click(gpui_kit::point(gpui_kit::px(20.), gpui_kit::px(200.)), gpui_kit::Modifiers::default());
+    fixture.read_with(visual, |f, cx| {
+        assert!(!f.shell.read(cx).detail_open, "点面板外没有关闭详情面板");
+        assert_eq!(f.background_clicks, 1, "关闭面板的点击不能被吞掉");
+    });
+}
+
+#[gpui_kit::test]
+fn click_inside_detail_panel_keeps_it_open(cx: &mut TestAppContext) {
+    let (fixture, visual) = detail_fixture(cx);
+    let w = visual.update(|window, _| window.viewport_size().width);
+    visual.simulate_click(gpui_kit::point(w - gpui_kit::px(100.), gpui_kit::px(300.)), gpui_kit::Modifiers::default());
+    fixture.read_with(visual, |f, cx| {
+        assert!(f.shell.read(cx).detail_open, "点面板里面不该关闭");
+        assert_eq!(f.background_clicks, 0);
+    });
+}
