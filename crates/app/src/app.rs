@@ -1181,7 +1181,7 @@ impl Shell {
             (_, [s, t]) => format!("{}.{}", d.quote_ident(s), d.quote_ident(t)),
             _ => return,
         };
-        let sql = format!("SELECT * FROM {name} LIMIT 1000");
+        let sql = sqlkit::paging::table_preview_sql(&name);
         self.new_tab(Some(row.conn.clone()), &sql, window, cx);
         self.run(false, true, cx);
     }
