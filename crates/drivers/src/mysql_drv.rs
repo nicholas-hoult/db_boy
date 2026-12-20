@@ -1,14 +1,14 @@
 //! MySQL / MariaDB 驱动（同步 `mysql` crate）。`query_iter` 本身流式读取。
 //! 取消：另开连接执行 `KILL QUERY <connection_id>`。
 
+use core_db::batch::{should_flush, FLUSH_ROWS};
 use core_db::{CancelHandle, CheckedCancelHandle, Column, ConnectionConfig, Driver, ExecEvent, ExecSummary, SchemaKind, SchemaNode, SchemaPath, Value};
 use mysql::prelude::Queryable;
 use mysql::{Conn, OptsBuilder};
 use sqlkit::Dialect;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-const BATCH: usize = 2000;
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 只限制辅助连接；从实际连接成功的选项复制，保留 host、认证和 TLS。
@@ -209,7 +209,8 @@ impl Driver for MysqlDriver {
             sum.cancelled = true;
             return Ok(sum);
         }
-        let mut batch: Vec<Vec<Value>> = Vec::with_capacity(BATCH);
+        let mut batch: Vec<Vec<Value>> = Vec::with_capacity(FLUSH_ROWS);
+        let mut last_flush = Instant::now();
         for row in res.by_ref() {
             let row = match row {
                 Ok(r) => r,
@@ -222,10 +223,18 @@ impl Driver for MysqlDriver {
             };
             batch.push((0..n).map(|i| convert_typed(row.as_ref(i).cloned().unwrap_or(mysql::Value::NULL), types[i])).collect());
             sum.rows_returned += 1;
-            if batch.len() >= BATCH && !sink(ExecEvent::Rows(std::mem::take(&mut batch))) {
-                sum.cancelled = true;
-                // 提前结束需要把剩余结果读完/丢弃，由 drop 处理；通过 KILL 更快（调用方会调 cancel_handle）
-                return Ok(sum);
+            // 按行数或时间交付：慢速读行时也要定期回到 sink，取消才能被及时发现（#24）
+            if should_flush(batch.len(), last_flush.elapsed()) {
+                let keep_going = sink(ExecEvent::Rows(std::mem::take(&mut batch)));
+                last_flush = Instant::now();
+                if !keep_going {
+                    sum.cancelled = true;
+                    // 不能让 res 正常析构：它会把服务器还没发完的结果逐行读完，期间一直阻塞。
+                    // 忘掉它，连接上留着未读完的数据，由调用方按 abandoned 丢弃并重连。
+                    std::mem::forget(res);
+                    sum.abandoned = true;
+                    return Ok(sum);
+                }
             }
         }
         if !batch.is_empty() {
@@ -372,6 +381,114 @@ mod tests {
         assert!(summary.cancelled);
         assert_eq!(summary.rows_returned, 0);
         assert!(!next.unwrap().cancelled);
+    }
+
+    fn lenenc_str(out: &mut Vec<u8>, s: &str) {
+        out.push(s.len() as u8);
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    /// 单列文本结果：列定义 + `rows` 行，每行之间停 `gap`，模拟慢速读行。
+    /// 客户端中途断开时写入失败，直接结束，不 panic。返回实际写出的行数。
+    fn stream_slow_rows(stream: &mut TcpStream, rows: usize, gap: Duration) -> usize {
+        let mut seq = 1u8;
+        let mut send = |stream: &mut TcpStream, payload: &[u8]| -> bool {
+            let len = payload.len() as u32;
+            let ok = stream.write_all(&[len as u8, (len >> 8) as u8, (len >> 16) as u8, seq]).is_ok() && stream.write_all(payload).is_ok();
+            seq = seq.wrapping_add(1);
+            ok
+        };
+        assert!(send(stream, &[1])); // 列数
+        let mut def = Vec::new();
+        for s in ["def", "", "", "", "c", "c"] {
+            lenenc_str(&mut def, s);
+        }
+        def.push(0x0c);
+        def.extend_from_slice(&45u16.to_le_bytes());
+        def.extend_from_slice(&255u32.to_le_bytes());
+        def.push(0xfd); // VAR_STRING
+        def.extend_from_slice(&[0, 0, 0, 0, 0]);
+        assert!(send(stream, &def));
+        assert!(send(stream, &[0xfe, 0, 0, 2, 0])); // 列定义结束的 EOF
+        let mut sent = 0;
+        for i in 0..rows {
+            let mut row = Vec::new();
+            lenenc_str(&mut row, &format!("row-{i}"));
+            if !send(stream, &row) {
+                return sent;
+            }
+            sent += 1;
+            thread::sleep(gap);
+        }
+        send(stream, &[0xfe, 0, 0, 2, 0]);
+        sent
+    }
+
+    // #24 复发：服务器慢慢吐行时，点“停止”要在一个批次间隔内生效，不能等整个结果读完。
+    // 错了在界面上就是停止按钮红着、查询继续跑几百秒。
+    #[test]
+    fn cancel_while_rows_are_streaming_returns_promptly_and_abandons_the_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let opts = synthetic_opts(&listener);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            handshake(&mut stream);
+            assert_eq!(read_packet(&mut stream), b"\x03SELECT c FROM slow");
+            stream_slow_rows(&mut stream, 40, Duration::from_millis(100))
+        });
+        let mut driver = MysqlDriver { conn: Conn::new(opts.clone()).unwrap(), opts };
+        let started = Instant::now();
+        let mut got_rows = 0usize;
+        let summary = driver
+            .execute("SELECT c FROM slow", &mut |ev| match ev {
+                ExecEvent::Columns(_) => true,
+                ExecEvent::Rows(r) => {
+                    got_rows += r.len();
+                    false // 用户点了停止
+                }
+            })
+            .unwrap();
+        let exec_elapsed = started.elapsed();
+        let drop_started = Instant::now();
+        drop(driver);
+        let drop_elapsed = drop_started.elapsed();
+        let sent = server.join().unwrap();
+        assert!(exec_elapsed < Duration::from_millis(1500), "取消后 execute 仍花了 {exec_elapsed:?}，说明在等剩余行");
+        assert!(summary.cancelled);
+        assert!(summary.abandoned, "结果没读完，必须标记连接作废");
+        assert!(got_rows >= 1 && got_rows < 40, "只应交出已读到的行，实际 {got_rows}");
+        assert!(drop_elapsed < Duration::from_millis(500), "丢弃连接不应排空剩余结果，实际 {drop_elapsed:?}");
+        assert!(sent < 40, "服务器不应被读完整个结果集，实际写出 {sent} 行");
+    }
+
+    // 回归：不取消时，慢速结果完整读完，连接保持可用，不被标记为作废。
+    #[test]
+    fn slow_result_without_cancel_is_fully_read_and_not_abandoned() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let opts = synthetic_opts(&listener);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            handshake(&mut stream);
+            assert_eq!(read_packet(&mut stream), b"\x03SELECT c FROM slow");
+            stream_slow_rows(&mut stream, 6, Duration::from_millis(60));
+            let _ = read_packet(&mut stream); // COM_QUIT
+        });
+        let mut driver = MysqlDriver { conn: Conn::new(opts.clone()).unwrap(), opts };
+        let mut got_rows = 0usize;
+        let summary = driver
+            .execute("SELECT c FROM slow", &mut |ev| {
+                if let ExecEvent::Rows(r) = ev {
+                    got_rows += r.len();
+                }
+                true
+            })
+            .unwrap();
+        drop(driver);
+        server.join().unwrap();
+        assert_eq!(got_rows, 6);
+        assert_eq!(summary.rows_returned, 6);
+        assert!(!summary.cancelled);
+        assert!(!summary.abandoned);
     }
 
     #[test]

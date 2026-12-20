@@ -62,11 +62,18 @@ pub struct Worker {
     pub cancel: Option<CancelHandle>,
 }
 
+/// 打开驱动的函数。生产用 `drivers::open`；测试换成假驱动，才能在不连真实库的情况下测工作线程。
+type Opener = Box<dyn Fn(&ConnectionConfig) -> Result<Box<dyn Driver>, String> + Send>;
+
 pub fn spawn(cfg: ConnectionConfig, events: Sender<Event>) -> Worker {
+    spawn_with(cfg, events, Box::new(drivers::open))
+}
+
+fn spawn_with(cfg: ConnectionConfig, events: Sender<Event>, open: Opener) -> Worker {
     let (tx, rx) = channel::<Cmd>();
     std::thread::Builder::new()
         .name(format!("db-{}", cfg.name))
-        .spawn(move || run(cfg, rx, events))
+        .spawn(move || run(cfg, rx, events, open))
         .expect("spawn worker");
     Worker { tx, cancel: None }
 }
@@ -79,7 +86,7 @@ pub fn test(cfg: ConnectionConfig, events: Sender<Event>) {
     });
 }
 
-fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
+fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>, open: Opener) {
     // SSH 隧道：连接目标改写成本地转发端口；隧道对象在本线程结束时 Drop（杀 ssh 进程）
     let _tunnel = match cfg.ssh.clone() {
         Some(ssh) if !cfg.engine.is_file() => match core_db::Tunnel::start(&ssh, &cfg.host, cfg.port.unwrap_or_else(|| cfg.engine.default_port().unwrap_or(0))) {
@@ -96,7 +103,7 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
         },
         _ => None,
     };
-    let mut driver: Box<dyn Driver> = match drivers::open(&cfg) {
+    let mut driver: Box<dyn Driver> = match open(&cfg) {
         Ok(d) => d,
         Err(error) => {
             let _ = events.send(Event::ConnectFailed { conn: cfg.id.clone(), error });
@@ -104,7 +111,12 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
         }
     };
     let _ = events.send(Event::Connected { conn: cfg.id.clone(), cancel: driver.cancel_handle() });
+    // 读行期间被取消的连接上还有未读完的结果，不能再用；换连接失败时记下，下一条命令前再试
+    let mut replace_pending = false;
     while let Ok(cmd) = rx.recv() {
+        if replace_pending && !matches!(cmd, Cmd::Close) {
+            replace_pending = !replace_abandoned(&mut driver, &cfg, &events, &open);
+        }
         match cmd {
             Cmd::Close => break,
             Cmd::Schema { path } => {
@@ -167,7 +179,7 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
                 }
                 // 断线导致的失败：把连接修好，用户再点一次导入 / 传输就能用，不用手动断开重连
                 if lost {
-                    if let Some(d) = reconnect(&cfg, &events) {
+                    if let Some(d) = reconnect(&cfg, &events, &open) {
                         driver = d;
                     }
                 }
@@ -193,7 +205,7 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
                     let _ = driver.execute(if failed.is_none() { "COMMIT" } else { "ROLLBACK" }, &mut |_| true);
                 }
                 if lost {
-                    if let Some(d) = reconnect(&cfg, &events) {
+                    if let Some(d) = reconnect(&cfg, &events, &open) {
                         driver = d;
                     }
                 }
@@ -238,7 +250,7 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
                         let kind = if cfg.engine == core_db::Engine::Redis { core_db::redis_cmd::redis_kind(&sql) } else { sqlkit::classify::classify(&sql) };
                         let retry = core_db::reconnect::safe_to_retry(kind) && sent == 0;
                         let e = e.clone();
-                        if let Some(d) = reconnect(&cfg, &events) {
+                        if let Some(d) = reconnect(&cfg, &events, &open) {
                             driver = d;
                             result = if retry && cancel.start(driver.checked_cancel_handle()) {
                                 let _ = events.send(Event::Started { tab, cancel: cancel.clone() });
@@ -252,16 +264,32 @@ fn run(mut cfg: ConnectionConfig, rx: Receiver<Cmd>, events: Sender<Event>) {
                     }
                 }
                 cancel.finish();
+                let abandoned = matches!(&result, Ok(s) if s.abandoned);
                 let _ = events.send(Event::Done { tab, cancel, result, elapsed_ms: started.elapsed().as_millis() as u64, truncated });
+                // 先让界面收到“已停止”，再换连接；换连接期间到达的新命令排在后面
+                if abandoned {
+                    replace_pending = !replace_abandoned(&mut driver, &cfg, &events, &open);
+                }
             }
         }
     }
 }
 
+/// 取消时驱动没读完结果（`ExecSummary::abandoned`），换一条新连接顶替它。
+/// 旧连接交给后台线程释放：它可能卡在网络上，不能拖住工作线程。
+/// 注意：当前库（USE）、临时表、会话变量、未提交的事务都在旧连接上，换连接后会丢失。
+/// 返回是否已换成功。
+fn replace_abandoned(driver: &mut Box<dyn Driver>, cfg: &ConnectionConfig, events: &Sender<Event>, open: &Opener) -> bool {
+    let Some(new) = reconnect(cfg, events, open) else { return false };
+    let old = std::mem::replace(driver, new);
+    std::thread::spawn(move || drop(old));
+    true
+}
+
 /// 连接断了就重新建立，让后面的命令能用。成功返回新驱动，并通知界面「已重新连接」。
 /// 这里只负责修复连接；刚才那条命令要不要重试由调用方按读 / 写决定（写语句自动重试可能造成重复数据）。
-fn reconnect(cfg: &ConnectionConfig, events: &Sender<Event>) -> Option<Box<dyn Driver>> {
-    let d = drivers::open(cfg).ok()?;
+fn reconnect(cfg: &ConnectionConfig, events: &Sender<Event>, open: &Opener) -> Option<Box<dyn Driver>> {
+    let d = open(cfg).ok()?;
     let _ = events.send(Event::Connected { conn: cfg.id.clone(), cancel: d.cancel_handle() });
     let _ = events.send(Event::Reconnected);
     Some(d)
@@ -285,6 +313,7 @@ pub fn script_error(atomic: bool, done: usize, total: usize, err: &str) -> Strin
 mod tests {
     use super::*;
     use core_db::Engine;
+    use std::sync::Arc;
 
     /// 为什么测：MySQL 的 DDL 会隐式提交。把它当成可回滚的，失败时告诉用户「已回滚」，库其实已经改了一半。
     #[test]
@@ -389,6 +418,113 @@ mod tests {
             },
             "mysql",
         );
+    }
+
+    // ---------- 读行期间取消（#24）：用假驱动，不连任何真实库 ----------
+
+    /// 模拟驱动：`slow` 的那个每 50ms 吐一行，被取消时按真实驱动的约定返回 `abandoned`，
+    /// 之后连接上留着未读完的数据，再执行就报错；另一个直接返回一行。
+    struct FakeDriver {
+        slow: bool,
+        abandoned: bool,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for FakeDriver {
+        fn drop(&mut self) {
+            self.dropped.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl Driver for FakeDriver {
+        fn dialect(&self) -> sqlkit::Dialect {
+            sqlkit::Dialect::Mysql
+        }
+        fn ping(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn schema(&mut self, _: &SchemaPath) -> Result<Vec<SchemaNode>, String> {
+            Ok(vec![])
+        }
+        fn execute(&mut self, _: &str, sink: &mut dyn FnMut(ExecEvent) -> bool) -> Result<ExecSummary, String> {
+            if self.abandoned {
+                return Err("unread result left on connection".into());
+            }
+            let mut sum = ExecSummary::default();
+            let rows = if self.slow { 200 } else { 1 };
+            for i in 0..rows {
+                if self.slow {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                sum.rows_returned += 1;
+                if !sink(ExecEvent::Rows(vec![vec![Value::Int(i)]])) {
+                    sum.cancelled = true;
+                    sum.abandoned = true;
+                    self.abandoned = true;
+                    return Ok(sum);
+                }
+            }
+            Ok(sum)
+        }
+        fn cancel_handle(&self) -> CancelHandle {
+            Arc::new(|| {})
+        }
+    }
+
+    /// 为什么测：取消发生在服务器还在发结果时，驱动不再读剩余数据，这条连接已经不能用了。
+    /// 工作线程若继续用它，下一条语句会报协议错误；若同步等它释放，界面的“停止”会一直卡着。
+    /// 期望：取消后很快收到 Done(cancelled)，随后换了新连接，下一条语句成功，旧连接被释放。
+    #[test]
+    fn cancel_while_reading_replaces_the_abandoned_connection() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+        let opened = Arc::new(AtomicUsize::new(0));
+        let first_dropped = Arc::new(AtomicBool::new(false));
+        let opener: Opener = {
+            let (opened, first_dropped) = (opened.clone(), first_dropped.clone());
+            Box::new(move |_| {
+                let n = opened.fetch_add(1, Ordering::SeqCst);
+                let dropped = if n == 0 { first_dropped.clone() } else { Arc::default() };
+                Ok(Box::new(FakeDriver { slow: n == 0, abandoned: false, dropped }) as Box<dyn Driver>)
+            })
+        };
+        let cfg = ConnectionConfig::from_url("t", "mysql://u:p@127.0.0.1:1/db").unwrap();
+        let (tx, rx) = channel::<Event>();
+        let w = spawn_with(cfg, tx, opener);
+        const TAB: u64 = 7;
+        let cancel = QueryCancel::default();
+        let _ = w.tx.send(Cmd::Execute { tab: TAB, sql: "slow".into(), limit: 100, cancel: cancel.clone() });
+        // 等第一批行到达，说明查询已经在读行了，再点停止
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(Event::Rows { tab: TAB, .. }) => break,
+                _ => assert!(Instant::now() < deadline, "等不到第一批行"),
+            }
+        }
+        assert!(cancel.request());
+        let cancel_at = Instant::now();
+        let summary = loop {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(Event::Done { tab: TAB, result, .. }) => break result.expect("取消应返回摘要而不是错误"),
+                Ok(_) => {}
+                Err(_) => panic!("取消后 1 秒内没有收到 Done，停止按钮会一直卡着"),
+            }
+        };
+        assert!(cancel_at.elapsed() < Duration::from_secs(1));
+        assert!(summary.cancelled);
+        // 下一条语句必须跑在新连接上
+        let (r, reconnected) = run_on(&w, &rx, "select 2");
+        let r = r.expect("换连接后的下一条语句应成功");
+        assert_eq!(r.rows_returned, 1);
+        assert!(reconnected, "应通知界面已重新连接");
+        assert_eq!(opened.load(Ordering::SeqCst), 2, "应只重连一次");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !first_dropped.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "旧连接没有被释放");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = w.tx.send(Cmd::Close);
     }
 
     #[test]

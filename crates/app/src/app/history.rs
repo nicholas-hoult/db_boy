@@ -67,6 +67,7 @@ impl Shell {
                 meta.push(if it.ok { trf(self.lang, "history.rows", &[&i18n::fmt_count(self.lang, it.rows.max(0) as u64)]) } else { self.t("history.failed").to_string() });
                 v_flex()
                     .id(("hist", i))
+                    .debug_selector(move || format!("history-item-{i}"))
                     .px_3()
                     .py_2()
                     .gap_0p5()

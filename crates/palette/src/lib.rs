@@ -190,6 +190,19 @@ pub fn contrast(a: u32, b: u32) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// 选中单元格的高亮透明度。
+/// 为什么不能不透明：表格组件把高亮层画在单元格内容上面，不透明就把格子里的字整个盖住（#26）。
+pub const SELECTED_CELL_ALPHA: f32 = 0.35;
+
+/// 把 `top` 以 `alpha` 的不透明度盖在 `bottom` 上，返回混合后的 0xRRGGBB。
+pub fn blend(top: u32, bottom: u32, alpha: f32) -> u32 {
+    let ch = |shift: u32| {
+        let (t, b) = (((top >> shift) & 0xff) as f32, ((bottom >> shift) & 0xff) as f32);
+        (t * alpha + b * (1.0 - alpha)).round().clamp(0.0, 255.0) as u32
+    };
+    ch(16) << 16 | ch(8) << 8 | ch(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +266,24 @@ mod tests {
         each(|p, n| assert_ne!(p.accent_text, p.warning, "{n}"));
         assert!(contrast(DARK.accent, DARK.warning) >= 1.0);
         assert!((DARK.accent >> 16) != (DARK.warning >> 16) || DARK.accent != DARK.warning);
+    }
+
+    // 选中格子后，高亮层盖在文字上：文字必须仍可读，高亮也要看得出来。
+    // 错了在界面上就是点一下格子，里面的数据像消失了。
+    #[test]
+    fn selected_cell_keeps_text_readable_and_highlight_visible() {
+        each(|p, n| {
+            let text_under = blend(p.accent_tint, p.text, SELECTED_CELL_ALPHA);
+            let bg_under = blend(p.accent_tint, p.bg, SELECTED_CELL_ALPHA);
+            assert!(contrast(text_under, bg_under) >= 4.5, "{n}: 选中格子里的字 = {:.1}", contrast(text_under, bg_under));
+            assert!(contrast(bg_under, p.bg) >= 1.02, "{n}: 选中高亮与背景分不出来 = {:.3}", contrast(bg_under, p.bg));
+        });
+    }
+
+    #[test]
+    fn blend_mixes_channels() {
+        assert_eq!(blend(0xFFFFFF, 0x000000, 0.5), 0x808080);
+        assert_eq!(blend(0x102030, 0xFFFFFF, 1.0), 0x102030);
+        assert_eq!(blend(0x102030, 0xFFFFFF, 0.0), 0xFFFFFF);
     }
 }

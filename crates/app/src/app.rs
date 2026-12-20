@@ -43,6 +43,8 @@ pub use snapshot::run as snapshot_run;
 mod query_state_tests;
 #[cfg(all(test, feature = "snapshot"))]
 mod sidebar_tests;
+#[cfg(all(test, feature = "snapshot"))]
+mod history_tests;
 
 actions!(db_boy, [RunQuery, RunAll, StopQuery, NewTab, CloseTab, OpenPalette, CloseModal, PaletteUp, PaletteDown, FindInResults]);
 
@@ -1183,7 +1185,7 @@ impl Shell {
             (_, [s, t]) => format!("{}.{}", d.quote_ident(s), d.quote_ident(t)),
             _ => return,
         };
-        let sql = format!("SELECT * FROM {name} LIMIT 1000");
+        let sql = sqlkit::paging::table_preview_sql(&name);
         self.new_tab(Some(row.conn.clone()), &sql, window, cx);
         self.run(false, true, cx);
     }
@@ -1380,6 +1382,30 @@ impl Shell {
         cx.notify();
     }
 
+    /// Esc：由内到外一层层关，一次只关一层（查找条 → 单元格编辑 → 弹窗 → 行详情面板）。
+    fn on_escape(&mut self, cx: &mut Context<Self>) {
+        if self.find_open && matches!(self.modal, Modal::None) && self.edit.is_none() {
+            self.close_find(cx);
+            return;
+        }
+        if self.edit.is_some() {
+            self.edit = None;
+            cx.notify();
+            return;
+        }
+        if !matches!(self.modal, Modal::None) {
+            self.modal = Modal::None;
+            self.toast = None;
+            cx.notify();
+            return;
+        }
+        // 最外层：右侧行详情面板（有选中行时才显示）
+        if self.detail_open && self.tabs.get(self.active).is_some_and(|t| t.selected.is_some()) {
+            self.detail_open = false;
+            cx.notify();
+        }
+    }
+
     fn render_detail(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ix = self.active;
         let t = self.tabs.get(ix)?;
@@ -1414,6 +1440,12 @@ impl Shell {
                 .w(px(340.))
                 .h_full()
                 .flex_shrink_0()
+                // 点面板以外的地方关闭；不拦截这次点击，点别的行仍会选中它并重新打开面板
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.detail_open = false;
+                    this.edit = None;
+                    cx.notify();
+                }))
                 .border_l_1()
                 .border_color(theme.border)
                 .bg(theme.sidebar)
@@ -3437,6 +3469,14 @@ impl Shell {
         let panel = div()
             .id("modal")
             .occlude()
+            .when(matches!(self.modal, Modal::History(_)), |d| {
+                // #23：历史面板允许点外部关闭；消费这次点击，避免误触背景操作。
+                d.on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.modal = Modal::None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+            })
             .w(px(w))
             .max_h(px(700.))
             .bg(theme.popover)
@@ -3878,22 +3918,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &FindInResults, w, cx| this.open_find(w, cx)))
             .on_action(cx.listener(|this, _: &PaletteUp, _, cx| this.palette_move(-1, cx)))
             .on_action(cx.listener(|this, _: &PaletteDown, _, cx| this.palette_move(1, cx)))
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
-                if this.find_open && matches!(this.modal, Modal::None) && this.edit.is_none() {
-                    this.close_find(cx);
-                    return;
-                }
-                if this.edit.is_some() {
-                    this.edit = None;
-                    cx.notify();
-                    return;
-                }
-                if !matches!(this.modal, Modal::None) {
-                    this.modal = Modal::None;
-                    this.toast = None;
-                    cx.notify();
-                }
-            }))
+            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.on_escape(cx)))
             .child(
                 h_resizable("shell")
                     .child(resizable_panel().size(px(280.)).size_range(px(200.)..px(520.)).child(self.render_sidebar(window, cx)))
