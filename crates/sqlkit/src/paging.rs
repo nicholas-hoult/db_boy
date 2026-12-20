@@ -142,6 +142,15 @@ pub fn count_query(base: &str) -> Result<String, String> {
     Ok(format!("SELECT COUNT(*) FROM {} AS _q", subquery(&clean_base(base)?)))
 }
 
+/// 侧栏点开表时默认读取的行数。
+/// 为什么单独定：慢链路或宽行的表上读行耗时与行数成正比，1000 行可能要几分钟；100 与分页每页行数一致，够看数据又不拖。
+pub const TABLE_PREVIEW_LIMIT: usize = 100;
+
+/// 点开表时生成的查询；`quoted_name` 是已经按方言加好引号的表名。
+pub fn table_preview_sql(quoted_name: &str) -> String {
+    format!("SELECT * FROM {quoted_name} LIMIT {TABLE_PREVIEW_LIMIT}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,5 +244,11 @@ mod tests {
     fn count_query_wraps_base() {
         assert_eq!(count_query("select * from t;").unwrap(), "SELECT COUNT(*) FROM (select * from t) AS _q");
         assert!(count_query("drop table t").is_err());
+    }
+
+    #[test]
+    fn table_preview_defaults_to_100_rows() {
+        assert_eq!(table_preview_sql("`db`.`t`"), "SELECT * FROM `db`.`t` LIMIT 100");
+        assert_eq!(TABLE_PREVIEW_LIMIT, 100);
     }
 }
