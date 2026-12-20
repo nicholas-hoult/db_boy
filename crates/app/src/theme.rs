@@ -135,7 +135,8 @@ pub fn apply(cx: &mut App, p: &Palette) {
         k.table_head = c(p.surface);
         k.table_head_foreground = c(p.muted);
         k.table_hover = c(p.surface);
-        k.table_active = c(p.accent_tint);
+        // 表格组件把选中高亮画在内容上面，必须半透明，否则盖住格子里的字（#26）
+        k.table_active = c(p.accent_tint).opacity(palette::SELECTED_CELL_ALPHA);
         k.table_active_border = c(p.accent);
         k.table_row_border = c(p.border).opacity(0.3);
         k.table_foot = c(p.sidebar);
