@@ -41,6 +41,8 @@ mod snapshot;
 pub use snapshot::run as snapshot_run;
 #[cfg(all(test, feature = "snapshot"))]
 mod query_state_tests;
+#[cfg(all(test, feature = "snapshot"))]
+mod history_tests;
 
 actions!(db_boy, [RunQuery, RunAll, StopQuery, NewTab, CloseTab, OpenPalette, CloseModal, PaletteUp, PaletteDown, FindInResults]);
 
@@ -3415,6 +3417,14 @@ impl Shell {
         let panel = div()
             .id("modal")
             .occlude()
+            .when(matches!(self.modal, Modal::History(_)), |d| {
+                // #23：历史面板允许点外部关闭；消费这次点击，避免误触背景操作。
+                d.on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.modal = Modal::None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+            })
             .w(px(w))
             .max_h(px(700.))
             .bg(theme.popover)
