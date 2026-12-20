@@ -1,6 +1,7 @@
 //! 领域类型 + Driver trait（#1 TRD §3.1）。驱动是同步的、每连接一个工作线程：
 //! 比 async 少一层 tokio↔GPUI 桥接，取消靠各引擎的带外取消手段。
 
+pub mod batch;
 pub mod buffer;
 pub mod config;
 pub mod datacmp;

@@ -16,6 +16,9 @@ pub struct ExecSummary {
     pub rows_affected: Option<u64>,
     pub rows_returned: u64,
     pub cancelled: bool,
+    /// 取消时服务器仍在发结果，驱动没有把剩余结果读完就返回；这条连接上还有未读完的数据，
+    /// 调用方必须丢弃它并重连，不能再拿来执行下一条语句。
+    pub abandoned: bool,
 }
 
 /// 带外取消：可在任意线程调用，让正在执行的查询尽快结束。
