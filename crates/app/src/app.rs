@@ -42,6 +42,8 @@ pub use snapshot::run as snapshot_run;
 #[cfg(all(test, feature = "snapshot"))]
 mod query_state_tests;
 #[cfg(all(test, feature = "snapshot"))]
+mod sidebar_tests;
+#[cfg(all(test, feature = "snapshot"))]
 mod history_tests;
 
 actions!(db_boy, [RunQuery, RunAll, StopQuery, NewTab, CloseTab, OpenPalette, CloseModal, PaletteUp, PaletteDown, FindInResults]);
@@ -1747,6 +1749,7 @@ impl Shell {
             // 分组标题：小号灰字 + 计数，不再和连接行同一视觉重量
             return h_flex()
                 .id(("tree-row", i))
+                .w_full()
                 .h(px(30.))
                 .mx_1()
                 .mt_1()
@@ -1767,6 +1770,9 @@ impl Shell {
         }
         h_flex()
             .id(("tree-row", i))
+            .relative()
+            .debug_selector(move || format!("sidebar-row-{i}"))
+            .w_full()
             .group(group.clone())
             .h(px(if r.is_conn { 32. } else { 28. }))
             .mx_1()
@@ -1786,7 +1792,7 @@ impl Shell {
             } else {
                 Icon::new(r.icon).size_3p5().text_color(if r.pk { theme.warning } else { theme.muted_foreground }).into_any_element()
             })
-            .child(div().flex_1().min_w_0().truncate().text_sm().when(r.is_conn, |d| d.font_weight(FontWeight::MEDIUM)).child(r.label.clone()))
+            .child(div().id(("sidebar-name", i)).debug_selector(move || format!("sidebar-name-{i}")).flex_1().min_w_0().truncate().text_sm().when(r.is_conn, |d| d.font_weight(FontWeight::MEDIUM)).child(r.label.clone()))
             .when(!r.is_conn && !r.detail.is_empty(), |d| d.child(div().text_xs().text_color(theme.muted_foreground).child(r.detail.clone())))
             .when(r.is_conn && !r.detail.is_empty(), |d| d.child(div().px_1().h(px(16.)).flex_shrink_0().flex().items_center().rounded(px(3.)).bg(theme.muted_foreground.opacity(0.12)).text_color(theme.muted_foreground).text_size(px(10.)).font_family(crate::theme::MONO).child(r.detail.clone())))
             .when(connecting, |d| d.child(Icon::new(IconName::LoaderCircle).size_3p5().text_color(theme.muted_foreground)))
@@ -1795,7 +1801,14 @@ impl Shell {
                 let schema = r.path.first().cloned().unwrap_or_default();
                 d.child(
                     h_flex()
+                        .absolute()
+                        .right_1()
+                        .top_0()
+                        .h_full()
+                        .items_center()
                         .gap_0p5()
+                        .rounded_md()
+                        .bg(theme.sidebar_accent) // 与行悬停色一致，盖住名称末尾，避免文字穿过按钮
                         .invisible()
                         .group_hover(group.clone(), |s| s.visible())
                         .child(Button::new(("design", i)).icon(IconName::Settings2).ghost().xsmall().tooltip(tr(self.lang, "tree.design")).on_click(cx.listener({
@@ -1834,7 +1847,16 @@ impl Shell {
                 let (id2, id3) = (id.clone(), id.clone());
                 d.child(
                     h_flex()
+                        .id(("sidebar-actions", i))
+                        .debug_selector(move || format!("sidebar-actions-{i}"))
+                        .absolute()
+                        .right(px(52.))
+                        .top_0()
+                        .h_full()
+                        .items_center()
                         .gap_0p5()
+                        .rounded_md()
+                        .bg(theme.sidebar_accent)
                         .invisible()
                         .group_hover(group.clone(), |s| s.visible())
                         .child(Button::new(("edit", i)).icon(IconName::Pencil).ghost().xsmall().on_click(cx.listener(move |this, _, w, cx| this.open_conn_form(Some(id.clone()), w, cx))))
