@@ -23,7 +23,7 @@ pub fn scan(sql: &str) -> Vec<Span> {
 /// 按方言扫描。MySQL 与其它方言的区别（和 `split::split_for` 一致）：`'…'` / `"…"` 里反斜杠是转义
 /// （`'it\'s :a'` 是一个字符串），`#` 开头到行尾是注释；反引号里不转义。
 pub fn scan_for(d: Dialect, sql: &str) -> Vec<Span> {
-    let mysql = d == Dialect::Mysql;
+    let mysql = d.backslash_escapes() && d.hash_comment();
     let b = sql.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;

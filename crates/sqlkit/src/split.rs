@@ -22,7 +22,7 @@ pub fn split(sql: &str) -> Vec<Stmt> {
 /// 按方言拆分。MySQL 与其它方言的区别：`'…'` / `"…"` 里反斜杠是转义（`'it\'s;x'` 是一个字符串），
 /// `#` 开头到行尾是注释。不按方言切，MySQL 的这两种写法会把一条语句从中间切开，执行时报语法错。
 pub fn split_for(d: Dialect, sql: &str) -> Vec<Stmt> {
-    let mysql = d == Dialect::Mysql;
+    let mysql = d.backslash_escapes() && d.hash_comment();
     let b = sql.as_bytes();
     let mut out = Vec::new();
     let (mut start, mut i) = (0usize, 0usize);
@@ -229,6 +229,12 @@ mod tests {
         // PG / SQLite 里反斜杠是普通字符：`'a\'` 已经结束
         assert_eq!(texts_for(Dialect::Postgres, r"select 'a\'; select 2"), vec![r"select 'a\'", "select 2"]);
         assert_eq!(texts(r"select 'a\'; select 2"), vec![r"select 'a\'", "select 2"]);
+    }
+
+    #[test]
+    fn clickhouse_splits_like_mysql_for_backslash_and_hash() {
+        assert_eq!(texts_for(Dialect::ClickHouse, r"select 'it\'s;x'; select 2"), vec![r"select 'it\'s;x'", "select 2"]);
+        assert_eq!(texts_for(Dialect::ClickHouse, "select 1 # a;b\n; select 2"), vec!["select 1 # a;b", "select 2"]);
     }
 
     #[test]

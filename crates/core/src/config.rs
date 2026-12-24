@@ -19,7 +19,8 @@ impl Engine {
             Engine::Mysql => Dialect::Mysql,
             // ClickHouse 接受标准双引号标识符；Redis 没有 SQL，方言不会被用到
             // DuckDB 与 Postgres 一样用双引号标识符
-            Engine::ClickHouse | Engine::Redis | Engine::DuckDb => Dialect::Postgres,
+            Engine::ClickHouse => Dialect::ClickHouse,
+            Engine::Redis | Engine::DuckDb => Dialect::Postgres,
         }
     }
 
@@ -192,6 +193,14 @@ impl ConnectionConfig {
 mod tests {
     use super::*;
     use sqlkit::classify::Kind;
+
+    // 为什么单独测：ClickHouse 的方言一旦退回 PG，拼出的字面量不转义反斜杠，文本里的 `\` 能把字符串提前闭合
+    #[test]
+    fn clickhouse_engine_uses_its_own_dialect() {
+        assert_eq!(Engine::ClickHouse.dialect(), Dialect::ClickHouse);
+        assert_eq!(Engine::Postgres.dialect(), Dialect::Postgres);
+        assert_eq!(Engine::DuckDb.dialect(), Dialect::Postgres);
+    }
 
     #[test]
     fn only_read_only_connections_may_not_kill_sessions() {

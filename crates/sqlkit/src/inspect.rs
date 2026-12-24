@@ -109,7 +109,7 @@ pub fn process_list_sql(d: Dialect) -> Option<&'static str> {
     match d {
         Dialect::Postgres => Some("SELECT pid, usename AS user, datname AS database, state, now() - query_start AS running_for, wait_event, left(query, 200) AS query FROM pg_stat_activity WHERE pid <> pg_backend_pid() ORDER BY query_start NULLS LAST"),
         Dialect::Mysql => Some("SELECT ID AS id, USER AS user, HOST AS host, DB AS db, COMMAND AS command, TIME AS seconds, STATE AS state, LEFT(INFO, 200) AS query FROM information_schema.PROCESSLIST ORDER BY TIME DESC"),
-        Dialect::Sqlite => None,
+        Dialect::Sqlite | Dialect::ClickHouse => None,
     }
 }
 
@@ -118,7 +118,7 @@ pub fn kill_sql(d: Dialect, id: i64) -> Option<String> {
     match d {
         Dialect::Postgres => Some(format!("SELECT pg_terminate_backend({id})")),
         Dialect::Mysql => Some(format!("KILL {id}")),
-        Dialect::Sqlite => None,
+        Dialect::Sqlite | Dialect::ClickHouse => None,
     }
 }
 

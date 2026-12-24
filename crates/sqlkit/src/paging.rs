@@ -91,7 +91,7 @@ fn check_filter(d: Dialect, f: &str) -> Result<(), String> {
         return Err(crate::errcode::coded("过滤条件里不能包含多条语句", "err.filter_multi", &[]));
     }
     // 直接判断，不再靠「去掉字面量后的长度和原文是否相等」来猜：非 ASCII 字符会让两边长度恰好对上，注释就漏过去了
-    if has_comment_outside_quotes(f, d == Dialect::Mysql) {
+    if has_comment_outside_quotes(f, d.backslash_escapes()) {
         return Err(crate::errcode::coded("过滤条件里不能包含注释", "err.filter_comment", &[]));
     }
     Ok(())
@@ -120,7 +120,7 @@ pub fn build(d: Dialect, q: &Query) -> Result<String, String> {
     if !needs_wrap(q) {
         return Ok(base);
     }
-    let mut sql = format!("SELECT * FROM {} AS _q", subquery(&base, d == Dialect::Mysql));
+    let mut sql = format!("SELECT * FROM {} AS _q", subquery(&base, d.backslash_escapes()));
     if let Some(f) = filter {
         sql.push_str(&format!(" WHERE {f}"));
     }
@@ -133,7 +133,7 @@ pub fn build(d: Dialect, q: &Query) -> Result<String, String> {
         (Some(l), o) => sql.push_str(&format!(" LIMIT {l} OFFSET {o}")),
         (None, 0) => {}
         (None, o) => match d {
-            Dialect::Postgres => sql.push_str(&format!(" OFFSET {o}")),
+            Dialect::Postgres | Dialect::ClickHouse => sql.push_str(&format!(" OFFSET {o}")),
             Dialect::Mysql => sql.push_str(&format!(" LIMIT 18446744073709551615 OFFSET {o}")),
             Dialect::Sqlite => sql.push_str(&format!(" LIMIT -1 OFFSET {o}")),
         },

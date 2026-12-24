@@ -278,10 +278,10 @@ pub fn create_table_sql(d: Dialect, table: &str, header: &[String], types: &[Inf
     let ty = |t: Inferred| match (t, d) {
         (Inferred::Int, Dialect::Sqlite) => "INTEGER",
         (Inferred::Int, _) => "BIGINT",
-        (Inferred::Float, Dialect::Postgres) => "DOUBLE PRECISION",
+        (Inferred::Float, Dialect::Postgres | Dialect::ClickHouse) => "DOUBLE PRECISION",
         (Inferred::Float, Dialect::Mysql) => "DOUBLE",
         (Inferred::Float, Dialect::Sqlite) => "REAL",
-        (Inferred::Bool, Dialect::Postgres) => "BOOLEAN",
+        (Inferred::Bool, Dialect::Postgres | Dialect::ClickHouse) => "BOOLEAN",
         (Inferred::Bool, Dialect::Mysql) => "TINYINT(1)",
         (Inferred::Bool, Dialect::Sqlite) => "INTEGER",
         (Inferred::Text, _) => "TEXT",

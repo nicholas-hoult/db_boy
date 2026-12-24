@@ -186,7 +186,7 @@ pub fn to_sql(d: Dialect, c: &Change) -> String {
         Change::AddColumn { table, col } => format!("ALTER TABLE {} ADD COLUMN {};", q(table), col_sql(d, col)),
         Change::DropColumn { table, name } => format!("ALTER TABLE {} DROP COLUMN {};", q(table), q(name)),
         Change::AlterColumn { table, from, to } => match d {
-            Dialect::Postgres => {
+            Dialect::Postgres | Dialect::ClickHouse => {
                 let n = q(&to.name);
                 let mut parts = vec![];
                 if !from.type_name.trim().eq_ignore_ascii_case(to.type_name.trim()) {

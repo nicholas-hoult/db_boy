@@ -100,7 +100,7 @@ impl ClickHouseDriver {
 
 impl Driver for ClickHouseDriver {
     fn dialect(&self) -> Dialect {
-        Dialect::Postgres
+        Dialect::ClickHouse
     }
 
     fn ping(&mut self) -> Result<(), String> {

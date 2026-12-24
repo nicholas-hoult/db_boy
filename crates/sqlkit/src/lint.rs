@@ -56,6 +56,8 @@ fn is_word_byte(c: u8) -> bool {
 fn tokenize(d: Dialect, sql: &str, out: &mut Vec<Finding>) -> Vec<Tok> {
     let b = sql.as_bytes();
     let mysql = d == Dialect::Mysql;
+    // 反斜杠转义和 `#` 注释 MySQL / ClickHouse 都有；美元引用只在 MySQL 以外的方言里认（沿用原行为）
+    let lexical = d.backslash_escapes();
     let mut toks = Vec::new();
     let mut i = 0;
     let unterminated = |start: usize, out: &mut Vec<Finding>| {
@@ -71,7 +73,7 @@ fn tokenize(d: Dialect, sql: &str, out: &mut Vec<Finding>) -> Vec<Tok> {
                     i += 1;
                 }
             }
-            b'#' if mysql => {
+            b'#' if lexical => {
                 while i < b.len() && b[i] != b'\n' {
                     i += 1;
                 }
@@ -93,7 +95,7 @@ fn tokenize(d: Dialect, sql: &str, out: &mut Vec<Finding>) -> Vec<Tok> {
             }
             b'\'' | b'"' | b'`' => {
                 let q = c;
-                let backslash = mysql && q != b'`';
+                let backslash = lexical && q != b'`';
                 i += 1;
                 let mut closed = false;
                 while i < b.len() {

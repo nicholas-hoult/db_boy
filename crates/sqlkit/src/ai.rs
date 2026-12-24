@@ -16,6 +16,7 @@ fn dialect_name(d: Dialect) -> &'static str {
         Dialect::Sqlite => "SQLite",
         Dialect::Postgres => "PostgreSQL",
         Dialect::Mysql => "MySQL",
+        Dialect::ClickHouse => "ClickHouse",
     }
 }
 

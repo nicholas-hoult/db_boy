@@ -89,6 +89,8 @@ pub(crate) fn plain_full(v: &Value) -> String {
 fn lit_sql(d: Dialect, v: &Value) -> String {
     match (v, d) {
         (Value::Bytes(b), Dialect::Postgres) => format!("'\\x{}'::bytea", hex(b)),
+        // ClickHouse 没有 X'..' 字面量，用 unhex()
+        (Value::Bytes(b), Dialect::ClickHouse) => format!("unhex('{}')", hex(b)),
         (Value::Bytes(b), _) => format!("X'{}'", hex(b)),
         _ => literal(d, &to_lit(v)),
     }

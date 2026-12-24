@@ -69,7 +69,7 @@ pub fn literal(d: Dialect, v: &Lit) -> String {
             for ch in s.chars() {
                 match ch {
                     '\'' => o.push_str("''"),
-                    '\\' if d == Dialect::Mysql => o.push_str("\\\\"),
+                    '\\' if d.backslash_escapes() => o.push_str("\\\\"),
                     c => o.push(c),
                 }
             }
@@ -113,6 +113,17 @@ pub fn build_update_in(d: Dialect, table_sql: &str, set: &[(&str, Lit)], key: &[
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clickhouse_text_literal_escapes_backslash_so_it_cannot_close_the_string() {
+        // 文本以反斜杠结尾：不转义的话是 'abc\'，字符串没闭合
+        assert_eq!(literal(Dialect::ClickHouse, &Lit::Text("abc\\".into())), "'abc\\\\'");
+        assert_eq!(literal(Dialect::ClickHouse, &Lit::Text("it's".into())), "'it''s'");
+        // 注入形态：反斜杠 + 引号
+        assert_eq!(literal(Dialect::ClickHouse, &Lit::Text("\\' OR 1=1 --".into())), "'\\\\'' OR 1=1 --'");
+        // PG 不变：反斜杠是普通字符
+        assert_eq!(literal(Dialect::Postgres, &Lit::Text("abc\\".into())), "'abc\\'");
+    }
+
     use super::*;
     use Dialect::*;
 
