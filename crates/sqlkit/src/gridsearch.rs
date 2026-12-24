@@ -13,9 +13,11 @@ pub struct SearchOpts {
 /// 在 `rows × cols` 的网格里找匹配的单元格，按「先行后列」排序返回 `(行, 列)`。
 /// `text_at` 返回该格要参与搜索的文本；返回 `None` 表示该格不可搜索（NULL、二进制、尚未加载）。
 /// `cols` 只传要搜的列（隐藏列不搜），顺序即返回顺序。
-pub fn find_matches<F>(rows: usize, cols: &[usize], text_at: F, needle: &str, opts: SearchOpts) -> Vec<(usize, usize)>
+/// `text_at` 可以返回借用的文本（`&str` / `Cow`）：百万行级每格都分配一个 `String` 是搜索的主要开销之一。
+pub fn find_matches<F, T>(rows: usize, cols: &[usize], text_at: F, needle: &str, opts: SearchOpts) -> Vec<(usize, usize)>
 where
-    F: Fn(usize, usize) -> Option<String>,
+    F: Fn(usize, usize) -> Option<T>,
+    T: AsRef<str>,
 {
     if needle.is_empty() {
         return Vec::new();
@@ -26,7 +28,8 @@ where
     for r in 0..rows {
         for &c in cols {
             let Some(t) = text_at(r, c) else { continue };
-            let hit = if opts.case_sensitive { t.contains(&needle_l) } else { contains_ignore_case(&t, &needle_l, needle_ascii) };
+            let t = t.as_ref();
+            let hit = if opts.case_sensitive { t.contains(&needle_l) } else { contains_ignore_case(t, &needle_l, needle_ascii) };
             if hit {
                 out.push((r, c));
             }

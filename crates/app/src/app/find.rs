@@ -52,7 +52,9 @@ impl Shell {
                     &cols,
                     |r, c| match buf.cell(r, c) {
                         None | Some(core_db::Value::Null) | Some(core_db::Value::Bytes(_)) => None,
-                        Some(v) => Some(v.display()),
+                        // 文本直接借用，不为每格复制一份（百万行级搜索的主要分配）
+                        Some(core_db::Value::Text(s)) | Some(core_db::Value::Json(s)) => Some(std::borrow::Cow::Borrowed(&**s)),
+                        Some(v) => Some(std::borrow::Cow::Owned(v.display())),
                     },
                     &needle,
                     opts,

@@ -34,6 +34,15 @@ fn probe() {
         sqlkit::gridsearch::find_matches(rows, &[0, 1, 2, 3, 4], |r, c| Some(data[r * 5 + c].clone()), "ALPHA", Default::default())
     });
     eprintln!("hits={}", hits.len());
+    // 同样的搜索，单元格文本借用而不复制（app 里文本列现在这样取）
+    let hits = t("find_matches 1M×5 ci, needle=zzz(no hit), borrowed", || {
+        sqlkit::gridsearch::find_matches(rows, &[0, 1, 2, 3, 4], |r, c| Some(data[r * 5 + c].as_str()), "zzz", Default::default())
+    });
+    assert!(hits.is_empty());
+    let hits = t("find_matches 1M×5 ci, needle=ALPHA(all hit), borrowed", || {
+        sqlkit::gridsearch::find_matches(rows, &[0, 1, 2, 3, 4], |r, c| Some(data[r * 5 + c].as_str()), "ALPHA", Default::default())
+    });
+    eprintln!("hits={}", hits.len());
     // 2) 脚本：5 万条语句（约 9MB）
     let s = script(50_000);
     eprintln!("script bytes = {}", s.len());
