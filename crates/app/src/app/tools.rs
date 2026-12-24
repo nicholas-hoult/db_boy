@@ -42,7 +42,8 @@ impl Shell {
                 if let Some(t) = defs.iter().find(|t| t.name == table) {
                     let cols: Vec<(String, String)> = t.columns.iter().map(|c| (c.name.clone(), c.type_name.clone())).collect();
                     if let Some(sql) = sqlkit::inspect::profile_sql(d, &table, &cols) {
-                        self.pending_tabs.push((Some(conn), sql, format!("Profile {table}"), true));
+                        let title = trf(self.lang, "tab.profile", &[&table]);
+                        self.pending_tabs.push((Some(conn), sql, title, true));
                     }
                 }
             }
@@ -56,7 +57,8 @@ impl Shell {
                         self.toast = Some(self.t("designer.err_no_columns").to_string());
                         self.toast_ok = false;
                     } else {
-                        self.pending_tabs.push((Some(conn), stmts.join("\n\n"), format!("Data {table}"), false));
+                        let title = trf(self.lang, "tab.datagen", &[&table]);
+                        self.pending_tabs.push((Some(conn), stmts.join("\n\n"), title, false));
                         self.toast = Some(trf(self.lang, "datagen.done", &[&DATAGEN_ROWS.to_string()]));
                         self.toast_ok = true;
                     }
@@ -264,7 +266,8 @@ impl Shell {
             })))
             .child(Button::new("design-open").primary().small().icon(IconName::FileCode).label(self.t("designer.open_sql")).disabled(sql.is_none()).on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(s) = &sql {
-                    this.pending_tabs.push((Some(conn.clone()), s.clone(), format!("Design {table}"), false));
+                    let title = trf(this.lang, "tab.design", &[&table]);
+                    this.pending_tabs.push((Some(conn.clone()), s.clone(), title, false));
                     this.modal = Modal::None;
                     cx.notify();
                 }
@@ -285,7 +288,10 @@ impl Shell {
             _ => None,
         };
         match dialect.and_then(sqlkit::inspect::process_list_sql) {
-            Some(sql) => self.pending_tabs.push((Some(conn), sql.to_string(), "Processes".into(), true)),
+            Some(sql) => {
+                let title = self.t("proc.title").to_string();
+                self.pending_tabs.push((Some(conn), sql.to_string(), title, true));
+            }
             None => {
                 self.toast = Some(self.t("proc.unsupported").to_string());
                 self.toast_ok = false;

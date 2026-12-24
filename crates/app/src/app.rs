@@ -1135,7 +1135,7 @@ impl Shell {
                 _ => "EXPLAIN ",
             };
             if engine == Some(Engine::Redis) {
-                self.toast = Some("Redis 没有 EXPLAIN".into());
+                self.toast = Some(self.t("toast.redis_no_explain").to_string());
                 self.toast_ok = false;
                 cx.notify();
                 return;
@@ -1397,7 +1397,7 @@ impl Shell {
 
     fn after_update(&mut self, result: Result<ExecSummary, String>, cx: &mut Context<Self>) {
         match result {
-            Ok(s) if s.rows_affected == Some(0) => { self.toast = Some("0 rows affected".into()); self.toast_ok = false; }
+            Ok(s) if s.rows_affected == Some(0) => { self.toast = Some(trf(self.lang, "result.affected", &["0"])); self.toast_ok = false; }
             Ok(s) => {
                 self.toast = Some(match s.rows_affected {
                     Some(n) if n > 1 => trf(self.lang, "toast.updated_n", &[&i18n::fmt_count(self.lang, n)]),
@@ -2921,7 +2921,8 @@ impl Shell {
                                     Modal::Diff(d) => d.b.clone(),
                                     _ => None,
                                 };
-                                this.pending_tabs.push((conn, c2.clone(), "Schema diff".into(), false));
+                                let title = this.t("diff.title").to_string();
+                                this.pending_tabs.push((conn, c2.clone(), title, false));
                                 this.modal = Modal::None;
                                 cx.notify();
                             })))
