@@ -117,7 +117,7 @@ pub fn build(d: Dialect, q: &Query) -> Result<String, String> {
     if let Some(f) = filter {
         check_filter(d, f)?;
     }
-    if filter.is_none() && q.order.is_empty() && q.limit.is_none() && q.offset == 0 {
+    if !needs_wrap(q) {
         return Ok(base);
     }
     let mut sql = format!("SELECT * FROM {} AS _q", subquery(&base, d == Dialect::Mysql));
@@ -139,6 +139,31 @@ pub fn build(d: Dialect, q: &Query) -> Result<String, String> {
         },
     }
     Ok(sql)
+}
+
+/// 是否要把基础查询包成子查询（有过滤 / 排序 / 分页）
+fn needs_wrap(q: &Query) -> bool {
+    q.filter.as_deref().is_some_and(|f| !f.trim().is_empty()) || !q.order.is_empty() || q.limit.is_some() || q.offset != 0
+}
+
+/// 包子查询前按当前结果的列名检查重名列。`select * from a join b`（两边都有 `id`）包进子查询后：
+/// MySQL 直接报 `Duplicate column name`（不管排序哪一列）；PG / SQLite 只在按重名列排序时报列名有歧义。
+/// 提前拦下，提示给重名列起别名，而不是把数据库那句看不出原因的报错丢给用户。
+pub fn check_columns(d: Dialect, columns: &[&str], q: &Query) -> Result<(), String> {
+    if !needs_wrap(q) {
+        return Ok(());
+    }
+    // MySQL 列名不区分大小写，`ID` 和 `id` 也算重名
+    let key = |c: &str| if d == Dialect::Mysql { c.to_ascii_lowercase() } else { c.to_string() };
+    let dup = |name: &str| columns.iter().filter(|c| key(c) == key(name)).count() > 1;
+    if d == Dialect::Mysql {
+        if let Some(c) = columns.iter().find(|c| dup(c)) {
+            return Err(crate::errcode::coded(format!("结果里有重名的列 {c}，MySQL 不能对这种结果排序 / 过滤：请在查询里给重名列起别名（如 b.{c} AS b_{c}）"), "err.page_dup_mysql", &[*c]));
+        }
+    } else if let Some((c, _)) = q.order.iter().find(|(c, _)| dup(c)) {
+        return Err(crate::errcode::coded(format!("结果里有不止一个名为 {c} 的列，不知道按哪一列排序：请在查询里给重名列起别名"), "err.page_dup_order", &[c.as_str()]));
+    }
+    Ok(())
 }
 
 pub fn count_query(base: &str) -> Result<String, String> {
@@ -285,6 +310,38 @@ mod tests {
         // 反斜杠转义的引号后面的 `--` 仍在字符串里
         q.filter = Some(r"a = 'x\' -- y'".into());
         assert!(build(Dialect::Mysql, &q).is_ok());
+    }
+
+    #[test]
+    fn duplicate_columns_are_refused_before_reaching_mysql() {
+        let mut q = q("select * from a join b on a.id = b.a_id");
+        q.order = vec![("name".into(), false)];
+        // MySQL：哪怕排序的不是重名列也会报 Duplicate column name
+        let e = check_columns(Dialect::Mysql, &["id", "name", "id", "a_id"], &q).unwrap_err();
+        assert!(e.contains("err.page_dup_mysql") && crate::errcode::plain(&e).contains("id"), "{e}");
+        // 大小写不同也算重名
+        assert!(check_columns(Dialect::Mysql, &["ID", "id"], &q).is_err());
+        // PG / SQLite：不按重名列排序就没事
+        assert!(check_columns(Dialect::Postgres, &["id", "name", "id"], &q).is_ok());
+        q.order = vec![("id".into(), true)];
+        let e = check_columns(Dialect::Postgres, &["id", "name", "id"], &q).unwrap_err();
+        assert!(e.contains("err.page_dup_order"), "{e}");
+        assert!(check_columns(Dialect::Sqlite, &["id", "name", "id"], &q).is_err());
+        // PG 区分大小写：`ID` 和 `id` 是两列
+        assert!(check_columns(Dialect::Postgres, &["ID", "id"], &q).is_ok());
+    }
+
+    #[test]
+    fn duplicate_columns_are_fine_when_nothing_is_wrapped() {
+        let q = q("select * from a join b");
+        assert!(check_columns(Dialect::Mysql, &["id", "id"], &q).is_ok());
+        let mut q2 = q.clone();
+        q2.filter = Some("   ".into());
+        assert!(check_columns(Dialect::Mysql, &["id", "id"], &q2).is_ok());
+        // 没有重名列照常
+        let mut q3 = q.clone();
+        q3.limit = Some(10);
+        assert!(check_columns(Dialect::Mysql, &["id", "name"], &q3).is_ok());
     }
 
     #[test]

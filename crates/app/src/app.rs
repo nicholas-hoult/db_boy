@@ -1549,7 +1549,10 @@ impl Shell {
         let dialect = self.connections.iter().find(|c| c.id == conn).map(|c| c.engine.dialect()).unwrap_or(sqlkit::Dialect::Postgres);
         let filter = t.filter.read(cx).value().to_string();
         let q = sqlkit::paging::Query { base, filter: Some(filter.clone()), order: t.order.clone(), limit: None, offset: 0 };
-        match sqlkit::paging::build(dialect, &q) {
+        // 结果里有重名列（`select * from a join b`）时先拦下并说明，不把看不出原因的数据库报错丢给用户
+        let names: Vec<String> = t.table.read(cx).delegate().columns.iter().map(|c| c.name.to_string()).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        match sqlkit::paging::check_columns(dialect, &names, &q).and_then(|_| sqlkit::paging::build(dialect, &q)) {
             Ok(sql) => {
                 self.tabs[ix].applied_filter = filter;
                 self.tabs[ix].queue.clear();
