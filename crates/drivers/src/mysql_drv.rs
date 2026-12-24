@@ -577,6 +577,9 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             // 协议 v9 是已知无效输入；在发送任何认证/KILL 前就会被客户端拒绝。
             greeting_with_version(&mut stream, 9);
+            // 等客户端先关连接再退出：服务端先关时，客户端偶尔先读到连接断开，报的就不是协议错误（12-24 iMac 30 次里见过 1 次）
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let _ = stream.read(&mut [0u8; 64]);
         });
         let result = kill_query(cancel_opts(&opts, Duration::from_secs(1)), 42);
         server.join().unwrap();
