@@ -15,8 +15,15 @@ pub struct Span {
     pub name: String,
 }
 
-/// 扫描全部占位符（出现顺序，含重复）
+/// 扫描全部占位符（出现顺序，含重复）。不分方言（按 PG / SQLite 的规则）；知道连接引擎时用 [`scan_for`]。
 pub fn scan(sql: &str) -> Vec<Span> {
+    scan_for(Dialect::Postgres, sql)
+}
+
+/// 按方言扫描。MySQL 与其它方言的区别（和 `split::split_for` 一致）：`'…'` / `"…"` 里反斜杠是转义
+/// （`'it\'s :a'` 是一个字符串），`#` 开头到行尾是注释；反引号里不转义。
+pub fn scan_for(d: Dialect, sql: &str) -> Vec<Span> {
+    let mysql = d == Dialect::Mysql;
     let b = sql.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -24,10 +31,15 @@ pub fn scan(sql: &str) -> Vec<Span> {
     let ident_char = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     while i < b.len() {
         match b[i] {
-            // 字符串 / 引用标识符：连续两个引号是转义
+            // 字符串 / 引用标识符：连续两个引号是转义；MySQL 的字符串里反斜杠也是转义
             q @ (b'\'' | b'"' | b'`') => {
+                let backslash = mysql && q != b'`';
                 i += 1;
                 while i < b.len() {
+                    if backslash && b[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
                     if b[i] == q {
                         if i + 1 < b.len() && b[i + 1] == q {
                             i += 2;
@@ -40,6 +52,11 @@ pub fn scan(sql: &str) -> Vec<Span> {
                 i += 1;
             }
             b'-' if b.get(i + 1) == Some(&b'-') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'#' if mysql => {
                 while i < b.len() && b[i] != b'\n' {
                     i += 1;
                 }
@@ -93,10 +110,15 @@ pub fn scan(sql: &str) -> Vec<Span> {
     out
 }
 
-/// 去重后的参数名，按首次出现顺序
+/// 去重后的参数名，按首次出现顺序。不分方言；知道连接引擎时用 [`names_for`]。
 pub fn names(sql: &str) -> Vec<String> {
+    names_for(Dialect::Postgres, sql)
+}
+
+/// 按方言的 [`names`]（规则见 [`scan_for`]）
+pub fn names_for(d: Dialect, sql: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for s in scan(sql) {
+    for s in scan_for(d, sql) {
         if !out.contains(&s.name) {
             out.push(s.name);
         }
@@ -140,7 +162,7 @@ pub fn parse_value(raw: &str) -> Lit {
 pub fn substitute(sql: &str, d: Dialect, values: &HashMap<String, Lit>) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut last = 0usize;
-    for sp in scan(sql) {
+    for sp in scan_for(d, sql) {
         if let Some(v) = values.get(&sp.name) {
             out.push_str(&sql[last..sp.start]);
             out.push_str(&literal(d, v));
@@ -179,6 +201,29 @@ mod tests {
         assert!(n("select 1 -- where x = :a\n").is_empty());
         assert!(n("select /* :a */ 1").is_empty());
         assert!(n("select 'it''s :a' from t").is_empty());
+    }
+
+    /// 为什么测：MySQL 里 `'it\'s :a'` 是一个字符串。原来按 PG 规则在 `\'` 处认为字符串结束，
+    /// 后面的 `:a` 被当成参数：用户执行时多弹一个参数框，填值后字符串内容被改掉；`#` 注释里的 `:a` 同理
+    #[test]
+    fn mysql_backslash_escapes_and_hash_comments_hide_params() {
+        let my = |sql: &str| names_for(Dialect::Mysql, sql);
+        assert!(my(r"select 'it\'s :a' from t").is_empty());
+        assert!(my(r#"select "x\" :a" from t"#).is_empty());
+        assert!(my("select 1 # where x = :a\n").is_empty());
+        // `'a\\'` 是一个反斜杠，字符串到此结束，后面的 :b 是参数
+        assert_eq!(my(r"select 'a\\', :b"), vec!["b"]);
+        // 反引号里反斜杠不转义
+        assert_eq!(my(r"select `a\`, :c from t"), vec!["c"]);
+        // 其它方言反斜杠不是转义（PG 的 standard_conforming_strings），`#` 也不是注释
+        assert_eq!(names_for(Dialect::Postgres, r"select 'it\'s :a' from t"), vec!["a"]);
+        assert_eq!(names("select 1 # :a"), vec!["a"]);
+    }
+
+    #[test]
+    fn mysql_substitution_leaves_escaped_strings_untouched() {
+        let v = vals(&[("a", "1"), ("b", "2")]);
+        assert_eq!(substitute(r"select 'it\'s :a', :b", Dialect::Mysql, &v), r"select 'it\'s :a', 2");
     }
 
     #[test]

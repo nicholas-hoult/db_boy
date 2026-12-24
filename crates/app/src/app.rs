@@ -1114,12 +1114,12 @@ impl Shell {
         let stmts: Vec<String> = if is_redis {
             stmts
         } else {
-            let names = Self::collect_params(&stmts);
+            let d = engine.map(|e| e.dialect()).unwrap_or(sqlkit::Dialect::Postgres);
+            let names = Self::collect_params(d, &stmts);
             if names.is_empty() {
                 self.params_ready = None;
                 stmts
             } else if let Some(vals) = self.params_ready.take() {
-                let d = engine.map(|e| e.dialect()).unwrap_or(sqlkit::Dialect::Postgres);
                 stmts.iter().map(|s| sqlkit::params::substitute(s, d, &vals)).collect()
             } else {
                 // 开窗要用 window，等下一次 render 再开（和 pending_filter_clear 同一套路）

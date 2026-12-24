@@ -13,11 +13,11 @@ pub(super) struct ParamsState {
 }
 
 impl Shell {
-    /// 收集这批语句里的参数名（按首次出现顺序，去重）
-    pub(super) fn collect_params(stmts: &[String]) -> Vec<String> {
+    /// 收集这批语句里的参数名（按首次出现顺序，去重）。按方言扫：MySQL 的 `'it\'s :a'`、`# :a` 里不是参数
+    pub(super) fn collect_params(d: sqlkit::Dialect, stmts: &[String]) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         for s in stmts {
-            for n in params::names(s) {
+            for n in params::names_for(d, s) {
                 if !names.contains(&n) {
                     names.push(n);
                 }
