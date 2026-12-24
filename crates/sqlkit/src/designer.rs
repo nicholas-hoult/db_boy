@@ -21,8 +21,9 @@ pub struct EditedIndex {
     pub def: IndexDef,
 }
 
+/// extra（MySQL 的自增 / 注释等）也参与比较；界面不编辑它，调用方要把原列的 extra 带进编辑后的列，否则会被当成「删掉了」。
 fn same_def(a: &ColumnDef, b: &ColumnDef) -> bool {
-    a.type_name.trim().eq_ignore_ascii_case(b.type_name.trim()) && a.nullable == b.nullable && a.default.as_deref().map(str::trim) == b.default.as_deref().map(str::trim)
+    a.type_name.trim().eq_ignore_ascii_case(b.type_name.trim()) && a.nullable == b.nullable && a.default.as_deref().map(str::trim) == b.default.as_deref().map(str::trim) && a.extra.as_deref().map(str::trim) == b.extra.as_deref().map(str::trim)
 }
 
 fn validate(edited: &[EditedColumn]) -> Result<(), &'static str> {
@@ -92,7 +93,11 @@ fn plan_columns(d: Dialect, table: &str, original: &[ColumnDef], edited: &[Edite
         if let Some(o) = e.orig.as_deref().and_then(find_orig) {
             if !same_def(o, &e.def) {
                 let from = ColumnDef { name: e.def.name.clone(), ..o.clone() };
-                out.push(to_sql(d, &Change::AlterColumn { table: table.into(), from, to: e.def.clone() }));
+                // 只有 extra 不同时 PG 上无事可做，to_sql 返回空串
+                let sql = to_sql(d, &Change::AlterColumn { table: table.into(), from, to: e.def.clone() });
+                if !sql.is_empty() {
+                    out.push(sql);
+                }
             }
         }
     }
@@ -297,7 +302,7 @@ mod tests {
     use super::*;
 
     fn col(n: &str, t: &str) -> ColumnDef {
-        ColumnDef { name: n.into(), type_name: t.into(), nullable: true, default: None, pk: false }
+        ColumnDef { name: n.into(), type_name: t.into(), nullable: true, default: None, pk: false, extra: None }
     }
     fn keep(c: &ColumnDef) -> EditedColumn {
         EditedColumn { orig: Some(c.name.clone()), def: c.clone() }
@@ -585,6 +590,26 @@ mod tests {
         e[1].def.type_name = "varchar(50)".into();
         assert_eq!(plan(Dialect::Postgres, "t", &o, &e).unwrap(), vec![r#"ALTER TABLE "t" ALTER COLUMN "name" TYPE varchar(50);"#]);
         assert_eq!(plan(Dialect::Mysql, "t", &o, &e).unwrap(), vec!["ALTER TABLE `t` MODIFY COLUMN `name` varchar(50);"]);
+    }
+
+    /// 为什么测：MySQL 的 MODIFY COLUMN 会整列替换。用户在设计器里只把 id 改成 bigint、或把 name 改成可空，
+    /// 原来生成的语句不带 AUTO_INCREMENT / COMMENT，执行后 id 不再自增、注释被清空，界面上却没有任何提示。
+    #[test]
+    fn mysql_type_or_null_change_keeps_auto_increment_and_comment() {
+        let o = vec![
+            ColumnDef { pk: true, nullable: false, extra: Some("AUTO_INCREMENT COMMENT '编号'".into()), ..col("id", "int") },
+            ColumnDef { nullable: false, extra: Some("COMMENT '姓名'".into()), ..col("name", "varchar(20)") },
+        ];
+        let mut e: Vec<_> = o.iter().map(keep).collect();
+        e[0].def.type_name = "bigint".into();
+        e[1].def.nullable = true;
+        assert_eq!(
+            plan(Dialect::Mysql, "t", &o, &e).unwrap(),
+            vec!["ALTER TABLE `t` MODIFY COLUMN `id` bigint NOT NULL AUTO_INCREMENT COMMENT '编号';", "ALTER TABLE `t` MODIFY COLUMN `name` varchar(20) COMMENT '姓名';"]
+        );
+        // 什么都没改：带 extra 的列不该被当成变了
+        let untouched: Vec<_> = o.iter().map(keep).collect();
+        assert_eq!(plan(Dialect::Mysql, "t", &o, &untouched).unwrap(), Vec::<String>::new());
     }
 
     #[test]

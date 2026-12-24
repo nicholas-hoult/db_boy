@@ -103,7 +103,7 @@ mod tests {
     fn t(name: &str, fk: Option<&str>) -> TableDef {
         TableDef {
             name: name.into(),
-            columns: vec![ColumnDef { name: "id".into(), type_name: "int".into(), nullable: false, default: None, pk: true }],
+            columns: vec![ColumnDef { name: "id".into(), type_name: "int".into(), nullable: false, default: None, pk: true, extra: None }],
             indexes: vec![],
             foreign_keys: fk.map(|r| vec![ForeignKey { columns: vec!["id".into()], ref_table: r.into(), ref_columns: vec!["id".into()] }]).unwrap_or_default(),
             native_ddl: None,

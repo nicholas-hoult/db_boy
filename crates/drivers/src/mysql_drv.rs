@@ -64,6 +64,35 @@ fn is_credentials_error(code: u16) -> bool {
     matches!(code, 1044 | 1045 | 1049 | 1130)
 }
 
+/// 把 information_schema.COLUMNS 的 EXTRA / COLUMN_COMMENT 转成 `ColumnDef::extra`：MODIFY COLUMN 时必须原样带上的列属性。
+/// 只认能写回列定义的几项：`auto_increment`、`on update <表达式>`、`INVISIBLE`；
+/// `DEFAULT_GENERATED`（MySQL 8 标记默认值是表达式）不是 SQL，`VIRTUAL / STORED GENERATED`（生成列）这里写不回去，都跳过。
+/// 注释按 MySQL 字面量规则转义（单引号、反斜杠）；空注释不生成 COMMENT。什么都没有时为 None。
+fn column_extra(extra: &str, comment: &str) -> Option<String> {
+    let words: Vec<&str> = extra.split_whitespace().collect();
+    let mut parts: Vec<String> = vec![];
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i];
+        if w.eq_ignore_ascii_case("auto_increment") {
+            parts.push("AUTO_INCREMENT".into());
+        } else if w.eq_ignore_ascii_case("invisible") {
+            parts.push("INVISIBLE".into());
+        } else if w.eq_ignore_ascii_case("on") && words.get(i + 1).is_some_and(|u| u.eq_ignore_ascii_case("update")) {
+            if let Some(v) = words.get(i + 2) {
+                parts.push(format!("ON UPDATE {v}"));
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    if !comment.is_empty() {
+        parts.push(format!("COMMENT {}", sqlkit::dml::literal(Dialect::Mysql, &sqlkit::dml::Lit::Text(comment.to_string()))));
+    }
+    if parts.is_empty() { None } else { Some(parts.join(" ")) }
+}
+
 impl MysqlDriver {
     /// 按 `c.ssl_mode`（空 = prefer）决定是否加密、是否校验证书，见 `sqlkit::sslmode`；逻辑与 PostgreSQL 驱动一致。
     pub fn connect(c: &ConnectionConfig) -> Result<Self, String> {
@@ -249,10 +278,10 @@ impl Driver for MysqlDriver {
         let tables: Vec<String> = self.conn.query(format!("select table_name from information_schema.tables where table_schema = '{sc}' and table_type = 'BASE TABLE' order by 1")).map_err(|e| e.to_string())?;
         let cols: Vec<RawCol> = self
             .conn
-            .query::<(String, String, String, String, Option<String>, String), _>(format!("select table_name, column_name, column_type, is_nullable, column_default, column_key from information_schema.columns where table_schema = '{sc}' order by table_name, ordinal_position"))
+            .query::<(String, String, String, String, Option<String>, String, Option<String>, Option<String>), _>(format!("select table_name, column_name, column_type, is_nullable, column_default, column_key, extra, column_comment from information_schema.columns where table_schema = '{sc}' order by table_name, ordinal_position"))
             .map_err(|e| e.to_string())?
             .into_iter()
-            .map(|(table, name, type_name, nullable, default, key)| RawCol { table, name, type_name, nullable: nullable == "YES", default, pk: key == "PRI" })
+            .map(|(table, name, type_name, nullable, default, key, extra, comment)| RawCol { table, name, type_name, nullable: nullable == "YES", default, pk: key == "PRI", extra: column_extra(&extra.unwrap_or_default(), &comment.unwrap_or_default()) })
             .collect();
         let idxs: Vec<RawIdx> = self
             .conn
@@ -795,5 +824,31 @@ mod tests {
         })
         .unwrap();
         assert_eq!(total, 2);
+    }
+
+    /// 为什么测：EXTRA / COLUMN_COMMENT 转出来的片段会原样拼进 MODIFY COLUMN / CREATE TABLE。
+    /// 漏了 auto_increment 或注释，改列类型后 id 不再自增、注释被清空；把 DEFAULT_GENERATED 这类标记当 SQL 拼进去，
+    /// 用户在设计器里改任何一列都会报语法错；注释里的单引号 / 反斜杠没转义，语句会断掉或注释被改写。
+    #[test]
+    fn column_extra_keeps_writable_attributes_and_comment() {
+        assert_eq!(column_extra("auto_increment", "主键").as_deref(), Some("AUTO_INCREMENT COMMENT '主键'"));
+        assert_eq!(column_extra("DEFAULT_GENERATED on update CURRENT_TIMESTAMP", "").as_deref(), Some("ON UPDATE CURRENT_TIMESTAMP"));
+        assert_eq!(column_extra("on update CURRENT_TIMESTAMP(3)", "").as_deref(), Some("ON UPDATE CURRENT_TIMESTAMP(3)"));
+        // MariaDB 的写法
+        assert_eq!(column_extra("on update current_timestamp()", "").as_deref(), Some("ON UPDATE current_timestamp()"));
+        assert_eq!(column_extra("auto_increment INVISIBLE", "").as_deref(), Some("AUTO_INCREMENT INVISIBLE"));
+    }
+
+    #[test]
+    fn column_extra_skips_non_sql_markers_generated_columns_and_empty_comment() {
+        assert_eq!(column_extra("", ""), None);
+        assert_eq!(column_extra("DEFAULT_GENERATED", ""), None);
+        assert_eq!(column_extra("VIRTUAL GENERATED", ""), None);
+        assert_eq!(column_extra("STORED GENERATED", "c").as_deref(), Some("COMMENT 'c'"));
+    }
+
+    #[test]
+    fn column_extra_escapes_the_comment_as_a_mysql_literal() {
+        assert_eq!(column_extra("", r"it's a\b").as_deref(), Some(r"COMMENT 'it''s a\\b'"));
     }
 }

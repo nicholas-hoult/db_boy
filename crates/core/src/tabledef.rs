@@ -12,6 +12,8 @@ pub struct RawCol {
     pub nullable: bool,
     pub default: Option<String>,
     pub pk: bool,
+    /// 见 `ColumnDef::extra`：只有 MySQL 驱动会填
+    pub extra: Option<String>,
 }
 
 /// 一行 = 某个索引的一列（调用方保证按列顺序给）
@@ -51,7 +53,7 @@ pub fn assemble(tables: &[String], cols: Vec<RawCol>, idxs: Vec<RawIdx>, fks: Ve
     tables
         .iter()
         .map(|t| {
-            let columns = cols_by.get(t.as_str()).into_iter().flatten().map(|c| ColumnDef { name: c.name.clone(), type_name: c.type_name.clone(), nullable: c.nullable, default: c.default.clone(), pk: c.pk }).collect();
+            let columns = cols_by.get(t.as_str()).into_iter().flatten().map(|c| ColumnDef { name: c.name.clone(), type_name: c.type_name.clone(), nullable: c.nullable, default: c.default.clone(), pk: c.pk, extra: c.extra.clone() }).collect();
             let mut indexes: Vec<IndexDef> = vec![];
             for r in idxs_by.get(t.as_str()).into_iter().flatten() {
                 match indexes.iter_mut().find(|i| i.name == r.index) {
@@ -79,7 +81,7 @@ mod tests {
     use super::*;
 
     fn rc(t: &str, n: &str, pk: bool) -> RawCol {
-        RawCol { table: t.into(), name: n.into(), type_name: "int".into(), nullable: !pk, default: None, pk }
+        RawCol { table: t.into(), name: n.into(), type_name: "int".into(), nullable: !pk, default: None, pk, extra: None }
     }
 
     #[test]

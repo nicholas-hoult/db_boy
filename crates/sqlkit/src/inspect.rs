@@ -180,7 +180,7 @@ mod tests {
     fn dictionary_lists_columns_indexes_and_fks_and_escapes_pipes() {
         let t = TableDef {
             name: "o|rders".into(),
-            columns: vec![ColumnDef { name: "id".into(), type_name: "integer".into(), nullable: false, default: None, pk: true }, ColumnDef { name: "note".into(), type_name: "text".into(), nullable: true, default: Some("'a|b'".into()), pk: false }],
+            columns: vec![ColumnDef { name: "id".into(), type_name: "integer".into(), nullable: false, default: None, pk: true, extra: None }, ColumnDef { name: "note".into(), type_name: "text".into(), nullable: true, default: Some("'a|b'".into()), pk: false, extra: None }],
             indexes: vec![IndexDef { name: "ix".into(), columns: vec!["note".into()], unique: true }],
             foreign_keys: vec![ForeignKey { columns: vec!["id".into()], ref_table: "users".into(), ref_columns: vec!["id".into()] }],
             native_ddl: None,
@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn dictionary_uses_the_given_labels() {
-        let t = TableDef { name: "t".into(), columns: vec![ColumnDef { name: "a".into(), type_name: "int".into(), nullable: true, default: None, pk: false }], indexes: vec![IndexDef { name: "ix".into(), columns: vec!["a".into()], unique: true }], foreign_keys: vec![], native_ddl: None };
+        let t = TableDef { name: "t".into(), columns: vec![ColumnDef { name: "a".into(), type_name: "int".into(), nullable: true, default: None, pk: false, extra: None }], indexes: vec![IndexDef { name: "ix".into(), columns: vec!["a".into()], unique: true }], foreign_keys: vec![], native_ddl: None };
         let en = |k: &str| match k {
             "dict.count" => "{0} tables.",
             "dict.col_name" => "Column",

@@ -2688,7 +2688,7 @@ impl Shell {
                     if let (Some(a), Some(b)) = (&d.defs_a, &d.defs_b) {
                         // A 是参照（源），B 是被修改的（目标）：语句在 B 上执行，用 B 的方言
                         let changes = sqlkit::diff::changes_to_match(b, a);
-                        d.sql = Some(if changes.is_empty() { String::new() } else { changes.iter().map(|c| sqlkit::diff::to_sql(target, c)).collect::<Vec<_>>().join("\n") });
+                        d.sql = Some(if changes.is_empty() { String::new() } else { changes.iter().map(|c| sqlkit::diff::to_sql(target, c)).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n") });
                         (d.stmts, d.manual) = sqlkit::diff::sync_statements(target, &changes);
                         d.busy = false;
                     }

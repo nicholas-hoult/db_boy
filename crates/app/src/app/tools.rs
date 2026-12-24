@@ -125,7 +125,9 @@ impl Shell {
             .iter()
             .map(|r| {
                 let default = r.default.read(cx).value().trim().to_string();
-                EditedColumn { orig: r.orig.clone(), def: ColumnDef { name: r.name.read(cx).value().trim().to_string(), type_name: r.ty.read(cx).value().trim().to_string(), nullable: r.nullable, default: if default.is_empty() { None } else { Some(default) }, pk: r.pk } }
+                // 界面不编辑 extra（MySQL 的自增 / 注释等）：沿用原列的，MODIFY COLUMN 时才不会被删掉；新增列没有
+                let extra = r.orig.as_deref().and_then(|o| ds.original.iter().find(|c| c.name == o)).and_then(|c| c.extra.clone());
+                EditedColumn { orig: r.orig.clone(), def: ColumnDef { name: r.name.read(cx).value().trim().to_string(), type_name: r.ty.read(cx).value().trim().to_string(), nullable: r.nullable, default: if default.is_empty() { None } else { Some(default) }, pk: r.pk, extra } }
             })
             .collect();
         let edited_idx: Vec<EditedIndex> = ds
@@ -231,7 +233,7 @@ impl Shell {
             .children(row_els)
             .child(
                 h_flex().child(Button::new("design-add").outline().small().icon(IconName::Plus).label(self.t("designer.add_col")).on_click(cx.listener(move |this, _, window, cx| {
-                    let blank = ColumnDef { name: String::new(), type_name: String::new(), nullable: true, default: None, pk: false };
+                    let blank = ColumnDef { name: String::new(), type_name: String::new(), nullable: true, default: None, pk: false, extra: None };
                     let row = Self::design_row(None, &blank, window, cx);
                     if let Modal::Design(ds) = &mut this.modal {
                         ds.rows.push(row);

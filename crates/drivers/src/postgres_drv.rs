@@ -287,7 +287,7 @@ impl Driver for PostgresDriver {
         .collect();
         let cols = pg_rows(&mut self.client, &format!("select table_name, column_name, data_type, is_nullable, column_default from information_schema.columns where table_schema = '{sc}' order by table_name, ordinal_position"))?
             .into_iter()
-            .map(|r| RawCol { pk: pks.contains(&(g(&r, 0), g(&r, 1))), table: g(&r, 0), name: g(&r, 1), type_name: g(&r, 2), nullable: g(&r, 3) == "YES", default: r.get(4).cloned().flatten() })
+            .map(|r| RawCol { pk: pks.contains(&(g(&r, 0), g(&r, 1))), table: g(&r, 0), name: g(&r, 1), type_name: g(&r, 2), nullable: g(&r, 3) == "YES", default: r.get(4).cloned().flatten(), extra: None })
             .collect();
         let mut idxs = vec![];
         for r in pg_rows(&mut self.client, &format!("select tablename, indexname, indexdef from pg_indexes where schemaname = '{sc}' order by tablename, indexname"))? {

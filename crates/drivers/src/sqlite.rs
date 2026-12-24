@@ -141,7 +141,7 @@ impl Driver for SqliteDriver {
             }
             let mut st = self.conn.prepare(&format!("select name, type, \"notnull\", dflt_value, pk from pragma_table_info('{tq}', '{db}') order by cid")).map_err(|e| e.to_string())?;
             let rows = st
-                .query_map([], |r| Ok(RawCol { table: t.clone(), name: r.get(0)?, type_name: r.get::<_, String>(1)?, nullable: r.get::<_, i64>(2)? == 0, default: r.get(3)?, pk: r.get::<_, i64>(4)? > 0 }))
+                .query_map([], |r| Ok(RawCol { table: t.clone(), name: r.get(0)?, type_name: r.get::<_, String>(1)?, nullable: r.get::<_, i64>(2)? == 0, default: r.get(3)?, pk: r.get::<_, i64>(4)? > 0, extra: None }))
                 .map_err(|e| e.to_string())?;
             for r in rows {
                 cols.push(r.map_err(|e| e.to_string())?);
@@ -215,7 +215,7 @@ mod tests {
         let mut edited: Vec<EditedColumn> = original.iter().map(|c| EditedColumn { orig: Some(c.name.clone()), def: c.clone() }).collect();
         edited[1].def.name = "title".into();
         edited[2].def.type_name = "real".into();
-        edited.push(EditedColumn { orig: None, def: sqlkit::diff::ColumnDef { name: "extra".into(), type_name: "text".into(), nullable: true, default: Some("'x'".into()), pk: false } });
+        edited.push(EditedColumn { orig: None, def: sqlkit::diff::ColumnDef { name: "extra".into(), type_name: "text".into(), nullable: true, default: Some("'x'".into()), pk: false, extra: None } });
         let stmts = plan(sqlkit::Dialect::Sqlite, "t", &original, &edited).unwrap();
         exec_all(&mut d, &stmts);
         let (cols, rows, _) = run(&mut d, "select id, title, qty, extra from t order by id");
@@ -236,7 +236,7 @@ mod tests {
         let mut edited: Vec<EditedColumn> = original.iter().map(|c| EditedColumn { orig: Some(c.name.clone()), def: c.clone() }).collect();
         edited[1].def.name = "label".into();
         edited.remove(2);
-        edited.push(EditedColumn { orig: None, def: sqlkit::diff::ColumnDef { name: "n".into(), type_name: "integer".into(), nullable: true, default: None, pk: false } });
+        edited.push(EditedColumn { orig: None, def: sqlkit::diff::ColumnDef { name: "n".into(), type_name: "integer".into(), nullable: true, default: None, pk: false, extra: None } });
         exec_all(&mut d, &plan(sqlkit::Dialect::Sqlite, "t", &original, &edited).unwrap());
         let (cols, rows, _) = run(&mut d, "select * from t");
         assert_eq!(cols.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["id", "label", "n"]);

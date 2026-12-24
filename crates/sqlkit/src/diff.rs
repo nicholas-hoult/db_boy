@@ -12,6 +12,10 @@ pub struct ColumnDef {
     pub nullable: bool,
     pub default: Option<String>,
     pub pk: bool,
+    /// MySQL 改列（`MODIFY COLUMN` 会用新定义整个替换旧列）时必须原样带上的列属性，已是 SQL 片段：
+    /// `AUTO_INCREMENT`、`ON UPDATE CURRENT_TIMESTAMP`、`COMMENT '注释'` 等，由 MySQL 驱动读 EXTRA / COLUMN_COMMENT 组装。
+    /// 其它方言恒为 None；只在 MySQL 方言的 SQL 里拼出来。
+    pub extra: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,8 +54,10 @@ pub enum Change {
     DropIndex { table: String, name: String },
 }
 
+/// 列定义是否相同。extra（MySQL 的自增 / 注释等）也参与比较：注释改了也要同步；
+/// 非 MySQL 两边都是 None，不会因此多出差异。
 fn same_col(a: &ColumnDef, b: &ColumnDef) -> bool {
-    a.type_name.trim().eq_ignore_ascii_case(b.type_name.trim()) && a.nullable == b.nullable && a.default.as_deref().map(str::trim) == b.default.as_deref().map(str::trim)
+    a.type_name.trim().eq_ignore_ascii_case(b.type_name.trim()) && a.nullable == b.nullable && a.default.as_deref().map(str::trim) == b.default.as_deref().map(str::trim) && a.extra.as_deref().map(str::trim) == b.extra.as_deref().map(str::trim)
 }
 
 /// 把「左」迁移成「右」。顺序：先建（表/列/索引），再改，最后删——迁移中途失败时不会先丢数据。
@@ -134,6 +140,10 @@ pub fn sync_statements(d: Dialect, changes: &[Change]) -> (Vec<SyncStmt>, Vec<St
     for c in changes {
         let sql = to_sql(d, c);
         let sql = sql.trim();
+        // 空语句：这条变更在目标方言上无事可做（见 to_sql 的 AlterColumn）
+        if sql.is_empty() {
+            continue;
+        }
         if sql.starts_with("--") {
             manual.push(sql.trim_start_matches("--").trim().to_string());
             continue;
@@ -160,9 +170,18 @@ fn col_sql(d: Dialect, c: &ColumnDef) -> String {
     if let Some(def) = &c.default {
         s.push_str(&format!(" DEFAULT {def}"));
     }
+    // MySQL 的 MODIFY COLUMN 不带这些就会把它们删掉；CREATE TABLE 也带上，同步建表时保留自增 / 注释
+    if d == Dialect::Mysql {
+        if let Some(x) = c.extra.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+            s.push(' ');
+            s.push_str(x);
+        }
+    }
     s
 }
 
+/// 一条变更的 SQL。非 MySQL 方言的 AlterColumn 若只有 extra（MySQL 专有属性）不同，
+/// 无事可做，返回空串（`sync_statements` 会跳过它）。
 pub fn to_sql(d: Dialect, c: &Change) -> String {
     let q = |s: &str| d.quote_ident(s);
     match c {
@@ -185,6 +204,8 @@ pub fn to_sql(d: Dialect, c: &Change) -> String {
         Change::DropTable(t) => format!("DROP TABLE {};", q(t)),
         Change::AddColumn { table, col } => format!("ALTER TABLE {} ADD COLUMN {};", q(table), col_sql(d, col)),
         Change::DropColumn { table, name } => format!("ALTER TABLE {} DROP COLUMN {};", q(table), q(name)),
+        // 只有 extra（MySQL 专有的自增 / 注释等）不同：别的方言上无事可做（源是 MySQL、目标是 PG / SQLite 的 Schema 对比）
+        Change::AlterColumn { from, to, .. } if d != Dialect::Mysql && from.extra != to.extra && same_col(&ColumnDef { extra: None, ..from.clone() }, &ColumnDef { extra: None, ..to.clone() }) => String::new(),
         Change::AlterColumn { table, from, to } => match d {
             Dialect::Postgres | Dialect::ClickHouse => {
                 let n = q(&to.name);
@@ -219,7 +240,7 @@ mod tests {
     use super::*;
 
     fn col(n: &str, t: &str) -> ColumnDef {
-        ColumnDef { name: n.into(), type_name: t.into(), nullable: true, default: None, pk: false }
+        ColumnDef { name: n.into(), type_name: t.into(), nullable: true, default: None, pk: false, extra: None }
     }
     fn table(n: &str, cols: Vec<ColumnDef>) -> TableDef {
         TableDef { name: n.into(), columns: cols, indexes: vec![], foreign_keys: vec![], native_ddl: None }
@@ -291,7 +312,7 @@ mod tests {
 
     #[test]
     fn sql_generation_quotes_and_dialects() {
-        let c = Change::AddColumn { table: "t".into(), col: ColumnDef { name: "n".into(), type_name: "int".into(), nullable: false, default: Some("0".into()), pk: false } };
+        let c = Change::AddColumn { table: "t".into(), col: ColumnDef { name: "n".into(), type_name: "int".into(), nullable: false, default: Some("0".into()), pk: false, extra: None } };
         assert_eq!(to_sql(Dialect::Postgres, &c), "ALTER TABLE \"t\" ADD COLUMN \"n\" int NOT NULL DEFAULT 0;");
         assert_eq!(to_sql(Dialect::Mysql, &c), "ALTER TABLE `t` ADD COLUMN `n` int NOT NULL DEFAULT 0;");
         assert_eq!(to_sql(Dialect::Postgres, &Change::DropTable("t".into())), "DROP TABLE \"t\";");
@@ -370,6 +391,55 @@ mod tests {
         let changes = vec![Change::DropTable("a".into()), Change::DropTable("b".into()), Change::DropTable("c".into())];
         let (run, _) = sync_statements(Dialect::Mysql, &changes);
         assert_eq!(run.iter().map(|s| s.sql.as_str()).collect::<Vec<_>>(), vec!["DROP TABLE `a`", "DROP TABLE `b`", "DROP TABLE `c`"]);
+    }
+
+    fn mysql_id() -> ColumnDef {
+        ColumnDef { name: "id".into(), type_name: "int".into(), nullable: false, default: None, pk: true, extra: Some("AUTO_INCREMENT COMMENT '主键'".into()) }
+    }
+
+    /// 为什么测：MySQL 的 MODIFY COLUMN 用新定义整个替换旧列。原来只拼「类型 + NOT NULL + DEFAULT」，
+    /// 用户在表设计器里把 id 从 int 改成 bigint，或用 Schema 对比同步，id 的自增和列注释就被悄悄删掉了
+    /// （之后插入不再自动编号、数据字典里的中文注释全空）。
+    #[test]
+    fn mysql_modify_column_keeps_auto_increment_and_comment() {
+        let from = mysql_id();
+        let to = ColumnDef { type_name: "bigint".into(), ..mysql_id() };
+        let c = Change::AlterColumn { table: "t".into(), from, to };
+        assert_eq!(to_sql(Dialect::Mysql, &c), "ALTER TABLE `t` MODIFY COLUMN `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键';");
+        // PG 不认 extra，只改类型
+        assert_eq!(to_sql(Dialect::Postgres, &c), "ALTER TABLE \"t\" ALTER COLUMN \"id\" TYPE bigint;");
+    }
+
+    /// 为什么测：只改了注释也是差异，Schema 对比要能同步过去；反过来两边都没有 extra（PG / SQLite）不能多出差异。
+    #[test]
+    fn comment_only_change_is_an_alter_and_none_on_both_sides_is_not() {
+        let a = vec![table("t", vec![ColumnDef { extra: Some("COMMENT 'a'".into()), ..col("n", "int") }])];
+        let b = vec![table("t", vec![ColumnDef { extra: Some("COMMENT 'b'".into()), ..col("n", "int") }])];
+        let ch = diff(&a, &b);
+        assert_eq!(ch.len(), 1, "{ch:?}");
+        assert_eq!(to_sql(Dialect::Mysql, &ch[0]), "ALTER TABLE `t` MODIFY COLUMN `n` int COMMENT 'b';");
+        assert!(diff(&[table("t", vec![col("n", "int")])], &[table("t", vec![col("n", "int")])]).is_empty());
+    }
+
+    /// 为什么测：源是 MySQL、目标是 PG / SQLite 时，只有 MySQL 专有属性不同的列不该生成 `ALTER TABLE "t" ;` 这种空语句去执行，
+    /// 也不该在 SQLite 上多出一条「需要手动重建表」的提示。
+    #[test]
+    fn extra_only_difference_generates_nothing_on_other_dialects() {
+        let c = Change::AlterColumn { table: "t".into(), from: col("n", "int"), to: ColumnDef { extra: Some("COMMENT 'x'".into()), ..col("n", "int") } };
+        for d in [Dialect::Postgres, Dialect::Sqlite] {
+            assert_eq!(to_sql(d, &c), "", "{d:?}");
+            let (run, manual) = sync_statements(d, std::slice::from_ref(&c));
+            assert!(run.is_empty() && manual.is_empty(), "{d:?} {run:?} {manual:?}");
+        }
+        assert_eq!(to_sql(Dialect::Mysql, &c), "ALTER TABLE `t` MODIFY COLUMN `n` int COMMENT 'x';");
+    }
+
+    /// 为什么测：同步建表 / 导出 DDL 时也要保留自增和注释，否则新表的 id 不再自动编号；其它方言不拼。
+    #[test]
+    fn create_table_keeps_mysql_extra_only_on_mysql() {
+        let t = table("users", vec![mysql_id()]);
+        assert_eq!(to_sql(Dialect::Mysql, &Change::AddTable(t.clone())), "CREATE TABLE `users` (\n  `id` int NOT NULL AUTO_INCREMENT COMMENT '主键',\n  PRIMARY KEY (`id`)\n);");
+        assert_eq!(to_sql(Dialect::Postgres, &Change::AddTable(t)), "CREATE TABLE \"users\" (\n  \"id\" int NOT NULL,\n  PRIMARY KEY (\"id\")\n);");
     }
 
     #[test]

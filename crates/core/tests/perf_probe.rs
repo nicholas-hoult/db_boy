@@ -13,7 +13,7 @@ fn assemble_many_tables() {
         let mut fks = vec![];
         for t in &names {
             for c in 0..30 {
-                cols.push(RawCol { table: t.clone(), name: format!("col_{c}"), type_name: "int".into(), nullable: true, default: None, pk: c == 0 });
+                cols.push(RawCol { table: t.clone(), name: format!("col_{c}"), type_name: "int".into(), nullable: true, default: None, pk: c == 0, extra: None });
             }
             for k in 0..2 {
                 for c in 0..2 {
