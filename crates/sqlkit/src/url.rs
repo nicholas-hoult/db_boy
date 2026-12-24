@@ -59,6 +59,14 @@ pub fn parse(input: &str) -> Result<ConnUrl, String> {
         Some(i) => (&main[..i], &main[i + 1..]),
         None => (main, ""),
     };
+    // 用户名 / 密码里没编码的 `/` `?` 会把 authority 提前截断：`u:12/3@h/db` 变成 主机 u、端口 12、库名 `3@h/db`，
+    // 能解析成功却连到错误的主机。authority 里没有 `@`、后面的库名或查询串第一个键名里却有 `@`，基本就是这种情况，直接说明原因。
+    if !authority.contains('@') {
+        let first_key = query.split(['&', '=']).next().unwrap_or("");
+        if path.contains('@') || first_key.contains('@') {
+            return Err(crate::errcode::coded("用户名或密码里的 / ? # @ 需要编码（分别写成 %2F %3F %23 %40）", "err.url_userinfo_encode", &[]));
+        }
+    }
     let hostport = match authority.rfind('@') {
         Some(i) => {
             let (u, p) = match authority[..i].split_once(':') {
@@ -107,6 +115,33 @@ fn parse_params(q: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    // 为什么单独测：密码里的 `/` `?` 没编码时，URL 会被切歪；端口恰好是数字就会悄悄连到错误的主机
+    #[test]
+    fn unencoded_slash_or_question_mark_in_password_is_explained() {
+        let key = |r: Result<ConnUrl, String>| {
+            let e = r.unwrap_err();
+            let keys = std::cell::RefCell::new(Vec::new());
+            crate::errcode::replace(&e, |_, k, _| {
+                keys.borrow_mut().push(k.to_string());
+                String::new()
+            });
+            keys.into_inner()
+        };
+        // 端口位置是数字：以前能解析成功（主机 u、端口 12），现在报错说明原因
+        assert_eq!(key(parse("postgres://u:12/3@h/db")), vec!["err.url_userinfo_encode"]);
+        assert_eq!(key(parse("mysql://u:p/ss@h:3306/db")), vec!["err.url_userinfo_encode"]);
+        assert_eq!(key(parse("postgres://u:p?x@h/db")), vec!["err.url_userinfo_encode"]);
+        // 编码后正常
+        let u = parse("postgres://u:12%2F3@h/db").unwrap();
+        assert_eq!(u.password.as_deref(), Some("12/3"));
+        assert_eq!(u.host.as_deref(), Some("h"));
+        // 查询参数值里带 @ 不受影响
+        let u = parse("postgres://u:p@h/db?application_name=me@box").unwrap();
+        assert_eq!(u.host.as_deref(), Some("h"));
+        // 没有用户信息、查询值带 @ 也不受影响
+        assert!(parse("postgres://h/db?application_name=me@box").is_ok());
+    }
+
     use super::*;
 
     #[test]
