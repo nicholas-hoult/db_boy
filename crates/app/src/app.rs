@@ -2404,10 +2404,11 @@ impl Shell {
             cx.notify();
             return;
         }
-        let text = match std::fs::read_to_string(&path) {
+        // 带 BOM 的 UTF-8 / UTF-16（Excel「Unicode 文本」）也能打开；GBK 等给出看得懂的提示
+        let text = match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| sqlkit::textenc::decode(&b)) {
             Ok(t) => t,
             Err(e) => {
-                self.toast = Some(format!("{}: {e}", path.display()));
+                self.toast = Some(format!("{}: {}", path.display(), self.loc(&e)));
                 self.toast_ok = false;
                 return;
             }
