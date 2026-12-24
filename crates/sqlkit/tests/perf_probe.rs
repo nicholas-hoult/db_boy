@@ -112,6 +112,7 @@ fn probe_schema() {
                 columns: (0..30).map(|c| ColumnDef { name: format!("col_{c}"), type_name: "int".into(), nullable: true, default: None, pk: c == 0 }).collect(),
                 indexes: vec![],
                 foreign_keys: vec![ForeignKey { columns: vec!["col_1".into()], ref_table: format!("table_{}", (i * 7 + 1) % n + shift), ref_columns: vec!["col_0".into()] }],
+                native_ddl: None,
             })
             .collect()
     };
