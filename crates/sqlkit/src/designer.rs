@@ -50,11 +50,11 @@ fn validate(edited: &[EditedColumn]) -> Result<(), &'static str> {
 /// 生成把 `original` 改成 `edited` 的语句序列。顺序：改名 → 改定义 → 新增 → 删除（删除放最后，中途失败不会先丢数据）。
 /// 错误值是 i18n 键。
 pub fn plan(d: Dialect, table: &str, original: &[ColumnDef], edited: &[EditedColumn]) -> Result<Vec<String>, &'static str> {
-    plan_columns(d, table, original, edited, &[])
+    plan_columns(d, table, original, edited, &[], None)
 }
 
 /// `plan` 的内部版本：多带原表的外键，SQLite 重建表时用来把外键带到新表上。
-fn plan_columns(d: Dialect, table: &str, original: &[ColumnDef], edited: &[EditedColumn], fks: &[ForeignKey]) -> Result<Vec<String>, &'static str> {
+fn plan_columns(d: Dialect, table: &str, original: &[ColumnDef], edited: &[EditedColumn], fks: &[ForeignKey], ddl: Option<&str>) -> Result<Vec<String>, &'static str> {
     validate(edited)?;
     let q = |s: &str| d.quote_ident(s);
     let find_orig = |name: &str| original.iter().find(|c| c.name == name);
@@ -74,6 +74,9 @@ fn plan_columns(d: Dialect, table: &str, original: &[ColumnDef], edited: &[Edite
     let any_alter = edited.iter().any(|e| e.orig.as_deref().and_then(find_orig).is_some_and(|o| !same_def(o, &e.def)));
 
     if d == Dialect::Sqlite && (any_alter || pk_changed) {
+        if ddl.is_some_and(|s| !rebuild_losses(s).is_empty()) {
+            return Err("designer.err_sqlite_rebuild_loss");
+        }
         return rebuild_sqlite(table, original, edited, fks);
     }
 
@@ -121,8 +124,9 @@ fn plan_columns(d: Dialect, table: &str, original: &[ColumnDef], edited: &[Edite
 
 /// 列和索引一起规划。索引语句的顺序：先删（含「改了定义」的旧索引）→ 列语句 → 再建，
 /// 这样删列之前旧索引已不在，新索引建在新增 / 改名后的列上。错误值是 i18n 键。
-pub fn plan_all(d: Dialect, table: &str, original: &[ColumnDef], edited: &[EditedColumn], original_idx: &[IndexDef], edited_idx: &[EditedIndex], original_fks: &[ForeignKey]) -> Result<Vec<String>, &'static str> {
-    let mut out_cols = plan_columns(d, table, original, edited, original_fks)?;
+#[allow(clippy::too_many_arguments)]
+pub fn plan_all(d: Dialect, table: &str, original: &[ColumnDef], edited: &[EditedColumn], original_idx: &[IndexDef], edited_idx: &[EditedIndex], original_fks: &[ForeignKey], original_ddl: Option<&str>) -> Result<Vec<String>, &'static str> {
+    let mut out_cols = plan_columns(d, table, original, edited, original_fks, original_ddl)?;
 
     // 索引里写的列名：已经是新列名就用它；写的是被改名的旧列名，按改名后的新名字算；都不是就是不存在的列
     let new_names: Vec<&str> = edited.iter().map(|e| e.def.name.as_str()).collect();
@@ -191,6 +195,67 @@ pub fn plan_all(d: Dialect, table: &str, original: &[ColumnDef], edited: &[Edite
     Ok(out)
 }
 
+/// SQLite 重建表会丢掉的、设计器没建模的内容。扫原库建表语句（连同触发器）里的关键字，
+/// 跳过字符串、带引号的标识符和注释；返回命中的关键字（大写、去重、按出现顺序）。
+pub fn rebuild_losses(ddl: &str) -> Vec<&'static str> {
+    const WATCHED: [&str; 12] = ["CHECK", "AUTOINCREMENT", "UNIQUE", "GENERATED", "AS", "COLLATE", "WITHOUT", "STRICT", "DELETE", "UPDATE", "CONFLICT", "TRIGGER"];
+    let chars: Vec<char> = ddl.chars().collect();
+    let mut found: Vec<&'static str> = vec![];
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            // 字符串和带引号的标识符：跳到配对的收尾引号（连写两个引号是转义）
+            '\'' | '"' | '`' => {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == c {
+                        if chars.get(i + 1) == Some(&c) {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            '[' => {
+                while i < chars.len() && chars[i] != ']' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            '-' if chars.get(i + 1) == Some(&'-') => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '/' if chars.get(i + 1) == Some(&'*') => {
+                i += 2;
+                while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                    i += 1;
+                }
+                i += 2;
+            }
+            c if c.is_ascii_alphanumeric() || c == '_' => {
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect::<String>().to_ascii_uppercase();
+                if let Some(k) = WATCHED.iter().find(|k| **k == word) {
+                    if !found.contains(k) {
+                        found.push(k);
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    found
+}
+
 /// SQLite 重建表：建新表 → 拷数据 → 删旧表 → 改名。只拷「原来就有」的列，新增列走默认值。
 fn rebuild_sqlite(table: &str, original: &[ColumnDef], edited: &[EditedColumn], fks: &[ForeignKey]) -> Result<Vec<String>, &'static str> {
     let d = Dialect::Sqlite;
@@ -209,7 +274,7 @@ fn rebuild_sqlite(table: &str, original: &[ColumnDef], edited: &[EditedColumn], 
             columns.map(|columns| ForeignKey { columns, ref_table: f.ref_table.clone(), ref_columns: f.ref_columns.clone() })
         })
         .collect();
-    let create = to_sql(d, &Change::AddTable(crate::diff::TableDef { name: tmp.clone(), columns: defs, indexes: vec![], foreign_keys }));
+    let create = to_sql(d, &Change::AddTable(crate::diff::TableDef { name: tmp.clone(), columns: defs, indexes: vec![], foreign_keys, native_ddl: None }));
     let pairs: Vec<(&str, &str)> = edited.iter().filter_map(|e| e.orig.as_deref().filter(|o| original.iter().any(|c| c.name == *o)).map(|o| (o, e.def.name.as_str()))).collect();
     let mut out = vec![create];
     if !pairs.is_empty() {
@@ -250,11 +315,97 @@ mod tests {
     fn new_ix(i: IndexDef) -> EditedIndex {
         EditedIndex { orig: None, def: i }
     }
+    #[test]
+    fn rebuild_losses_finds_constraints_the_designer_cannot_keep() {
+        let has = |ddl: &str, k: &str| rebuild_losses(ddl).contains(&k);
+        assert!(has("CREATE TABLE t (a INTEGER, b INT CHECK (b > 0))", "CHECK"));
+        assert!(has("create table t (id integer primary key autoincrement)", "AUTOINCREMENT"));
+        assert!(has("CREATE TABLE t (a TEXT UNIQUE)", "UNIQUE"));
+        assert!(has("CREATE TABLE t (a TEXT, UNIQUE (a))", "UNIQUE"));
+        assert!(has("CREATE TABLE t (a INT, b INT GENERATED ALWAYS AS (a * 2))", "GENERATED"));
+        assert!(has("CREATE TABLE t (a INT, b INT AS (a * 2) STORED)", "AS"));
+        assert!(has("CREATE TABLE t (a TEXT COLLATE NOCASE)", "COLLATE"));
+        assert!(has("CREATE TABLE t (a INT) WITHOUT ROWID", "WITHOUT"));
+        assert!(has("CREATE TABLE t (a INT) STRICT", "STRICT"));
+        assert!(has("CREATE TABLE t (p INT REFERENCES p(id) ON DELETE CASCADE)", "DELETE"));
+        assert!(has("CREATE TABLE t (p INT REFERENCES p(id) ON UPDATE SET NULL)", "UPDATE"));
+        assert!(has("CREATE TABLE t (a INT);\nCREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END", "TRIGGER"));
+        assert!(has("CREATE TABLE t (a INT PRIMARY KEY ON CONFLICT REPLACE)", "CONFLICT"));
+    }
+
+    #[test]
+    fn rebuild_losses_ignores_plain_tables_quotes_comments_and_longer_words() {
+        assert!(rebuild_losses("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT 'x', p INT REFERENCES parent(id))").is_empty());
+        // 字符串、带引号的列名、注释里出现关键字不算
+        assert!(rebuild_losses("CREATE TABLE t (a TEXT DEFAULT 'check unique', \"unique\" INT, `check` INT, [delete] INT)").is_empty());
+        assert!(rebuild_losses("CREATE TABLE t (\n  a INT -- unique check\n, /* autoincrement */ b INT)").is_empty());
+        // 只是名字里带关键字
+        assert!(rebuild_losses("CREATE TABLE t (update_time INT, unique_id INT, checked INT, as_of INT)").is_empty());
+        assert!(rebuild_losses("").is_empty());
+    }
+
+    #[test]
+    fn rebuild_losses_reports_each_keyword_once_in_order() {
+        assert_eq!(rebuild_losses("CREATE TABLE t (a INT UNIQUE, b INT CHECK (b>0), c INT UNIQUE)"), vec!["UNIQUE", "CHECK"]);
+    }
+
+    fn ddl_plan(ddl: Option<&str>, e: &[EditedColumn]) -> Result<Vec<String>, &'static str> {
+        plan_all(Dialect::Sqlite, "t", &base(), e, &[], &[], &[], ddl)
+    }
+
+    #[test]
+    fn sqlite_type_change_is_refused_when_the_rebuild_would_lose_constraints() {
+        let o = base();
+        let mut e: Vec<EditedColumn> = o.iter().map(keep).collect();
+        e[1].def.type_name = "varchar(50)".into();
+        let ddl = "CREATE TABLE t (id integer primary key autoincrement, name text, note text CHECK (length(note) < 9))";
+        assert_eq!(ddl_plan(Some(ddl), &e), Err("designer.err_sqlite_rebuild_loss"));
+        // 主键变化同样要重建
+        let mut p: Vec<EditedColumn> = o.iter().map(keep).collect();
+        p[1].def.pk = true;
+        assert_eq!(ddl_plan(Some(ddl), &p), Err("designer.err_sqlite_rebuild_loss"));
+    }
+
+    #[test]
+    fn sqlite_type_change_still_rebuilds_when_nothing_would_be_lost_or_ddl_unknown() {
+        let o = base();
+        let mut e: Vec<EditedColumn> = o.iter().map(keep).collect();
+        e[1].def.type_name = "varchar(50)".into();
+        let plain = "CREATE TABLE t (id integer primary key, name text, note text)";
+        assert!(ddl_plan(Some(plain), &e).unwrap().iter().any(|s| s.starts_with("DROP TABLE")));
+        assert!(ddl_plan(None, &e).unwrap().iter().any(|s| s.starts_with("DROP TABLE")));
+    }
+
+    #[test]
+    fn constraints_do_not_block_edits_that_need_no_rebuild() {
+        let o = base();
+        let ddl = Some("CREATE TABLE t (id integer primary key autoincrement, name text unique, note text)");
+        // 只改名、只加列、只删列都走 ALTER，不重建，不该被拒
+        let mut renamed: Vec<EditedColumn> = o.iter().map(keep).collect();
+        renamed[2].def.name = "memo".into();
+        assert_eq!(ddl_plan(ddl, &renamed).unwrap(), vec!["ALTER TABLE \"t\" RENAME COLUMN \"note\" TO \"memo\";".to_string()]);
+        let mut added: Vec<EditedColumn> = o.iter().map(keep).collect();
+        added.push(EditedColumn { orig: None, def: col("extra", "text") });
+        assert!(ddl_plan(ddl, &added).is_ok());
+        let dropped: Vec<EditedColumn> = o.iter().take(2).map(keep).collect();
+        assert!(ddl_plan(ddl, &dropped).is_ok());
+    }
+
+    #[test]
+    fn constraints_do_not_block_other_dialects() {
+        let o = base();
+        let mut e: Vec<EditedColumn> = o.iter().map(keep).collect();
+        e[1].def.type_name = "varchar(50)".into();
+        let ddl = Some("CREATE TABLE t (a int check (a > 0))");
+        assert!(plan_all(Dialect::Postgres, "t", &o, &e, &[], &[], &[], ddl).is_ok());
+        assert!(plan_all(Dialect::Mysql, "t", &o, &e, &[], &[], &[], ddl).is_ok());
+    }
+
     fn all(d: Dialect, o: &[ColumnDef], e: &[EditedColumn], oi: &[IndexDef], ei: &[EditedIndex]) -> Result<Vec<String>, &'static str> {
-        plan_all(d, "t", o, e, oi, ei, &[])
+        plan_all(d, "t", o, e, oi, ei, &[], None)
     }
     fn all_fk(d: Dialect, o: &[ColumnDef], e: &[EditedColumn], fks: &[ForeignKey]) -> Result<Vec<String>, &'static str> {
-        plan_all(d, "t", o, e, &[], &[], fks)
+        plan_all(d, "t", o, e, &[], &[], fks, None)
     }
     fn fk(cols: &[&str], t: &str, rcols: &[&str]) -> ForeignKey {
         ForeignKey { columns: cols.iter().map(|c| c.to_string()).collect(), ref_table: t.into(), ref_columns: rcols.iter().map(|c| c.to_string()).collect() }

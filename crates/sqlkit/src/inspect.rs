@@ -145,6 +145,7 @@ mod tests {
             columns: vec![ColumnDef { name: "id".into(), type_name: "integer".into(), nullable: false, default: None, pk: true }, ColumnDef { name: "note".into(), type_name: "text".into(), nullable: true, default: Some("'a|b'".into()), pk: false }],
             indexes: vec![IndexDef { name: "ix".into(), columns: vec!["note".into()], unique: true }],
             foreign_keys: vec![ForeignKey { columns: vec!["id".into()], ref_table: "users".into(), ref_columns: vec!["id".into()] }],
+            native_ddl: None,
         };
         let md = dictionary_markdown("demo.db", &[t]);
         assert!(md.starts_with("# demo.db\n\n共 1 张表。"));

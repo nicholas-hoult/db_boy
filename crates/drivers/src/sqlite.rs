@@ -128,8 +128,17 @@ impl Driver for SqliteDriver {
             rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
         };
         let (mut cols, mut idxs, mut fks) = (vec![], vec![], vec![]);
+        let mut ddls: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         for t in &tables {
             let tq = sq(t);
+            // 建表语句连同这张表的触发器：设计器判断「重建表会丢什么」要用
+            let ddl: Option<String> = self
+                .conn
+                .query_row(&format!("select group_concat(sql, ';\n') from \"{}\".sqlite_master where tbl_name = '{tq}' and type in ('table', 'trigger')", schema.replace('"', "\"\"")), [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            if let Some(ddl) = ddl {
+                ddls.insert(t.clone(), ddl);
+            }
             let mut st = self.conn.prepare(&format!("select name, type, \"notnull\", dflt_value, pk from pragma_table_info('{tq}', '{db}') order by cid")).map_err(|e| e.to_string())?;
             let rows = st
                 .query_map([], |r| Ok(RawCol { table: t.clone(), name: r.get(0)?, type_name: r.get::<_, String>(1)?, nullable: r.get::<_, i64>(2)? == 0, default: r.get(3)?, pk: r.get::<_, i64>(4)? > 0 }))
@@ -158,7 +167,11 @@ impl Driver for SqliteDriver {
                 fks.push(r.map_err(|e| e.to_string())?);
             }
         }
-        Ok(assemble(&tables, cols, idxs, fks))
+        let mut defs = assemble(&tables, cols, idxs, fks);
+        for def in &mut defs {
+            def.native_ddl = ddls.remove(&def.name);
+        }
+        Ok(defs)
     }
 
     fn cancel_handle(&self) -> CancelHandle {
@@ -249,7 +262,7 @@ mod tests {
             EditedIndex { orig: Some("i_name".into()), def: def.indexes.iter().find(|i| i.name == "i_name").unwrap().clone() },
             EditedIndex { orig: None, def: sqlkit::diff::IndexDef { name: "u_name_qty".into(), columns: vec!["name".into(), "qty".into()], unique: true } },
         ];
-        exec_all(&mut d, &plan_all(sqlkit::Dialect::Sqlite, "t", &def.columns, &cols, &def.indexes, &idx, &def.foreign_keys).unwrap());
+        exec_all(&mut d, &plan_all(sqlkit::Dialect::Sqlite, "t", &def.columns, &cols, &def.indexes, &idx, &def.foreign_keys, def.native_ddl.as_deref()).unwrap());
         let (_, rows, _) = run(&mut d, "select name from sqlite_master where type = 'index' and tbl_name = 't' and name not like 'sqlite_%' order by name");
         let names: Vec<String> = rows.iter().map(|r| match &r[0] { Value::Text(s) => s.to_string(), v => format!("{v:?}") }).collect();
         assert_eq!(names, ["i_name", "u_name_qty"], "i_qty 被删、i_name 重建后仍在、新索引已建");
@@ -271,13 +284,41 @@ mod tests {
         assert_eq!(def.foreign_keys.len(), 1, "前提：原表有一条外键");
         let mut cols: Vec<EditedColumn> = def.columns.iter().map(|c| EditedColumn { orig: Some(c.name.clone()), def: c.clone() }).collect();
         cols[2].def.type_name = "varchar(20)".into(); // 改类型 → 重建表
-        exec_all(&mut d, &plan_all(sqlkit::Dialect::Sqlite, "t", &def.columns, &cols, &def.indexes, &[], &def.foreign_keys).unwrap());
+        exec_all(&mut d, &plan_all(sqlkit::Dialect::Sqlite, "t", &def.columns, &cols, &def.indexes, &[], &def.foreign_keys, def.native_ddl.as_deref()).unwrap());
         let (_, rows, _) = run(&mut d, "select \"table\", \"from\", \"to\" from pragma_foreign_key_list('t')");
         assert_eq!(rows.len(), 1, "重建表后外键还在");
         assert_eq!(rows[0][0], Value::Text("customers".into()));
         assert_eq!(rows[0][1], Value::Text("customer_id".into()));
         let (_, rows, _) = run(&mut d, "select count(*) from t");
         assert_eq!(rows[0][0], Value::Int(1), "重建表不能丢数据");
+    }
+
+    /// 表设计器在 SQLite 上改类型要重建表；带 CHECK / AUTOINCREMENT / 触发器 / 外键动作的表，重建会悄悄丢掉它们。
+    /// 为什么测：判断依赖驱动从 sqlite_master 读到的原始建表语句，字符串单测测不到「驱动真读到了」。
+    /// 这里在真实库上验证：读到了语句、危险的表被拒绝（且库里原表一字未动）、普通表照常重建。
+    #[test]
+    fn designer_refuses_a_rebuild_that_would_lose_constraints_on_a_real_database() {
+        use sqlkit::designer::{plan_all, EditedColumn};
+        let mut d = SqliteDriver::open(":memory:").unwrap();
+        run(&mut d, "create table parent(id integer primary key)");
+        run(&mut d, "create table risky(id integer primary key autoincrement, qty integer check (qty >= 0), p integer references parent(id) on delete cascade)");
+        run(&mut d, "create table logged(id integer primary key, v text)");
+        run(&mut d, "create trigger logged_ai after insert on logged begin select 1; end");
+        run(&mut d, "create table plain(id integer primary key, v text)");
+        let defs = d.table_defs("main").unwrap();
+        let get = |n: &str| defs.iter().find(|t| t.name == n).unwrap().clone();
+        let retype = |def: &sqlkit::diff::TableDef, col: usize| -> Result<Vec<String>, &'static str> {
+            let mut cols: Vec<EditedColumn> = def.columns.iter().map(|c| EditedColumn { orig: Some(c.name.clone()), def: c.clone() }).collect();
+            cols[col].def.type_name = "varchar(20)".into();
+            plan_all(sqlkit::Dialect::Sqlite, &def.name, &def.columns, &cols, &def.indexes, &[], &def.foreign_keys, def.native_ddl.as_deref())
+        };
+        assert!(get("risky").native_ddl.unwrap().to_lowercase().contains("autoincrement"), "驱动读到了原始建表语句");
+        assert_eq!(retype(&get("risky"), 1), Err("designer.err_sqlite_rebuild_loss"), "CHECK / AUTOINCREMENT / ON DELETE");
+        assert_eq!(retype(&get("logged"), 1), Err("designer.err_sqlite_rebuild_loss"), "触发器会随旧表一起没");
+        let stmts = retype(&get("plain"), 1).expect("普通表照常重建");
+        exec_all(&mut d, &stmts);
+        let (_, rows, _) = run(&mut d, "select type from pragma_table_info('plain') where name = 'v'");
+        assert_eq!(rows[0][0], Value::Text("varchar(20)".into()));
     }
 
     /// 数据概要：统计 SQL 真能在数据库里跑，并且数字对。

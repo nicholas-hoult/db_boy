@@ -88,7 +88,7 @@ mod tests {
     use crate::diff::{ColumnDef, ForeignKey};
 
     fn t(name: &str, ncols: usize) -> TableDef {
-        TableDef { name: name.into(), columns: (0..ncols).map(|i| ColumnDef { name: format!("c{i}"), type_name: "int".into(), nullable: true, default: None, pk: i == 0 }).collect(), indexes: vec![], foreign_keys: vec![] }
+        TableDef { name: name.into(), columns: (0..ncols).map(|i| ColumnDef { name: format!("c{i}"), type_name: "int".into(), nullable: true, default: None, pk: i == 0 }).collect(), indexes: vec![], foreign_keys: vec![], native_ddl: None }
     }
 
     fn overlaps(a: &Node, b: &Node) -> bool {

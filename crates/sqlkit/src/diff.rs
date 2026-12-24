@@ -35,6 +35,8 @@ pub struct TableDef {
     pub indexes: Vec<IndexDef>,
     /// 外键（用于 DDL 与 ER 图；Schema diff 暂不比较外键）
     pub foreign_keys: Vec<ForeignKey>,
+    /// 原库里的建表语句（连同这张表的触发器），只有 SQLite 驱动会填；设计器用它判断重建表会丢什么
+    pub native_ddl: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,7 +220,7 @@ mod tests {
         ColumnDef { name: n.into(), type_name: t.into(), nullable: true, default: None, pk: false }
     }
     fn table(n: &str, cols: Vec<ColumnDef>) -> TableDef {
-        TableDef { name: n.into(), columns: cols, indexes: vec![], foreign_keys: vec![] }
+        TableDef { name: n.into(), columns: cols, indexes: vec![], foreign_keys: vec![], native_ddl: None }
     }
 
     #[test]

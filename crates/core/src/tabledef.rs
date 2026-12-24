@@ -69,7 +69,7 @@ pub fn assemble(tables: &[String], cols: Vec<RawCol>, idxs: Vec<RawIdx>, fks: Ve
                     None => foreign_keys.push((r.constraint.clone(), ForeignKey { columns: vec![r.column.clone()], ref_table: r.ref_table.clone(), ref_columns: vec![r.ref_column.clone()] })),
                 }
             }
-            TableDef { name: t.clone(), columns, indexes, foreign_keys: foreign_keys.into_iter().map(|(_, f)| f).collect() }
+            TableDef { name: t.clone(), columns, indexes, foreign_keys: foreign_keys.into_iter().map(|(_, f)| f).collect(), native_ddl: None }
         })
         .collect()
 }
