@@ -101,6 +101,15 @@ fn tokenize(sql: &str) -> Vec<Tok> {
             while i < ch.len() && (ch[i].is_alphanumeric() || ch[i] == '_' || ch[i] == '$' || (matches!(ch[i], '@' | '#') && multi_op(&ch, i).is_none())) {
                 i += 1;
             }
+            // 科学计数法 `1e-5` / `2.5E+3`（`.` 后面那段是 `5E`）：指数的正负号属于数字，拆开会被插空格变成 `1e - 5`
+            let w = &ch[start..i];
+            let mantissa_e = w.len() >= 2 && matches!(w[w.len() - 1], 'e' | 'E') && w[..w.len() - 1].iter().all(|c| c.is_ascii_digit());
+            if mantissa_e && matches!(ch.get(i), Some(&('+' | '-'))) && ch.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                i += 1;
+                while i < ch.len() && ch[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
             T::Word(ch[start..i].iter().collect())
         } else {
             i += 1;
@@ -347,6 +356,15 @@ mod tests {
         assert_eq!(format("select data->>'name' from t where tags @> '{a}'"), "SELECT data ->> 'name'\nFROM t\nWHERE tags @> '{a}';\n");
         assert_eq!(format("select a<<2, b<=>c"), "SELECT a << 2,\n  b <=> c;\n");
         assert_eq!(format("select j#>>'{a,b}'"), "SELECT j #>> '{a,b}';\n");
+    }
+
+    /// 为什么测：`1e-5` 原来被切成 `1e`、`-`、`5` 三段，格式化后变成 `1e - 5`，
+    /// 执行时 PG 报「trailing junk after numeric literal」，其它库把 `1e` 当列名或算出别的值。
+    #[test]
+    fn scientific_notation_keeps_its_exponent_sign() {
+        assert_eq!(format("select 1e-5, 2.5E+3 from t"), "SELECT 1e-5,\n  2.5E+3\nFROM t;\n");
+        // 普通减法不受影响
+        assert_eq!(format("select a-5"), "SELECT a - 5;\n");
     }
 
     #[test]
