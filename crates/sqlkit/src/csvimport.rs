@@ -252,7 +252,9 @@ pub fn infer_types(t: &CsvTable) -> Vec<Inferred> {
 fn lit(d: Dialect, v: &str, ty: Inferred) -> String {
     use crate::dml::{Lit, literal};
     let t = v.trim();
-    if v.is_empty() {
+    // 类型推断把只有空白的单元格当缺失值跳过，这里也要按 NULL 写：否则数字 / 布尔列会收到 `'  '` 而整批插入失败。
+    // 文本列的空白是真实内容，原样保留
+    if v.is_empty() || (t.is_empty() && ty != Inferred::Text) {
         return "NULL".into();
     }
     match ty {
@@ -395,6 +397,19 @@ mod tests {
         let rows = vec![vec!["12abc".to_string()]];
         let m = vec![("n".to_string(), 0, Inferred::Int)];
         assert_eq!(build_inserts(Dialect::Sqlite, "t", &m, &rows, 10), vec!["INSERT INTO \"t\" (\"n\") VALUES ('12abc');"]);
+    }
+
+    /// 为什么测：推断类型时只有空白的单元格被当缺失值忽略，整列推成 INTEGER；生成 INSERT 时却写成 `'  '`，
+    /// 用户导入时整批报「invalid input syntax for type bigint」，一行都进不去。
+    #[test]
+    fn whitespace_only_cells_in_typed_columns_become_null() {
+        let t = parse_csv("n\n1\n  \n", ',').unwrap();
+        assert_eq!(infer_types(&t), [Inferred::Int]);
+        let m = vec![("n".to_string(), 0, Inferred::Int)];
+        assert_eq!(build_inserts(Dialect::Postgres, "t", &m, &t.rows, 10), vec!["INSERT INTO \"t\" (\"n\") VALUES (1), (NULL);"]);
+        // 文本列里的空白是内容，不变成 NULL
+        let m = vec![("s".to_string(), 0, Inferred::Text)];
+        assert_eq!(build_inserts(Dialect::Postgres, "t", &m, &[vec!["  ".to_string()]], 10), vec!["INSERT INTO \"t\" (\"s\") VALUES ('  ');"]);
     }
 
     fn v(a: &[&str]) -> Vec<String> {
