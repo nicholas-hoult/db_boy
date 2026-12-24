@@ -3270,7 +3270,9 @@ impl Shell {
     fn format_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.tabs.get(self.active) else { return };
         let text = t.editor.read(cx).value().to_string();
-        let out = sqlkit::format::format(&text);
+        // 按当前标签连接的方言格式化（MySQL / ClickHouse 的反斜杠转义和 `#` 注释）；没有连接按 Postgres
+        let dialect = t.conn.as_ref().and_then(|c| self.connections.iter().find(|x| x.id == *c)).map(|c| c.engine.dialect()).unwrap_or(sqlkit::Dialect::Postgres);
+        let out = sqlkit::format::format_for(dialect, &text);
         if out.is_empty() || out.trim_end() == text.trim_end() {
             return;
         }

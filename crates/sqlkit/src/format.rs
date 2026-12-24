@@ -3,6 +3,8 @@
 //! 为什么单独测：格式化会改写用户的 SQL。字符串/注释内的内容被改动、括号内被拆行、
 //! 函数调用多出空格（`count (*)`）、或者二次格式化结果不同（不幂等），用户都会直接看到。
 
+use crate::dialect::Dialect;
+
 #[derive(Clone, Debug, PartialEq)]
 enum T {
     Word(String),
@@ -36,7 +38,7 @@ fn multi_op(ch: &[char], i: usize) -> Option<&'static str> {
     MULTI_OPS.iter().copied().find(|op| s.starts_with(*op))
 }
 
-fn tokenize(sql: &str) -> Vec<Tok> {
+fn tokenize(d: Dialect, sql: &str) -> Vec<Tok> {
     let ch: Vec<char> = sql.chars().collect();
     let mut out = vec![];
     let mut i = 0;
@@ -50,8 +52,9 @@ fn tokenize(sql: &str) -> Vec<Tok> {
         }
         let start = i;
         let t = if c == '\'' || c == '"' || c == '`' {
-            // PG 的 E'…' 里反斜杠是转义：`E'it\'s'` 是一个完整的字符串
-            let escapes = c == '\'' && start > 0 && matches!(ch[start - 1], 'e' | 'E') && (start < 2 || !(ch[start - 2].is_alphanumeric() || matches!(ch[start - 2], '_' | '$' | '@' | '#')));
+            // 反斜杠是转义：MySQL / ClickHouse 的 '…' 和 "…"（反引号标识符里不转义）；PG 只有 E'…'：`E'it\'s'` 是一个完整的字符串
+            let pg_e_string = c == '\'' && start > 0 && matches!(ch[start - 1], 'e' | 'E') && (start < 2 || !(ch[start - 2].is_alphanumeric() || matches!(ch[start - 2], '_' | '$' | '@' | '#')));
+            let escapes = (d.backslash_escapes() && c != '`') || pg_e_string;
             i += 1;
             while i < ch.len() {
                 if escapes && ch[i] == '\\' {
@@ -71,6 +74,12 @@ fn tokenize(sql: &str) -> Vec<Tok> {
             let s: String = ch[start..i].iter().collect();
             if c == '\'' { T::Str(s) } else { T::Ident(s) }
         } else if c == '-' && ch.get(i + 1) == Some(&'-') {
+            while i < ch.len() && ch[i] != '\n' {
+                i += 1;
+            }
+            T::LineComment(ch[start..i].iter().collect::<String>().trim_end().to_string())
+        } else if c == '#' && d.hash_comment() {
+            // MySQL / ClickHouse：`#` 到行尾是注释（PG 里 `#` 是运算符，不走这里）
             while i < ch.len() && ch[i] != '\n' {
                 i += 1;
             }
@@ -104,7 +113,7 @@ fn tokenize(sql: &str) -> Vec<Tok> {
             T::Sym(op.to_string())
         } else if c.is_alphanumeric() || c == '_' || c == '$' || c == '@' || c == '#' {
             // 词中间的 `@` / `#` 若是运算符开头（`j#>>'{a}'`、`tags@>'{x}'`），词到此为止
-            while i < ch.len() && (ch[i].is_alphanumeric() || ch[i] == '_' || ch[i] == '$' || (matches!(ch[i], '@' | '#') && multi_op(&ch, i).is_none())) {
+            while i < ch.len() && (ch[i].is_alphanumeric() || ch[i] == '_' || ch[i] == '$' || (matches!(ch[i], '@' | '#') && multi_op(&ch, i).is_none() && !(ch[i] == '#' && d.hash_comment()))) {
                 i += 1;
             }
             // 科学计数法 `1e-5` / `2.5E+3`（`.` 后面那段是 `5E`）：指数的正负号属于数字，拆开会被插空格变成 `1e - 5`
@@ -139,8 +148,8 @@ fn word_up(t: &Tok) -> Option<String> {
     if let T::Word(w) = &t.t { Some(upper(w)) } else { None }
 }
 
-fn format_one(sql: &str) -> String {
-    let toks = tokenize(sql);
+fn format_one(d: Dialect, sql: &str) -> String {
+    let toks = tokenize(d, sql);
     if toks.is_empty() {
         return String::new();
     }
@@ -262,17 +271,23 @@ fn continue_after(prev_word_up: &mut String, _tok: &Tok) {
     prev_word_up.clear();
 }
 
-/// 格式化（可含多条语句，语句之间空一行，每条以分号结尾）。
+/// 格式化（可含多条语句，语句之间空一行，每条以分号结尾）。按 PG 词法，等价于 `format_for(Dialect::Postgres, sql)`。
 pub fn format(sql: &str) -> String {
-    let stmts = crate::split::split(sql);
+    format_for(Dialect::Postgres, sql)
+}
+
+/// 按方言格式化。MySQL / ClickHouse：`'…'` / `"…"` 里反斜杠是转义、`#` 到行尾是注释，
+/// 不认的话字符串 / 注释里的关键字会被大写、断行，注释后面的文字还会变成代码。
+pub fn format_for(d: Dialect, sql: &str) -> String {
+    let stmts = crate::split::split_for(d, sql);
     let mut parts = vec![];
     for s in stmts {
-        let f = format_one(&s.text);
+        let f = format_one(d, &s.text);
         if f.is_empty() {
             continue;
         }
         // 末尾是行注释时不能再接分号（会被注释吞掉）
-        if f.lines().last().is_some_and(|l| l.contains("--")) && matches!(tokenize(&s.text).last().map(|t| &t.t), Some(T::LineComment(_))) {
+        if f.lines().last().is_some_and(|l| l.contains("--") || (d.hash_comment() && l.contains('#'))) && matches!(tokenize(d, &s.text).last().map(|t| &t.t), Some(T::LineComment(_))) {
             parts.push(format!("{f}\n"));
         } else {
             parts.push(format!("{f};\n"));
@@ -283,7 +298,8 @@ pub fn format(sql: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format;
+    use super::{format, format_for};
+    use crate::dialect::Dialect;
 
     #[test]
     fn select_clauses_on_their_own_lines() {
@@ -387,5 +403,53 @@ mod tests {
     #[test]
     fn cast_and_concat_operators() {
         assert_eq!(format("select a::int, b||c from t"), "SELECT a::int,\n  b || c\nFROM t;\n");
+    }
+
+    /// 为什么测：MySQL / ClickHouse 里 `'it\'s from x'` 是一个字符串。格式化器按 PG 规则在 `\'` 处结束字符串，
+    /// 后半截 `s from x` 被当成代码：`from` 被大写并断行，字符串内容被改掉，用户点「格式化」后语句语义变了。
+    #[test]
+    fn mysql_backslash_escape_keeps_string_intact() {
+        let sql = "select 'it\\'s from x'";
+        for d in [Dialect::Mysql, Dialect::ClickHouse] {
+            assert_eq!(format_for(d, sql), "SELECT 'it\\'s from x';\n", "{d:?}");
+        }
+        // 双引号字符串同样转义；反引号标识符里反斜杠是普通字符
+        assert_eq!(format_for(Dialect::Mysql, "select \"a\\\"b from\" from t"), "SELECT \"a\\\"b from\"\nFROM t;\n");
+        assert_eq!(format_for(Dialect::Mysql, "select `a\\` from t"), "SELECT `a\\`\nFROM t;\n");
+        // PG 行为不变：`'it\'` 在第二个引号处结束，后面的 from 是关键字
+        let pg = format_for(Dialect::Postgres, sql);
+        assert!(pg.contains("\nFROM"), "{pg}");
+        assert_eq!(pg, format(sql));
+    }
+
+    /// 为什么测：MySQL / ClickHouse 的 `# …` 是行注释。格式化器不认时，注释里的 `select` 被大写、`from` 被断行，
+    /// 注释被拆成几段，后半段变成代码，执行就报语法错。
+    #[test]
+    fn mysql_hash_comment_is_kept_verbatim() {
+        let sql = "select 1 # select 2 from t\nfrom t";
+        for d in [Dialect::Mysql, Dialect::ClickHouse] {
+            let out = format_for(d, sql);
+            assert!(out.contains("# select 2 from t"), "{d:?}: {out}");
+            assert_eq!(out, "SELECT 1 # select 2 from t\nFROM t;\n", "{d:?}");
+            // 幂等
+            assert_eq!(format_for(d, &out), out, "{d:?}");
+        }
+        // 词紧贴 `#`：`a#c` 里 `#c` 是注释，不并入列名
+        let glued = format_for(Dialect::Mysql, "select a# from x\nfrom t");
+        assert!(glued.contains("# from x"), "{glued}");
+        // 以 `#` 注释收尾时不能再接分号（会被注释吞掉）
+        let tail = format_for(Dialect::Mysql, "select 1 # tail");
+        assert_eq!(tail, "SELECT 1 # tail\n");
+    }
+
+    /// 为什么测：PG 里 `#` 是运算符（`#>>`、`#-`、按位异或），不能当注释；方言参数不能改变 PG 的既有行为。
+    #[test]
+    fn postgres_hash_is_not_a_comment() {
+        let sql = "select 1 # select 2 from t\nfrom t";
+        let out = format_for(Dialect::Postgres, sql);
+        assert_eq!(out, format(sql));
+        assert!(!out.contains("# select 2 from t"), "{out}");
+        assert!(out.contains("SELECT 2"), "{out}");
+        assert_eq!(format_for(Dialect::Postgres, "select j#>>'{a,b}'"), "SELECT j #>> '{a,b}';\n");
     }
 }
