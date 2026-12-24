@@ -1052,10 +1052,14 @@ impl Shell {
                 let line = text[..cursor].matches('\n').count();
                 text.lines().nth(line).map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| vec![l.to_string()]).unwrap_or_default()
             }
-        } else if all {
-            sqlkit::split::split(&text).into_iter().map(|s| s.text).collect()
         } else {
-            sqlkit::split::at_cursor(&text, cursor).map(|s| vec![s.text]).unwrap_or_default()
+            // MySQL 的反斜杠转义和 `#` 注释要按方言切，否则一条语句会被从中间切开
+            let d = engine.map(|e| e.dialect()).unwrap_or(sqlkit::Dialect::Postgres);
+            if all {
+                sqlkit::split::split_for(d, &text).into_iter().map(|s| s.text).collect()
+            } else {
+                sqlkit::split::at_cursor_for(d, &text, cursor).map(|s| vec![s.text]).unwrap_or_default()
+            }
         };
         if stmts.is_empty() {
             return;
@@ -3432,7 +3436,8 @@ impl Shell {
             PItem::SaveSnippet => {
                 let Some(t) = self.tabs.get(self.active) else { return };
                 let text = t.editor.read(cx).value().to_string();
-                let stmt = sqlkit::split::split(&text).into_iter().next().map(|s| s.text).unwrap_or_default();
+                let d = self.tab_conn(self.active).and_then(|c| self.connections.iter().find(|x| x.id == c)).map(|c| c.engine.dialect()).unwrap_or(sqlkit::Dialect::Postgres);
+                let stmt = sqlkit::split::split_for(d, &text).into_iter().next().map(|s| s.text).unwrap_or_default();
                 if !stmt.trim().is_empty() {
                     let name: String = stmt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect();
                     let _ = self.store.save_snippet(&name, &stmt);

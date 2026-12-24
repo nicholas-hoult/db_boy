@@ -44,7 +44,7 @@ impl Output {
 }
 
 fn statements(engine: Engine, sql: &str) -> Vec<String> {
-    if engine == Engine::Redis { core_db::redis_cmd::split_lines(sql) } else { sqlkit::split::split(sql).into_iter().map(|s| s.text).collect() }
+    if engine == Engine::Redis { core_db::redis_cmd::split_lines(sql) } else { sqlkit::split::split_for(engine.dialect(), sql).into_iter().map(|s| s.text).collect() }
 }
 
 fn kind_of(engine: Engine, stmt: &str) -> Kind {
