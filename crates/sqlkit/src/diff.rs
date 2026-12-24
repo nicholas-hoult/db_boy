@@ -82,8 +82,10 @@ pub fn diff(left: &[TableDef], right: &[TableDef]) -> Vec<Change> {
                     match l.indexes.iter().find(|x| x.name == i.name) {
                         None => adds.push(Change::AddIndex { table: r.name.clone(), idx: i.clone() }),
                         Some(old) if old != i => {
-                            drops.push(Change::DropIndex { table: r.name.clone(), name: old.name.clone() });
-                            adds.push(Change::AddIndex { table: r.name.clone(), idx: i.clone() });
+                            // 同名索引变了：必须先删旧的、紧接着建新的。DROP 放进最后的「删」组、CREATE 放进最前的「建」组的话，
+                            // 先执行 CREATE 会报同名索引已存在；继续执行后面的 DROP 又会把仅剩的这个索引删掉
+                            alters.push(Change::DropIndex { table: r.name.clone(), name: old.name.clone() });
+                            alters.push(Change::AddIndex { table: r.name.clone(), idx: i.clone() });
                         }
                         _ => {}
                     }
@@ -262,6 +264,18 @@ mod tests {
         let ch = diff(&[a], &[b]);
         assert!(ch.contains(&Change::DropIndex { table: "t".into(), name: "old_idx".into() }));
         assert!(ch.iter().any(|c| matches!(c, Change::AddIndex { idx, .. } if idx.name == "new_idx")));
+    }
+
+    /// 为什么测：同名索引改了列或唯一性，原来生成「CREATE INDEX i …」在前、「DROP INDEX i」在最后。
+    /// 用户在目标库上同步时第一条就报「索引 i 已存在」；若继续执行，最后的 DROP 把索引整个删掉，迁移后反而没有索引。
+    #[test]
+    fn changed_index_with_the_same_name_is_dropped_right_before_it_is_recreated() {
+        let mut a = table("t", vec![col("a", "int")]);
+        let mut b = a.clone();
+        a.indexes.push(IndexDef { name: "i".into(), columns: vec!["a".into()], unique: false });
+        let new_idx = IndexDef { name: "i".into(), columns: vec!["a".into()], unique: true };
+        b.indexes.push(new_idx.clone());
+        assert_eq!(diff(&[a], &[b]), vec![Change::DropIndex { table: "t".into(), name: "i".into() }, Change::AddIndex { table: "t".into(), idx: new_idx }]);
     }
 
     #[test]
