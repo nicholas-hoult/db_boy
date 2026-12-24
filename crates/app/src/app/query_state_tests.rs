@@ -27,6 +27,7 @@ pub(super) fn fixture_shell(name: &str, group: &str, window: &mut Window, cx: &m
         connections: vec![connection],
         sessions: HashMap::new(),
         expanded: HashSet::new(),
+        prefetch_requested: HashSet::new(),
         collapsed_groups: HashSet::new(),
         children: HashMap::new(),
         tabs: vec![],
