@@ -2707,7 +2707,7 @@ impl Shell {
         let Some(target) = d.b.clone() else { return };
         let Some(cfg) = self.connections.iter().find(|c| c.id == target) else { return };
         if let Some(bad) = d.stmts.iter().find(|s| !cfg.access.allows(classify(&s.sql))) {
-            d.error = Some(format!("{}：{}", tr(self.lang, if cfg.access == AccessMode::ReadOnly { "blocked.readonly" } else { "blocked.mode" }), bad.sql.lines().next().unwrap_or_default()));
+            d.error = Some(trf(self.lang, "blocked.with_sql", &[tr(self.lang, if cfg.access == AccessMode::ReadOnly { "blocked.readonly" } else { "blocked.mode" }), bad.sql.lines().next().unwrap_or_default()]));
             d.confirm = false;
             cx.notify();
             return;

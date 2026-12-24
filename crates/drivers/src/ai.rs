@@ -14,7 +14,7 @@ pub fn chat(endpoint: &str, api_key: &str, body: &serde_json::Value) -> Result<S
     let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
     // 非 2xx 也把响应体交给上层解析（里面通常有 error.message）；解析不了再报状态码
     if !status.is_success() && !text.contains("\"error\"") {
-        return Err(format!("HTTP {}：{}", status.as_u16(), text.chars().take(200).collect::<String>()));
+        return Err(format!("HTTP {}: {}", status.as_u16(), text.chars().take(200).collect::<String>()));
     }
     Ok(text)
 }
