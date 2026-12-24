@@ -106,7 +106,13 @@ mod tests {
             (r#"{"NewTab": "cmd-w"}"#, "keymap.err_conflict"),
         ] {
             let e = resolve(json).unwrap_err();
-            assert!(e.contains(key), "{json} → {e:?}");
+            // 按片段取出真正的键名再比，而不是子串匹配（`keymap.err_keyX` 也包含 `keymap.err_key`）
+            let keys = std::cell::RefCell::new(Vec::new());
+            sqlkit::errcode::replace(&e, |_, k, _| {
+                keys.borrow_mut().push(k.to_string());
+                String::new()
+            });
+            assert_eq!(keys.into_inner(), vec![key.to_string()], "{json} → {e:?}");
         }
     }
 
