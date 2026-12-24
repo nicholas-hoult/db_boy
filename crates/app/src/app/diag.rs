@@ -24,6 +24,38 @@ pub(super) struct LintState {
     pub items: Vec<LintItem>,
 }
 
+/// 诊断计数的缓存键：引擎（决定方言 / 是否扫描）+ 全文
+fn cache_key(engine: &str, text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    engine.hash(&mut h);
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// 只记最近一次：状态栏只显示当前标签，切标签时键变了自然重算
+#[derive(Default)]
+struct LintCache {
+    last: Option<(u64, Counts)>,
+}
+
+impl LintCache {
+    fn get_or(&mut self, key: u64, compute: impl FnOnce() -> Counts) -> Counts {
+        if let Some((k, c)) = self.last {
+            if k == key {
+                return c;
+            }
+        }
+        let c = compute();
+        self.last = Some((key, c));
+        c
+    }
+}
+
+thread_local! {
+    static LINT_CACHE: std::cell::RefCell<LintCache> = std::cell::RefCell::new(LintCache::default());
+}
+
 fn counts(f: &[Finding]) -> Counts {
     let n = |s: Severity| f.iter().filter(|x| x.severity == s).count();
     (n(Severity::Error), n(Severity::Warn), n(Severity::Hint))
@@ -43,9 +75,13 @@ impl Shell {
         (text, f)
     }
 
-    /// 当前计数。状态栏重绘时现算：打开文件、插入片段、格式化走的是 set_value，不发变更事件，不能只靠缓存。
+    /// 当前计数。打开文件、插入片段、格式化走的是 set_value，不发变更事件，所以不能只靠变更事件刷新；
+    /// 状态栏每次重绘都会来问。按「方言 + 全文」的哈希缓存：内容没变就不再整篇扫描（20 万字符约 3.7 ms/帧）。
     pub(super) fn lint_counts(&self, ix: usize, cx: &App) -> Counts {
-        counts(&self.lint_findings(ix, cx).1)
+        let Some(t) = self.tabs.get(ix) else { return (0, 0, 0) };
+        let engine = t.conn.as_ref().and_then(|c| self.connections.iter().find(|x| x.id == *c)).map(|c| c.engine);
+        let key = cache_key(&format!("{engine:?}"), t.editor.read(cx).value().as_ref());
+        LINT_CACHE.with(|c| c.borrow_mut().get_or(key, || counts(&self.lint_findings(ix, cx).1)))
     }
 
     /// 编辑器内容变了：重算计数，变了才通知界面重绘（按键不该每次都重画整个窗口）。
@@ -171,5 +207,31 @@ impl Shell {
             cx.notify();
         })));
         Some(self.overlay_with_footer(window, cx, 520., body, footer).into_any_element())
+    }
+}
+
+// 为什么单独测：缓存键漏了引擎（方言）或命中条件写错，状态栏的错误数就会停在旧值——改了 SQL、换了连接都不变
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn same_text_and_engine_hits_the_cache() {
+        let mut c = LintCache::default();
+        let mut calls = 0;
+        let k = cache_key("Some(Mysql)", "select 1");
+        assert_eq!(c.get_or(k, || { calls += 1; (1, 0, 0) }), (1, 0, 0));
+        assert_eq!(c.get_or(k, || { calls += 1; (9, 9, 9) }), (1, 0, 0));
+        assert_eq!(calls, 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn changed_text_or_engine_recomputes() {
+        let mut c = LintCache::default();
+        c.get_or(cache_key("Some(Mysql)", "select 1"), || (1, 0, 0));
+        assert_eq!(c.get_or(cache_key("Some(Mysql)", "select 2"), || (0, 1, 0)), (0, 1, 0));
+        // 同一段 SQL 换了引擎（方言不同，诊断可能不同）也要重算
+        assert_eq!(c.get_or(cache_key("Some(Postgres)", "select 2"), || (0, 0, 1)), (0, 0, 1));
+        assert_ne!(cache_key("Some(Mysql)", "ab"), cache_key("Some(Mysql)", "ba"));
     }
 }
