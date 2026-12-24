@@ -93,6 +93,36 @@ fn column_extra(extra: &str, comment: &str) -> Option<String> {
     if parts.is_empty() { None } else { Some(parts.join(" ")) }
 }
 
+/// 把 information_schema.COLUMNS 的 COLUMN_DEFAULT 转成能直接写进列定义的 SQL 片段（`DEFAULT <它>`）。
+/// 为什么要转：MySQL 对字面量默认值返回不带引号的原文——varchar 默认 `abc` 原样拼成 `DEFAULT abc`，
+/// MySQL 把它当列名报错；表达式默认值（EXTRA 含 `DEFAULT_GENERATED`）在 MySQL 8 里要写成 `DEFAULT (expr)`。
+/// MariaDB 返回的字面量已经带引号（`'abc'`），无默认值时返回字符串 `NULL`。
+fn column_default_sql(default: Option<&str>, extra: &str, column_type: &str) -> Option<String> {
+    let v = default?;
+    let upper = v.trim().to_ascii_uppercase();
+    let ty = column_type.trim().to_ascii_lowercase();
+    // 时间类型的 CURRENT_TIMESTAMP / NOW() 等可以不加括号（MySQL 5.7 也不标 DEFAULT_GENERATED）
+    let is_now = upper.starts_with("CURRENT_TIMESTAMP") || upper.starts_with("NOW(") || upper.starts_with("LOCALTIME");
+    if is_now && (ty.starts_with("timestamp") || ty.starts_with("datetime")) {
+        return Some(v.to_string());
+    }
+    if extra.split_whitespace().any(|w| w.eq_ignore_ascii_case("DEFAULT_GENERATED")) {
+        return Some(format!("({v})"));
+    }
+    // MariaDB：已经是带引号的字面量 / `NULL`；位串字面量 b'1'
+    if v.starts_with('\'') || (v.len() > 2 && (v.starts_with("b'") || v.starts_with("B'"))) {
+        return Some(v.to_string());
+    }
+    if upper == "NULL" {
+        return None;
+    }
+    let numeric = ["tinyint", "smallint", "mediumint", "int", "bigint", "decimal", "numeric", "float", "double", "real", "year"].iter().any(|t| ty.starts_with(t));
+    if numeric && sqlkit::dml::is_number_literal(v) {
+        return Some(v.to_string());
+    }
+    Some(sqlkit::dml::literal(Dialect::Mysql, &sqlkit::dml::Lit::Text(v.to_string())))
+}
+
 impl MysqlDriver {
     /// 按 `c.ssl_mode`（空 = prefer）决定是否加密、是否校验证书，见 `sqlkit::sslmode`；逻辑与 PostgreSQL 驱动一致。
     pub fn connect(c: &ConnectionConfig) -> Result<Self, String> {
@@ -281,7 +311,11 @@ impl Driver for MysqlDriver {
             .query::<(String, String, String, String, Option<String>, String, Option<String>, Option<String>), _>(format!("select table_name, column_name, column_type, is_nullable, column_default, column_key, extra, column_comment from information_schema.columns where table_schema = '{sc}' order by table_name, ordinal_position"))
             .map_err(|e| e.to_string())?
             .into_iter()
-            .map(|(table, name, type_name, nullable, default, key, extra, comment)| RawCol { table, name, type_name, nullable: nullable == "YES", default, pk: key == "PRI", extra: column_extra(&extra.unwrap_or_default(), &comment.unwrap_or_default()) })
+            .map(|(table, name, type_name, nullable, default, key, extra, comment)| {
+                let extra = extra.unwrap_or_default();
+                let default = column_default_sql(default.as_deref(), &extra, &type_name);
+                RawCol { table, name, type_name, nullable: nullable == "YES", default, pk: key == "PRI", extra: column_extra(&extra, &comment.unwrap_or_default()) }
+            })
             .collect();
         let idxs: Vec<RawIdx> = self
             .conn
@@ -829,6 +863,35 @@ mod tests {
     /// 为什么测：EXTRA / COLUMN_COMMENT 转出来的片段会原样拼进 MODIFY COLUMN / CREATE TABLE。
     /// 漏了 auto_increment 或注释，改列类型后 id 不再自增、注释被清空；把 DEFAULT_GENERATED 这类标记当 SQL 拼进去，
     /// 用户在设计器里改任何一列都会报语法错；注释里的单引号 / 反斜杠没转义，语句会断掉或注释被改写。
+    // 为什么单独测：默认值拼错，表设计器改列 / Schema 同步生成的 MODIFY、CREATE TABLE 在 MySQL 上直接报错（或把文本当列名）
+    #[test]
+    fn column_default_is_quoted_only_when_it_is_a_text_literal() {
+        // MySQL：字面量不带引号返回
+        assert_eq!(column_default_sql(Some("abc"), "", "varchar(20)").as_deref(), Some("'abc'"));
+        assert_eq!(column_default_sql(Some("it's"), "", "varchar(20)").as_deref(), Some("'it''s'"));
+        assert_eq!(column_default_sql(Some("0"), "", "int"), Some("0".into()));
+        assert_eq!(column_default_sql(Some("1.50"), "", "decimal(10,2)"), Some("1.50".into()));
+        // 数字列上的非数字文本（如枚举化的 int 不会出现，但防御）仍加引号
+        assert_eq!(column_default_sql(Some("x"), "", "int").as_deref(), Some("'x'"));
+        // 日期是文本字面量
+        assert_eq!(column_default_sql(Some("2024-01-01"), "", "date").as_deref(), Some("'2024-01-01'"));
+        // 时间类型的 CURRENT_TIMESTAMP 原样（MySQL 8 带 DEFAULT_GENERATED、5.7 不带）
+        assert_eq!(column_default_sql(Some("CURRENT_TIMESTAMP"), "DEFAULT_GENERATED", "timestamp").as_deref(), Some("CURRENT_TIMESTAMP"));
+        assert_eq!(column_default_sql(Some("CURRENT_TIMESTAMP(3)"), "", "datetime(3)").as_deref(), Some("CURRENT_TIMESTAMP(3)"));
+        // 其它表达式默认值要加括号
+        assert_eq!(column_default_sql(Some("uuid()"), "DEFAULT_GENERATED", "varchar(36)").as_deref(), Some("(uuid())"));
+        // 无默认值
+        assert_eq!(column_default_sql(None, "", "int"), None);
+    }
+
+    #[test]
+    fn mariadb_defaults_are_already_literals() {
+        assert_eq!(column_default_sql(Some("'abc'"), "", "varchar(20)").as_deref(), Some("'abc'"));
+        assert_eq!(column_default_sql(Some("NULL"), "", "varchar(20)"), None);
+        assert_eq!(column_default_sql(Some("current_timestamp()"), "", "timestamp").as_deref(), Some("current_timestamp()"));
+        assert_eq!(column_default_sql(Some("b'1'"), "", "bit(1)").as_deref(), Some("b'1'"));
+    }
+
     #[test]
     fn column_extra_keeps_writable_attributes_and_comment() {
         assert_eq!(column_extra("auto_increment", "主键").as_deref(), Some("AUTO_INCREMENT COMMENT '主键'"));
