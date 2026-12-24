@@ -16,10 +16,10 @@ pub struct Query {
     pub offset: u64,
 }
 
-fn clean_base(base: &str) -> Result<String, String> {
+fn clean_base(d: Dialect, base: &str) -> Result<String, String> {
     // 用拆分结果而不是 trim_end_matches(';')：`select 1; -- 备注` 这类「分号后面还有注释」也只算一条，
     // 而且拆出来的语句不带结尾分号（带着分号包进子查询会直接报语法错）
-    let mut stmts = crate::split::split(base);
+    let mut stmts = crate::split::split_for(d, base);
     if stmts.len() > 1 {
         return Err(crate::errcode::coded("只能对单条查询排序/过滤", "err.page_single", &[]));
     }
@@ -30,22 +30,32 @@ fn clean_base(base: &str) -> Result<String, String> {
     }
 }
 
+/// 从引号 `b[i]` 开始跳过整段字符串 / 引号标识符，返回收尾引号之后的位置。
+/// MySQL 的 `'…'` / `"…"` 里反斜杠是转义（`'a\'b'` 是一个字符串），其它方言没有。
+fn skip_quoted(b: &[u8], mut i: usize, mysql: bool) -> usize {
+    let q = b[i];
+    let backslash = mysql && q != b'`';
+    i += 1;
+    while i < b.len() && b[i] != q {
+        i += if backslash && b[i] == b'\\' { 2 } else { 1 };
+    }
+    i + 1
+}
+
+/// 是否是行注释的开头：`--`，MySQL 另有 `#`
+fn line_comment_at(b: &[u8], i: usize, mysql: bool) -> bool {
+    (b[i] == b'-' && b.get(i + 1) == Some(&b'-')) || (mysql && b[i] == b'#')
+}
+
 /// 语句是否以未结束的行注释收尾（`select * from t -- 最近的`）。
 /// 包进子查询时右括号会被这条注释吞掉，数据库报语法错——点列头排序、翻页数总数都会中招。
-fn ends_in_line_comment(s: &str) -> bool {
+fn ends_in_line_comment(s: &str, mysql: bool) -> bool {
     let b = s.as_bytes();
     let mut i = 0;
     while i < b.len() {
         match b[i] {
-            b'\'' | b'"' | b'`' => {
-                let q = b[i];
-                i += 1;
-                while i < b.len() && b[i] != q {
-                    i += 1;
-                }
-                i += 1;
-            }
-            b'-' if b.get(i + 1) == Some(&b'-') => {
+            b'\'' | b'"' | b'`' => i = skip_quoted(b, i, mysql),
+            _ if line_comment_at(b, i, mysql) => {
                 while i < b.len() && b[i] != b'\n' {
                     i += 1;
                 }
@@ -67,8 +77,8 @@ fn ends_in_line_comment(s: &str) -> bool {
 }
 
 /// 把基础查询包成 `(…)`；结尾是行注释时先换行，免得右括号被吞
-fn subquery(base: &str) -> String {
-    if ends_in_line_comment(base) {
+fn subquery(base: &str, mysql: bool) -> String {
+    if ends_in_line_comment(base, mysql) {
         format!("({base}\n)")
     } else {
         format!("({base})")
@@ -76,31 +86,24 @@ fn subquery(base: &str) -> String {
 }
 
 /// 过滤条件里不允许出现行注释/块注释（会吞掉后面的 ORDER BY），也不允许多条语句。
-fn check_filter(f: &str) -> Result<(), String> {
-    if crate::split::split(f).len() > 1 {
+fn check_filter(d: Dialect, f: &str) -> Result<(), String> {
+    if crate::split::split_for(d, f).len() > 1 {
         return Err(crate::errcode::coded("过滤条件里不能包含多条语句", "err.filter_multi", &[]));
     }
     // 直接判断，不再靠「去掉字面量后的长度和原文是否相等」来猜：非 ASCII 字符会让两边长度恰好对上，注释就漏过去了
-    if has_comment_outside_quotes(f) {
+    if has_comment_outside_quotes(f, d == Dialect::Mysql) {
         return Err(crate::errcode::coded("过滤条件里不能包含注释", "err.filter_comment", &[]));
     }
     Ok(())
 }
 
-fn has_comment_outside_quotes(s: &str) -> bool {
+fn has_comment_outside_quotes(s: &str, mysql: bool) -> bool {
     let b = s.as_bytes();
     let mut i = 0;
     while i < b.len() {
         match b[i] {
-            b'\'' | b'"' | b'`' => {
-                let q = b[i];
-                i += 1;
-                while i < b.len() && b[i] != q {
-                    i += 1;
-                }
-                i += 1;
-            }
-            b'-' if b.get(i + 1) == Some(&b'-') => return true,
+            b'\'' | b'"' | b'`' => i = skip_quoted(b, i, mysql),
+            _ if line_comment_at(b, i, mysql) => return true,
             b'/' if b.get(i + 1) == Some(&b'*') => return true,
             _ => i += 1,
         }
@@ -109,15 +112,15 @@ fn has_comment_outside_quotes(s: &str) -> bool {
 }
 
 pub fn build(d: Dialect, q: &Query) -> Result<String, String> {
-    let base = clean_base(&q.base)?;
+    let base = clean_base(d, &q.base)?;
     let filter = q.filter.as_deref().map(str::trim).filter(|f| !f.is_empty());
     if let Some(f) = filter {
-        check_filter(f)?;
+        check_filter(d, f)?;
     }
     if filter.is_none() && q.order.is_empty() && q.limit.is_none() && q.offset == 0 {
         return Ok(base);
     }
-    let mut sql = format!("SELECT * FROM {} AS _q", subquery(&base));
+    let mut sql = format!("SELECT * FROM {} AS _q", subquery(&base, d == Dialect::Mysql));
     if let Some(f) = filter {
         sql.push_str(&format!(" WHERE {f}"));
     }
@@ -139,7 +142,7 @@ pub fn build(d: Dialect, q: &Query) -> Result<String, String> {
 }
 
 pub fn count_query(base: &str) -> Result<String, String> {
-    Ok(format!("SELECT COUNT(*) FROM {} AS _q", subquery(&clean_base(base)?)))
+    Ok(format!("SELECT COUNT(*) FROM {} AS _q", subquery(&clean_base(Dialect::Postgres, base)?, false)))
 }
 
 /// 侧栏点开表时默认读取的行数。
@@ -244,6 +247,44 @@ mod tests {
     fn count_query_wraps_base() {
         assert_eq!(count_query("select * from t;").unwrap(), "SELECT COUNT(*) FROM (select * from t) AS _q");
         assert!(count_query("drop table t").is_err());
+    }
+
+    #[test]
+    fn mysql_backslash_escaped_quote_in_base_does_not_break_wrapping() {
+        // `'it\'s;x'` 在 MySQL 里是一个字符串：不能当成两条语句拒绝
+        let mut q = q(r"select * from t where a = 'it\'s;x'");
+        q.order = vec![("a".into(), false)];
+        assert_eq!(build(Dialect::Mysql, &q).unwrap(), r"SELECT * FROM (select * from t where a = 'it\'s;x') AS _q ORDER BY `a` ASC");
+        // 字符串里的 `--` 不会被当成结尾注释而多加换行
+        let mut q2 = self::q(r"select 'a\' -- b'");
+        q2.limit = Some(10);
+        assert_eq!(build(Dialect::Mysql, &q2).unwrap(), r"SELECT * FROM (select 'a\' -- b') AS _q LIMIT 10");
+    }
+
+    #[test]
+    fn mysql_hash_comment_at_the_end_of_base_gets_a_newline() {
+        let mut q = q("select * from t # 最近的");
+        q.limit = Some(10);
+        assert_eq!(build(Dialect::Mysql, &q).unwrap(), "SELECT * FROM (select * from t # 最近的\n) AS _q LIMIT 10");
+        // PG 的 `#` 是异或，不是注释
+        let mut p = self::q("select 1 # 2");
+        p.limit = Some(10);
+        assert_eq!(build(Dialect::Postgres, &p).unwrap(), "SELECT * FROM (select 1 # 2) AS _q LIMIT 10");
+    }
+
+    #[test]
+    fn mysql_filter_cannot_comment_out_order_and_limit_with_hash() {
+        // `a = 1 #` 会把后面拼上的 ORDER BY / LIMIT 注释掉，大表上变成不带 LIMIT 的全表读取
+        let mut q = q("select * from t");
+        q.filter = Some("a = 1 #".into());
+        q.limit = Some(100);
+        assert!(build(Dialect::Mysql, &q).is_err());
+        // 字符串里的 `#` 可以
+        q.filter = Some("a = '#1'".into());
+        assert!(build(Dialect::Mysql, &q).is_ok());
+        // 反斜杠转义的引号后面的 `--` 仍在字符串里
+        q.filter = Some(r"a = 'x\' -- y'".into());
+        assert!(build(Dialect::Mysql, &q).is_ok());
     }
 
     #[test]
