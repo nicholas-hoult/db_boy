@@ -50,8 +50,14 @@ fn tokenize(sql: &str) -> Vec<Tok> {
         }
         let start = i;
         let t = if c == '\'' || c == '"' || c == '`' {
+            // PG 的 E'…' 里反斜杠是转义：`E'it\'s'` 是一个完整的字符串
+            let escapes = c == '\'' && start > 0 && matches!(ch[start - 1], 'e' | 'E') && (start < 2 || !(ch[start - 2].is_alphanumeric() || matches!(ch[start - 2], '_' | '$' | '@' | '#')));
             i += 1;
             while i < ch.len() {
+                if escapes && ch[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
                 if ch[i] == c {
                     if ch.get(i + 1) == Some(&c) {
                         i += 2;
@@ -203,7 +209,9 @@ fn format_one(sql: &str) -> String {
             let no_space = matches!(cur_sym, Some("," | ")" | ";" | "." | "::"))
                 || matches!(prev_sym, Some("(" | "." | "::"))
                 || (cur_sym == Some("(") && tok.glued && matches!(prev_t, Some(T::Word(w)) if !is_kw(w)))
-                || (cur_sym == Some("(") && tok.glued && matches!(prev_t, Some(T::Ident(_))));
+                || (cur_sym == Some("(") && tok.glued && matches!(prev_t, Some(T::Ident(_))))
+                // 带前缀的字符串字面量 X'FF' / E'\n' / B'101' / N'中'：前缀和引号之间不能有空格，否则前缀变成列名或类型名
+                || (matches!(tok.t, T::Str(_)) && tok.glued && matches!(prev_t, Some(T::Word(w)) if matches!(w.as_str(), "X" | "x" | "E" | "e" | "B" | "b" | "N" | "n")));
             if !no_space {
                 out.push(' ');
             }
@@ -365,6 +373,15 @@ mod tests {
         assert_eq!(format("select 1e-5, 2.5E+3 from t"), "SELECT 1e-5,\n  2.5E+3\nFROM t;\n");
         // 普通减法不受影响
         assert_eq!(format("select a-5"), "SELECT a - 5;\n");
+    }
+
+    /// 为什么测：`X'FF'` 原来格式化成 `X 'FF'`——SQLite / MySQL 把 `X` 当列名报「no such column」；
+    /// PG 的 `E'it\'s'` 里的 `\'` 被当成字符串结尾，后半截被拆开插空格，字符串内容被改掉。
+    #[test]
+    fn prefixed_string_literals_stay_intact() {
+        assert_eq!(format("select X'FF', E'it\\'s' from t"), "SELECT X'FF',\n  E'it\\'s'\nFROM t;\n");
+        // 普通字符串里的反斜杠不是转义，`'a\'` 照常在第二个引号处结束
+        assert_eq!(format("select 'a\\', b"), "SELECT 'a\\',\n  b;\n");
     }
 
     #[test]
