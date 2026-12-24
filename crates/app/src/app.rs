@@ -290,6 +290,8 @@ pub struct Shell {
     expanded: HashSet<String>,
     collapsed_groups: HashSet<String>,
     children: HashMap<String, Vec<SchemaNode>>,
+    /// 侧栏搜索时补取过表列表的 schema（key_of 键）：防止每敲一个字重复请求；展开时移除，见 prefetch_for_search
+    prefetch_requested: HashSet<String>,
     tabs: Vec<Tab>,
     active: usize,
     next_tab: u64,
@@ -374,6 +376,7 @@ impl Shell {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr(lang, "sidebar.search")));
         cx.observe(&search, |this, s, cx| {
             this.search_cache = s.read(cx).value().to_string();
+            this.prefetch_for_search();
             cx.notify();
         })
         .detach();
@@ -398,6 +401,7 @@ impl Shell {
             expanded: HashSet::new(),
             collapsed_groups: HashSet::new(),
             children: HashMap::new(),
+            prefetch_requested: HashSet::new(),
             tabs: vec![],
             active: 0,
             next_tab: 1,
@@ -516,6 +520,9 @@ impl Shell {
                         s.worker.cancel = Some(cancel);
                         let _ = s.worker.tx.send(Cmd::Schema { path: vec![] });
                     }
+                    // 重连：上次搜索补取失败的 schema 允许再取一次
+                    let prefix = format!("{conn}\u{1}");
+                    self.prefetch_requested.retain(|k| !k.starts_with(&prefix));
                     self.expanded.insert(conn.clone());
                     if self.autorun.as_deref() == Some(conn.as_str()) {
                         self.autorun = None;
@@ -539,8 +546,10 @@ impl Shell {
                 }
                 Event::Schema { conn, path, result } => match result {
                     Ok(nodes) => {
-                        // 表列表到达：表不多时顺手预取各表的列，供补全使用
-                        if path.len() == 1 && nodes.len() <= 200 {
+                        // 表列表到达：表不多时顺手预取各表的列，供补全使用。
+                        // 搜索补取来的（没展开）不预取列：否则一次搜索会把每个 schema 的每张表都排进工作线程，挡住用户的 SQL；
+                        // 之后真展开时 toggle_node 会重取一次表列表，那时再预取列
+                        if path.len() == 1 && nodes.len() <= 200 && !self.prefetch_requested.contains(&key_of(&conn, &path)) {
                             for n in nodes.iter().filter(|n| matches!(n.kind, SchemaKind::Table | SchemaKind::View)) {
                                 let mut p = path.clone();
                                 p.push(n.name.clone());
@@ -558,6 +567,8 @@ impl Shell {
                                 self.expanded.insert(key_of(&conn, &p));
                                 self.request_schema(&conn, p);
                             }
+                            // 顶层到达时搜索框里已经有词：接着补取这个连接的各 schema
+                            self.prefetch_for_search();
                         }
                     }
                     Err(e) => { self.toast = Some(e); self.toast_ok = false; }
@@ -746,12 +757,45 @@ impl Shell {
         }
         self.children.retain(|k, _| !(k == id || k.starts_with(&format!("{id}\u{1}"))));
         self.expanded.retain(|k| !(k == id || k.starts_with(&format!("{id}\u{1}"))));
+        self.prefetch_requested.retain(|k| !k.starts_with(&format!("{id}\u{1}")));
         cx.notify();
     }
 
     fn request_schema(&mut self, conn: &str, path: Vec<String>) {
         if let Some(s) = self.sessions.get(conn) {
             let _ = s.worker.tx.send(Cmd::Schema { path });
+        }
+    }
+
+    /// 侧栏搜索词非空时，给已连上的连接里还没取过表列表的 schema / 库补发加载（复用展开时的 Cmd::Schema）。
+    /// 只在搜索时做，不在连接建立时预取全部；判定见 sqlkit::sidebar_prefetch。
+    /// Redis 不补取：它的「库」下面是 SCAN 出来的键，16 个库全扫一遍代价太大。
+    fn prefetch_for_search(&mut self) {
+        use sqlkit::sidebar_prefetch::{SchemaSlot, schemas_to_prefetch};
+        let filter = self.search_text();
+        let mut slots: Vec<SchemaSlot> = vec![];
+        for c in &self.connections {
+            if c.engine == Engine::Redis || !self.sessions.get(&c.id).is_some_and(|s| s.state == ConnState::Ready) {
+                continue;
+            }
+            let Some(nodes) = self.children.get(&key_of(&c.id, &[])) else { continue };
+            for n in nodes.iter().filter(|n| n.expandable && matches!(n.kind, SchemaKind::Database | SchemaKind::Schema)) {
+                let key = key_of(&c.id, std::slice::from_ref(&n.name));
+                slots.push(SchemaSlot {
+                    conn: &c.id,
+                    name: &n.name,
+                    loaded: self.children.contains_key(&key),
+                    // 已展开但还没到的，展开时已经发过请求
+                    requested: self.prefetch_requested.contains(&key) || self.expanded.contains(&key),
+                });
+            }
+        }
+        let todo: Vec<(String, String)> = schemas_to_prefetch(&filter, &slots).into_iter().map(|(c, n)| (c.to_string(), n.to_string())).collect();
+        drop(slots);
+        for (conn, name) in todo {
+            let path = vec![name];
+            self.prefetch_requested.insert(key_of(&conn, &path));
+            self.request_schema(&conn, path);
         }
     }
 
@@ -775,7 +819,9 @@ impl Shell {
                 self.expanded.remove(&row.key);
             } else {
                 self.expanded.insert(row.key.clone());
-                if !self.children.contains_key(&row.key) && !row.is_conn {
+                // 搜索补取来的 schema 当时没预取列：展开时重取一次表列表，到达后照常预取列（补全要用）
+                let from_search = self.prefetch_requested.remove(&row.key);
+                if (!self.children.contains_key(&row.key) || from_search) && !row.is_conn {
                     self.request_schema(&row.conn, row.path.clone());
                 }
             }

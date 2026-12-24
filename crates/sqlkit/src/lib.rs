@@ -25,6 +25,7 @@ pub mod format;
 pub mod paging;
 pub mod plan;
 pub mod params;
+pub mod sidebar_prefetch;
 pub mod split;
 pub mod sslmode;
 pub mod tabs;
