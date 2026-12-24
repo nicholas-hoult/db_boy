@@ -54,6 +54,10 @@ fn key_part(l: &Lit) -> String {
         Lit::Int(i) => format!("n{i}"),
         Lit::Float(f) if f.fract() == 0.0 && f.abs() < 9e15 => format!("n{}", *f as i64),
         Lit::Float(f) => format!("n{f}"),
+        Lit::Num(n) => match n.parse::<f64>() {
+            Ok(f) if f.is_finite() => key_part(&Lit::Float(f)),
+            _ => format!("s{n}"),
+        },
         Lit::Text(s) => format!("s{s}"),
     }
 }
@@ -63,6 +67,7 @@ fn as_num(l: &Lit) -> Option<f64> {
         Lit::Bool(b) => Some(*b as i64 as f64),
         Lit::Int(i) => Some(*i as f64),
         Lit::Float(f) => Some(*f),
+        Lit::Num(n) => n.parse().ok(),
         _ => None,
     }
 }

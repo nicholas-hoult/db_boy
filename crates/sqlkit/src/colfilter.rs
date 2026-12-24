@@ -32,6 +32,7 @@ fn label_of(l: &Lit) -> String {
         Lit::Bool(b) => b.to_string(),
         Lit::Int(i) => i.to_string(),
         Lit::Float(f) => f.to_string(),
+        Lit::Num(n) => n.clone(),
         Lit::Text(s) => s.clone(),
     }
 }

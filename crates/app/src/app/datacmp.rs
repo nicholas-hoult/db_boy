@@ -52,6 +52,7 @@ fn show(l: &Lit) -> String {
         Lit::Bool(b) => b.to_string(),
         Lit::Int(i) => i.to_string(),
         Lit::Float(f) => f.to_string(),
+        Lit::Num(n) => n.clone(),
         Lit::Text(t) => t.clone(),
     };
     if s.chars().count() > 36 { format!("{}…", s.chars().take(36).collect::<String>()) } else { s.replace('\n', "⏎") }

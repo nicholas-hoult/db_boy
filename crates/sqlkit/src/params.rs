@@ -3,7 +3,7 @@
 //! 为什么单独测：执行前弹窗让用户填值，再把值写回语句。提取错了（把字符串里的 `':00'`、
 //! PG 的 `::int` 类型转换当参数）会弹出多余的框或改坏语句；代入时转义错了就是 SQL 注入或字符串截断。
 
-use crate::dml::{literal, Lit};
+use crate::dml::{is_number_literal, literal, Lit};
 use crate::Dialect;
 use std::collections::HashMap;
 
@@ -104,7 +104,7 @@ pub fn names(sql: &str) -> Vec<String> {
     out
 }
 
-/// 把用户输入的文本解析成字面量类型：`null`→NULL、`true/false`→布尔、规范整数/小数→数字、
+/// 把用户输入的文本解析成字面量类型：`null`→NULL、`true/false`→布尔、规范整数→Int、规范小数 / 科学计数法→原文数字（Num）、
 /// `'…'` 强制文本（`''` 还原为单引号）、其余（含 `007` 这类前导零）→文本。
 pub fn parse_value(raw: &str) -> Lit {
     let t = raw.trim();
@@ -128,16 +128,10 @@ pub fn parse_value(raw: &str) -> Lit {
         }
         return Lit::Text(raw.trim().to_string());
     }
-    // 规范小数 `12.34`：整数部分无前导零
-    if let Some((ip, fp)) = digits.split_once('.') {
-        let int_ok = !ip.is_empty() && ip.bytes().all(|c| c.is_ascii_digit()) && (ip == "0" || !ip.starts_with('0'));
-        if int_ok && !fp.is_empty() && fp.bytes().all(|c| c.is_ascii_digit()) {
-            if let Ok(f) = t.parse::<f64>() {
-                if f.is_finite() {
-                    return Lit::Float(f);
-                }
-            }
-        }
+    // 规范小数 `12.34` / 科学计数法 `1.5e-3`：保留原文代入。经 f64 往返会丢精度
+    // （`12345678901234567.5` 变成 `12345678901234568`，WHERE 匹配到别的行）
+    if is_number_literal(t) {
+        return Lit::Num(t.to_string());
     }
     Lit::Text(raw.trim().to_string())
 }
@@ -234,7 +228,8 @@ mod tests {
         assert_eq!(parse_value("FALSE"), Lit::Bool(false));
         assert_eq!(parse_value("42"), Lit::Int(42));
         assert_eq!(parse_value("-7"), Lit::Int(-7));
-        assert_eq!(parse_value("1.5"), Lit::Float(1.5));
+        assert_eq!(parse_value("1.5"), Lit::Num("1.5".into()));
+        assert_eq!(parse_value("1e5"), Lit::Num("1e5".into()));
         assert_eq!(parse_value("abc"), Lit::Text("abc".into()));
         assert_eq!(parse_value(""), Lit::Text(String::new()));
     }
@@ -242,10 +237,30 @@ mod tests {
     #[test]
     fn parse_value_keeps_leading_zero_codes_and_special_floats_as_text() {
         assert_eq!(parse_value("007"), Lit::Text("007".into()));
-        assert_eq!(parse_value("1e5"), Lit::Text("1e5".into()));
         assert_eq!(parse_value("inf"), Lit::Text("inf".into()));
         assert_eq!(parse_value("nan"), Lit::Text("nan".into()));
         assert_eq!(parse_value("99999999999999999999"), Lit::Text("99999999999999999999".into()));
+    }
+
+    /// 为什么测：参数弹窗里填 `12345678901234567.5`，原来经 f64 代入成 `12345678901234568`，
+    /// 用户看到 WHERE 查出别的行（或查不到）；`3.14159265358979323846` 被截成 `3.141592653589793`；
+    /// `1.25e-3` 被当成文本 `'1.25e-3'`。现在小数和科学计数法按原文代入
+    #[test]
+    fn long_decimals_and_exponents_are_substituted_verbatim() {
+        let v = vals(&[("a", "12345678901234567.5"), ("b", "0.1"), ("c", "-1.25e-3"), ("d", "3.14159265358979323846"), ("e", " 1E+05 ")]);
+        assert_eq!(
+            substitute("where a = :a and b = :b and c = :c and d = :d and e = :e", Dialect::Postgres, &v),
+            "where a = 12345678901234567.5 and b = 0.1 and c = -1.25e-3 and d = 3.14159265358979323846 and e = 1E+05"
+        );
+    }
+
+    /// 为什么测：原文直接进 SQL，只认规范数字；像数字又不是的（`.5`、`1.`、`01.5`、带尾巴的）一律当文本加引号
+    #[test]
+    fn number_like_but_invalid_input_stays_text() {
+        for raw in [".5", "1.", "01.5", "1e", "1.5; drop table t", "1.5e5x", "+1.5"] {
+            assert_eq!(parse_value(raw), Lit::Text(raw.to_string()), "{raw}");
+        }
+        assert_eq!(substitute("where n = :s", Dialect::Mysql, &vals(&[("s", "1.5 or 1=1")])), "where n = '1.5 or 1=1'");
     }
 
     #[test]

@@ -11,7 +11,47 @@ pub enum Lit {
     Bool(bool),
     Int(i64),
     Float(f64),
+    /// 数字的原文（SQL 参数里用户填的 `12345678901234567.5`、`1.25e-3`）：原样写进语句，不经 f64 往返丢精度。
+    /// 写出前会再校验一次是合法数字字面量，不是就按文本加引号，构造方写错也注入不了。
+    Num(String),
     Text(String),
+}
+
+/// 是否是规范的数字字面量：可选负号、整数部分（`0` 或不以 0 开头）、可选 `.数字`、可选 `e[+-]数字`。
+/// 各方言都认这种写法；不认 `.5`、`1.`、`+1`、`007`、`inf` 等。
+pub fn is_number_literal(s: &str) -> bool {
+    let b = s.strip_prefix('-').unwrap_or(s).as_bytes();
+    let digits_end = |from: usize| {
+        let mut j = from;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        j
+    };
+    let int_end = digits_end(0);
+    if int_end == 0 || (b[0] == b'0' && int_end > 1) {
+        return false;
+    }
+    let mut j = int_end;
+    if b.get(j) == Some(&b'.') {
+        let k = digits_end(j + 1);
+        if k == j + 1 {
+            return false;
+        }
+        j = k;
+    }
+    if matches!(b.get(j), Some(b'e' | b'E')) {
+        let mut k = j + 1;
+        if matches!(b.get(k), Some(b'+' | b'-')) {
+            k += 1;
+        }
+        let e = digits_end(k);
+        if e == k {
+            return false;
+        }
+        j = e;
+    }
+    j == b.len()
 }
 
 pub fn literal(d: Dialect, v: &Lit) -> String {
@@ -21,6 +61,8 @@ pub fn literal(d: Dialect, v: &Lit) -> String {
         Lit::Int(i) => i.to_string(),
         Lit::Float(f) if f.is_finite() => f.to_string(),
         Lit::Float(_) => "NULL".into(),
+        Lit::Num(n) if is_number_literal(n) => n.clone(),
+        Lit::Num(n) => literal(d, &Lit::Text(n.clone())),
         Lit::Text(s) => {
             let mut o = String::with_capacity(s.len() + 2);
             o.push('\'');
@@ -87,6 +129,25 @@ mod tests {
     fn mysql_escapes_backslash() {
         assert_eq!(literal(Mysql, &Lit::Text(r"a\b".into())), r"'a\\b'");
         assert_eq!(literal(Postgres, &Lit::Text(r"a\b".into())), r"'a\b'");
+    }
+
+    /// 为什么测：数字原文直接拼进 SQL，校验漏了就是注入口子；不合法的必须退回成带引号的文本
+    #[test]
+    fn number_text_is_written_verbatim_only_when_it_is_a_number() {
+        assert_eq!(literal(Postgres, &Lit::Num("12345678901234567.5".into())), "12345678901234567.5");
+        assert_eq!(literal(Mysql, &Lit::Num("-1.25E+3".into())), "-1.25E+3");
+        assert_eq!(literal(Postgres, &Lit::Num("1 or 1=1".into())), "'1 or 1=1'");
+        assert_eq!(literal(Sqlite, &Lit::Num("1'; drop table t; --".into())), "'1''; drop table t; --'");
+    }
+
+    #[test]
+    fn number_literal_grammar() {
+        for ok in ["0", "42", "-7", "0.1", "-0.5", "1e5", "1E+05", "2.5e-3", "12345678901234567.5"] {
+            assert!(is_number_literal(ok), "{ok}");
+        }
+        for bad in ["", "-", ".5", "1.", "+1", "007", "01.5", "1e", "1e+", "1..5", "1.5.2", "inf", "nan", "1 ", "1e5x", "0x10"] {
+            assert!(!is_number_literal(bad), "{bad}");
+        }
     }
 
     #[test]
