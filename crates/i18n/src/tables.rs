@@ -395,6 +395,15 @@ pub const EN: &[(&str, &str)] = t! {
     "error.title" => "Error",
     "welcome.title" => "Welcome to db_boy",
     "welcome.subtitle" => "A fast, native database manager.",
+    "toast.redis_no_explain" => "Redis has no EXPLAIN",
+    "tab.profile" => "Profile {0}",
+    "tab.datagen" => "Test data {0}",
+    "tab.design" => "Design {0}",
+    "err.mysql_ssl_mode" => "Unsupported ssl-mode: {0} (valid values: DISABLED / PREFERRED / REQUIRED / VERIFY_CA / VERIFY_IDENTITY)",
+    "err.dbeaver_json" => "Not a valid data-sources.json: {0}",
+    "err.dbeaver_no_connections" => "The connections field is missing",
+    "err.import_read" => "Cannot read {0}: {1}",
+    "err.not_dbx" => "This is not a DBX database (no connections table)",
 };
 
 pub const ZH_CN: &[(&str, &str)] = t! {
@@ -789,6 +798,15 @@ pub const ZH_CN: &[(&str, &str)] = t! {
     "error.title" => "出错了",
     "welcome.title" => "欢迎使用 db_boy",
     "welcome.subtitle" => "快速、原生的数据库管理器。",
+    "toast.redis_no_explain" => "Redis 没有 EXPLAIN",
+    "tab.profile" => "数据概要 {0}",
+    "tab.datagen" => "测试数据 {0}",
+    "tab.design" => "设计 {0}",
+    "err.mysql_ssl_mode" => "不支持的 ssl-mode：{0}（可选 DISABLED / PREFERRED / REQUIRED / VERIFY_CA / VERIFY_IDENTITY）",
+    "err.dbeaver_json" => "不是合法的 data-sources.json：{0}",
+    "err.dbeaver_no_connections" => "找不到 connections 字段",
+    "err.import_read" => "无法读取 {0}：{1}",
+    "err.not_dbx" => "这不是 DBX 的数据库（找不到 connections 表）",
 };
 
 pub const ZH_TW: &[(&str, &str)] = t! {
@@ -1183,6 +1201,15 @@ pub const ZH_TW: &[(&str, &str)] = t! {
     "error.title" => "發生錯誤",
     "welcome.title" => "歡迎使用 db_boy",
     "welcome.subtitle" => "快速、原生的資料庫管理工具。",
+    "toast.redis_no_explain" => "Redis 沒有 EXPLAIN",
+    "tab.profile" => "資料概要 {0}",
+    "tab.datagen" => "測試資料 {0}",
+    "tab.design" => "設計 {0}",
+    "err.mysql_ssl_mode" => "不支援的 ssl-mode：{0}（可選 DISABLED / PREFERRED / REQUIRED / VERIFY_CA / VERIFY_IDENTITY）",
+    "err.dbeaver_json" => "不是有效的 data-sources.json：{0}",
+    "err.dbeaver_no_connections" => "找不到 connections 欄位",
+    "err.import_read" => "無法讀取 {0}：{1}",
+    "err.not_dbx" => "這不是 DBX 的資料庫（找不到 connections 資料表）",
 };
 
 pub const JA: &[(&str, &str)] = t! {
@@ -1577,6 +1604,15 @@ pub const JA: &[(&str, &str)] = t! {
     "error.title" => "エラー",
     "welcome.title" => "db_boy へようこそ",
     "welcome.subtitle" => "高速なネイティブ・データベースマネージャー。",
+    "toast.redis_no_explain" => "Redis には EXPLAIN がありません",
+    "tab.profile" => "プロファイル {0}",
+    "tab.datagen" => "テストデータ {0}",
+    "tab.design" => "設計 {0}",
+    "err.mysql_ssl_mode" => "サポートされていない ssl-mode：{0}（指定できる値：DISABLED / PREFERRED / REQUIRED / VERIFY_CA / VERIFY_IDENTITY）",
+    "err.dbeaver_json" => "有効な data-sources.json ではありません：{0}",
+    "err.dbeaver_no_connections" => "connections フィールドが見つかりません",
+    "err.import_read" => "{0} を読み込めません：{1}",
+    "err.not_dbx" => "DBX のデータベースではありません（connections テーブルがありません）",
 };
 
 pub const ES: &[(&str, &str)] = t! {
@@ -1971,4 +2007,13 @@ pub const ES: &[(&str, &str)] = t! {
     "error.title" => "Error",
     "welcome.title" => "Bienvenido a db_boy",
     "welcome.subtitle" => "Un gestor de bases de datos rápido y nativo.",
+    "toast.redis_no_explain" => "Redis no tiene EXPLAIN",
+    "tab.profile" => "Perfil {0}",
+    "tab.datagen" => "Datos de prueba {0}",
+    "tab.design" => "Diseño {0}",
+    "err.mysql_ssl_mode" => "ssl-mode no admitido: {0} (valores válidos: DISABLED / PREFERRED / REQUIRED / VERIFY_CA / VERIFY_IDENTITY)",
+    "err.dbeaver_json" => "data-sources.json no es válido: {0}",
+    "err.dbeaver_no_connections" => "No se encontró el campo connections",
+    "err.import_read" => "No se puede leer {0}: {1}",
+    "err.not_dbx" => "No es una base de datos de DBX (no hay tabla connections)",
 };

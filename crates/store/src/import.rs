@@ -87,8 +87,8 @@ fn s(v: &J, k: &str) -> String {
 }
 
 pub fn parse_dbeaver(json: &str) -> Result<ImportResult, String> {
-    let root: J = serde_json::from_str(json).map_err(|e| format!("不是合法的 data-sources.json：{e}"))?;
-    let conns = root.get("connections").and_then(|c| c.as_object()).ok_or("找不到 connections 字段")?;
+    let root: J = serde_json::from_str(json).map_err(|e| sqlkit::errcode::coded(format!("不是合法的 data-sources.json：{e}"), "err.dbeaver_json", &[&e.to_string()]))?;
+    let conns = root.get("connections").and_then(|c| c.as_object()).ok_or_else(|| sqlkit::errcode::coded("找不到 connections 字段", "err.dbeaver_no_connections", &[]))?;
     let mut res = ImportResult::default();
     for (id, c) in conns {
         let name = s(c, "name");
@@ -157,7 +157,7 @@ pub fn parse_dbx(db_path: &std::path::Path) -> Result<ImportResult, String> {
     let tmp = std::env::temp_dir().join(format!("dbboy-dbx-import-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     let name = db_path.file_name().ok_or("路径不合法")?;
-    std::fs::copy(db_path, tmp.join(name)).map_err(|e| format!("无法读取 {}：{e}", db_path.display()))?;
+    std::fs::copy(db_path, tmp.join(name)).map_err(|e| sqlkit::errcode::coded(format!("无法读取 {}：{e}", db_path.display()), "err.import_read", &[&db_path.display().to_string(), &e.to_string()]))?;
     for ext in ["-wal", "-shm"] {
         let mut src = db_path.as_os_str().to_owned();
         src.push(ext);
@@ -221,7 +221,7 @@ fn read_dbx(path: &std::path::Path) -> Result<ImportResult, String> {
     let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
     let rows: Vec<(String, String)> = db
         .prepare("select id, config_json from connections")
-        .map_err(|_| "这不是 DBX 的数据库（找不到 connections 表）".to_string())?
+        .map_err(|_| sqlkit::errcode::coded("这不是 DBX 的数据库（找不到 connections 表）", "err.not_dbx", &[]))?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(|e| e.to_string())?
         .collect::<Result<_, _>>()
@@ -573,5 +573,37 @@ mod tests {
     fn garbage_input_is_an_error() {
         assert!(parse_dbeaver("not json").is_err());
         assert!(parse_dbeaver("{}").is_err());
+    }
+
+    /// 按片段取出错误里的全部翻译键（精确比较，不做子串匹配）
+    fn keys_of(e: &str) -> Vec<String> {
+        let keys = std::cell::RefCell::new(Vec::new());
+        sqlkit::errcode::replace(e, |_, k, _| {
+            keys.borrow_mut().push(k.to_string());
+            String::new()
+        });
+        keys.into_inner()
+    }
+
+    #[test]
+    fn import_errors_carry_translation_keys() {
+        // 导入失败的提示要按界面语言翻译（英文界面不该弹中文）
+        assert_eq!(keys_of(&parse_dbeaver("not json").unwrap_err()), vec!["err.dbeaver_json".to_string()]);
+        assert_eq!(keys_of(&parse_dbeaver("{}").unwrap_err()), vec!["err.dbeaver_no_connections".to_string()]);
+        assert_eq!(keys_of(&parse_dbx(std::path::Path::new("/no/such/file.db")).unwrap_err()), vec!["err.import_read".to_string()]);
+        let p = std::env::temp_dir().join(format!("dbboy-not-dbx-keys-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        rusqlite::Connection::open(&p).unwrap().execute_batch("create table x(a)").unwrap();
+        assert_eq!(keys_of(&parse_dbx(&p).unwrap_err()), vec!["err.not_dbx".to_string()]);
+        // 读不到文件时，译文要拿到路径和原始报错两个参数
+        let e = parse_dbx(std::path::Path::new("/no/such/file.db")).unwrap_err();
+        let args = std::cell::RefCell::new(Vec::new());
+        sqlkit::errcode::replace(&e, |_, _, a| {
+            *args.borrow_mut() = a.iter().map(|s| s.to_string()).collect();
+            String::new()
+        });
+        let args = args.into_inner();
+        assert_eq!(args.len(), 2, "{e:?}");
+        assert_eq!(args[0], "/no/such/file.db");
     }
 }

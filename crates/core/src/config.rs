@@ -178,7 +178,7 @@ impl ConnectionConfig {
                 "sslrootcert" => c.ssl_root_cert = v.clone(),
                 // MySQL 的写法：?ssl-mode=VERIFY_IDENTITY&ssl-ca=/path/ca.pem
                 "ssl-mode" | "ssl_mode" if engine == Engine::Mysql => {
-                    c.ssl_mode = sqlkit::sslmode::from_mysql(v).ok_or_else(|| format!("不支持的 ssl-mode：{v}（可选 DISABLED / PREFERRED / REQUIRED / VERIFY_CA / VERIFY_IDENTITY）"))?.to_string()
+                    c.ssl_mode = sqlkit::sslmode::from_mysql(v).ok_or_else(|| sqlkit::errcode::coded(format!("不支持的 ssl-mode：{v}（可选 DISABLED / PREFERRED / REQUIRED / VERIFY_CA / VERIFY_IDENTITY）"), "err.mysql_ssl_mode", &[v.as_str()]))?.to_string()
                 }
                 "ssl-ca" | "sslca" if engine == Engine::Mysql => c.ssl_root_cert = v.clone(),
                 _ => {}
@@ -241,6 +241,18 @@ mod tests {
         assert_eq!(ConnectionConfig::from_url("1", "mysql://u:p@h/db?ssl-mode=REQUIRED").unwrap().ssl_mode, "require");
         assert_eq!(ConnectionConfig::from_url("1", "mysql://u:p@h/db").unwrap().ssl_mode, "");
         assert!(ConnectionConfig::from_url("1", "mysql://u:p@h/db?ssl-mode=VERIFY_FULL").is_err());
+    }
+
+    /// 为什么测：写错的 ssl-mode 报错要能按界面语言翻译；按片段取出键名和参数精确比较，不做子串匹配。
+    #[test]
+    fn bad_mysql_ssl_mode_error_carries_translation_key() {
+        let e = ConnectionConfig::from_url("1", "mysql://u:p@h/db?ssl-mode=VERIFY_FULL").unwrap_err();
+        let got = std::cell::RefCell::new(Vec::new());
+        sqlkit::errcode::replace(&e, |_, k, a| {
+            got.borrow_mut().push((k.to_string(), a.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
+            String::new()
+        });
+        assert_eq!(got.into_inner(), vec![("err.mysql_ssl_mode".to_string(), vec!["VERIFY_FULL".to_string()])], "{e:?}");
     }
 
     /// 为什么测：URL 里的 sslmode / sslrootcert 丢了，用户写了 verify-full 实际却按 prefer 连接，等于静默降级安全级别。
