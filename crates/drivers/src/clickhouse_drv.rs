@@ -4,6 +4,7 @@
 use core_db::{CancelHandle, Column, ConnectionConfig, Driver, ExecEvent, ExecSummary, SchemaKind, SchemaNode, SchemaPath, Value};
 use serde_json::Value as J;
 use sqlkit::Dialect;
+use sqlkit::errcode::coded;
 use std::io::BufRead;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -42,8 +43,8 @@ pub fn json_to_value(v: &J, ty: &str) -> Value {
 pub fn read_rows(reader: impl BufRead, sink: &mut dyn FnMut(ExecEvent) -> bool) -> Result<(u64, bool), String> {
     let mut lines = reader.lines();
     let Some(names) = lines.next() else { return Ok((0, false)) };
-    let names: Vec<String> = serde_json::from_str(&names.map_err(|e| e.to_string())?).map_err(|e| format!("列名解析失败：{e}"))?;
-    let types: Vec<String> = serde_json::from_str(&lines.next().ok_or("响应缺少类型行")?.map_err(|e| e.to_string())?).map_err(|e| format!("类型解析失败：{e}"))?;
+    let names: Vec<String> = serde_json::from_str(&names.map_err(|e| e.to_string())?).map_err(|e| coded(format!("列名解析失败：{e}"), "err.ch_names", &[&e.to_string()]))?;
+    let types: Vec<String> = serde_json::from_str(&lines.next().ok_or_else(|| coded("响应缺少类型行", "err.ch_no_types", &[]))?.map_err(|e| e.to_string())?).map_err(|e| coded(format!("类型解析失败：{e}"), "err.ch_types", &[&e.to_string()]))?;
     let cols = names.iter().zip(types.iter()).map(|(n, t)| Column { name: n.clone(), type_name: t.clone() }).collect();
     if !sink(ExecEvent::Columns(cols)) {
         return Ok((0, true));
@@ -54,7 +55,7 @@ pub fn read_rows(reader: impl BufRead, sink: &mut dyn FnMut(ExecEvent) -> bool) 
         if line.is_empty() {
             continue;
         }
-        let row: Vec<J> = serde_json::from_str(&line).map_err(|e| format!("行解析失败：{e}"))?;
+        let row: Vec<J> = serde_json::from_str(&line).map_err(|e| coded(format!("行解析失败：{e}"), "err.ch_row", &[&e.to_string()]))?;
         batch.push(row.iter().enumerate().map(|(i, v)| json_to_value(v, types.get(i).map(String::as_str).unwrap_or(""))).collect());
         total += 1;
         if batch.len() >= BATCH && !sink(ExecEvent::Rows(std::mem::take(&mut batch))) {
@@ -162,6 +163,24 @@ impl Driver for ClickHouseDriver {
 
 #[cfg(test)]
 mod tests {
+    // 为什么单独测：这些报错直接显示给用户，英文 / 日文界面不该弹中文；按片段取键名精确比较
+    #[test]
+    fn malformed_responses_report_translatable_errors() {
+        let key = |input: &str| {
+            let e = read_rows(std::io::Cursor::new(input.as_bytes().to_vec()), &mut |_| true).unwrap_err();
+            let keys = std::cell::RefCell::new(Vec::new());
+            sqlkit::errcode::replace(&e, |_, k, _| {
+                keys.borrow_mut().push(k.to_string());
+                String::new()
+            });
+            keys.into_inner()
+        };
+        assert_eq!(key("not json\n"), vec!["err.ch_names"]);
+        assert_eq!(key("[\"a\"]\n"), vec!["err.ch_no_types"]);
+        assert_eq!(key("[\"a\"]\nnot json\n"), vec!["err.ch_types"]);
+        assert_eq!(key("[\"a\"]\n[\"Int32\"]\n{oops\n"), vec!["err.ch_row"]);
+    }
+
     use super::*;
     use std::io::{Cursor, Read, Write};
     use std::net::TcpListener;
