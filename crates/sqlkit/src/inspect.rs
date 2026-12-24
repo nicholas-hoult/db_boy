@@ -41,23 +41,61 @@ pub fn profile_sql(d: Dialect, table: &str, cols: &[(String, String)]) -> Option
     Some(parts.join("\nUNION ALL\n"))
 }
 
+/// 数据字典的文案键（译文在 i18n 的 `dict.*`）；`dict.count` 里的 `{0}` 是表的数量。
+pub const DICT_KEYS: [&str; 11] = ["dict.count", "dict.col_name", "dict.col_type", "dict.col_null", "dict.col_default", "dict.col_pk", "dict.yes", "dict.no", "dict.indexes", "dict.unique", "dict.fks"];
+
+/// 默认（中文）文案；`dictionary_markdown` 用它，界面按语言传译文给 [`dictionary_markdown_with`]
+fn dict_zh(key: &str) -> String {
+    match key {
+        "dict.count" => "共 {0} 张表。",
+        "dict.col_name" => "列名",
+        "dict.col_type" => "类型",
+        "dict.col_null" => "可空",
+        "dict.col_default" => "默认值",
+        "dict.col_pk" => "主键",
+        "dict.yes" => "是",
+        "dict.no" => "否",
+        "dict.indexes" => "索引：",
+        "dict.unique" => "唯一",
+        "dict.fks" => "外键：",
+        _ => "",
+    }
+    .to_string()
+}
+
 /// 数据字典（Markdown）：每张表一节，列出列、类型、是否可空、默认值、主键，以及索引与外键。
 pub fn dictionary_markdown(db: &str, tables: &[TableDef]) -> String {
+    dictionary_markdown_with(db, tables, &dict_zh)
+}
+
+/// 同 [`dictionary_markdown`]，文案由 `tr` 按键给出（[`DICT_KEYS`]）。
+/// 为什么要这一层：原来标题、表头、「是 / 否」写死中文，英文 / 日文界面导出的字典也是中文。
+pub fn dictionary_markdown_with(db: &str, tables: &[TableDef], tr: &dyn Fn(&str) -> String) -> String {
     let cell = |s: &str| s.replace('|', "\\|").replace('\n', " ");
-    let mut out = format!("# {}\n\n共 {} 张表。\n", cell(db), tables.len());
+    let mut out = format!("# {}\n\n{}\n", cell(db), tr("dict.count").replace("{0}", &tables.len().to_string()));
+    let (yes, no, unique) = (tr("dict.yes"), tr("dict.no"), tr("dict.unique"));
     for t in tables {
-        out.push_str(&format!("\n## {}\n\n| 列名 | 类型 | 可空 | 默认值 | 主键 |\n|---|---|---|---|---|\n", cell(&t.name)));
+        out.push_str(&format!(
+            "\n## {}\n\n| {} | {} | {} | {} | {} |\n|---|---|---|---|---|\n",
+            cell(&t.name),
+            cell(&tr("dict.col_name")),
+            cell(&tr("dict.col_type")),
+            cell(&tr("dict.col_null")),
+            cell(&tr("dict.col_default")),
+            cell(&tr("dict.col_pk"))
+        ));
         for c in &t.columns {
-            out.push_str(&format!("| {} | {} | {} | {} | {} |\n", cell(&c.name), cell(&c.type_name), if c.nullable { "是" } else { "否" }, c.default.as_deref().map(&cell).unwrap_or_default(), if c.pk { "✓" } else { "" }));
+            out.push_str(&format!("| {} | {} | {} | {} | {} |\n", cell(&c.name), cell(&c.type_name), if c.nullable { &yes } else { &no }, c.default.as_deref().map(&cell).unwrap_or_default(), if c.pk { "✓" } else { "" }));
         }
         if !t.indexes.is_empty() {
-            out.push_str("\n索引：\n\n");
+            out.push_str(&format!("\n{}\n\n", tr("dict.indexes")));
             for i in &t.indexes {
-                out.push_str(&format!("- {}{}（{}）\n", cell(&i.name), if i.unique { " 唯一" } else { "" }, i.columns.join(", ")));
+                let u = if i.unique { format!(" {unique}") } else { String::new() };
+                out.push_str(&format!("- {}{u} ({})\n", cell(&i.name), i.columns.join(", ")));
             }
         }
         if !t.foreign_keys.is_empty() {
-            out.push_str("\n外键：\n\n");
+            out.push_str(&format!("\n{}\n\n", tr("dict.fks")));
             for f in &t.foreign_keys {
                 out.push_str(&format!("- ({}) → {}({})\n", f.columns.join(", "), cell(&f.ref_table), f.ref_columns.join(", ")));
             }
@@ -152,8 +190,38 @@ mod tests {
         assert!(md.contains("## o\\|rders"));
         assert!(md.contains("| id | integer | 否 |  | ✓ |"));
         assert!(md.contains("| note | text | 是 | 'a\\|b' |  |"));
-        assert!(md.contains("- ix 唯一（note）"));
+        assert!(md.contains("- ix 唯一 (note)"));
         assert!(md.contains("- (id) → users(id)"));
+    }
+
+    #[test]
+    fn dictionary_uses_the_given_labels() {
+        let t = TableDef { name: "t".into(), columns: vec![ColumnDef { name: "a".into(), type_name: "int".into(), nullable: true, default: None, pk: false }], indexes: vec![IndexDef { name: "ix".into(), columns: vec!["a".into()], unique: true }], foreign_keys: vec![], native_ddl: None };
+        let en = |k: &str| match k {
+            "dict.count" => "{0} tables.",
+            "dict.col_name" => "Column",
+            "dict.col_null" => "Nullable",
+            "dict.yes" => "Yes",
+            "dict.no" => "No",
+            "dict.indexes" => "Indexes:",
+            "dict.unique" => "unique",
+            _ => "X",
+        }
+        .to_string();
+        let md = dictionary_markdown_with("db", &[t], &en);
+        assert!(md.starts_with("# db\n\n1 tables."), "{md}");
+        assert!(md.contains("| Column | X | Nullable | X | X |"), "{md}");
+        assert!(md.contains("| a | int | Yes |  |  |"), "{md}");
+        assert!(md.contains("Indexes:") && md.contains("- ix unique (a)"), "{md}");
+        // 不能残留中文默认文案
+        assert!(!md.contains('是') && !md.contains("索引") && !md.contains('共'), "{md}");
+    }
+
+    #[test]
+    fn every_dictionary_key_has_a_default() {
+        for k in DICT_KEYS {
+            assert!(!dict_zh(k).is_empty(), "{k}");
+        }
     }
 
     #[test]

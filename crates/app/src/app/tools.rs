@@ -64,7 +64,8 @@ impl Shell {
             }
             DefsPurpose::Dictionary { conn } => {
                 let name = self.connections.iter().find(|c| c.id == conn).map(|c| c.name.clone()).unwrap_or_default();
-                let md = sqlkit::inspect::dictionary_markdown(&name, &defs);
+                let lang = self.lang;
+                let md = sqlkit::inspect::dictionary_markdown_with(&name, &defs, &|k| sqlkit::inspect::DICT_KEYS.iter().find(|x| **x == k).map(|x| tr(lang, *x).to_string()).unwrap_or_default());
                 let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
                 let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
                 let path = dir.join(format!("db_boy-dictionary-{safe}-{}.md", now_ms() / 1000));
