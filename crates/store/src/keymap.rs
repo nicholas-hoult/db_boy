@@ -3,6 +3,8 @@
 //! 为什么单独测：配置是用户手写的。动作名拼错应当报"不认识 xxx"而不是静默无效；
 //! 两个动作绑了同一个键应当在启动时就提示，而不是让其中一个悄悄失灵。
 
+use sqlkit::errcode::coded;
+
 use std::collections::BTreeMap;
 
 /// 可绑定的动作及其默认键
@@ -35,15 +37,16 @@ pub fn resolve(json: &str) -> Result<BTreeMap<String, String>, String> {
     if json.trim().is_empty() {
         return Ok(map);
     }
-    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("keymap.json 不是合法 JSON：{e}"))?;
-    let obj = v.as_object().ok_or("keymap.json 顶层必须是对象")?;
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| coded(format!("keymap.json 不是合法 JSON：{e}"), "keymap.err_json", &[&e.to_string()]))?;
+    let obj = v.as_object().ok_or_else(|| coded("keymap.json 顶层必须是对象", "keymap.err_top", &[]))?;
     for (action, key) in obj {
         if !map.contains_key(action) {
-            return Err(format!("不认识的动作「{action}」；可用动作：{}", ACTIONS.iter().map(|(a, _)| *a).collect::<Vec<_>>().join("、")));
+            let all = ACTIONS.iter().map(|(a, _)| *a).collect::<Vec<_>>().join(", ");
+            return Err(coded(format!("不认识的动作「{action}」；可用动作：{all}"), "keymap.err_action", &[action.as_str(), all.as_str()]));
         }
-        let key = key.as_str().ok_or_else(|| format!("「{action}」的值必须是字符串"))?;
+        let key = key.as_str().ok_or_else(|| coded(format!("「{action}」的值必须是字符串"), "keymap.err_value", &[action.as_str()]))?;
         if !valid_keystroke(key) {
-            return Err(format!("「{action}」的键位写法不合法：{key}（例：cmd-shift-p）"));
+            return Err(coded(format!("「{action}」的键位写法不合法：{key}（例：cmd-shift-p）"), "keymap.err_key", &[action.as_str(), key]));
         }
         map.insert(action.clone(), key.to_string());
     }
@@ -51,7 +54,7 @@ pub fn resolve(json: &str) -> Result<BTreeMap<String, String>, String> {
     let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
     for (a, k) in &map {
         if let Some(prev) = seen.insert(k.as_str(), a.as_str()) {
-            return Err(format!("键位冲突：「{prev}」和「{a}」都绑定了 {k}"));
+            return Err(coded(format!("键位冲突：「{prev}」和「{a}」都绑定了 {k}"), "keymap.err_conflict", &[prev, a.as_str(), k.as_str()]));
         }
     }
     Ok(map)
@@ -89,6 +92,22 @@ mod tests {
         assert!(resolve(r#"{"RunQuery": 5}"#).is_err());
         assert!(resolve("[1]").is_err());
         assert!(resolve("{oops").is_err());
+    }
+
+    #[test]
+    fn errors_carry_translation_keys() {
+        // 报错要能按界面语言翻译（英文界面不该弹中文）：每种错误都带翻译键
+        for (json, key) in [
+            ("{oops", "keymap.err_json"),
+            ("[1]", "keymap.err_top"),
+            (r#"{"RunQury": "cmd-r"}"#, "keymap.err_action"),
+            (r#"{"RunQuery": 5}"#, "keymap.err_value"),
+            (r#"{"RunQuery": "hyper-r"}"#, "keymap.err_key"),
+            (r#"{"NewTab": "cmd-w"}"#, "keymap.err_conflict"),
+        ] {
+            let e = resolve(json).unwrap_err();
+            assert!(e.contains(key), "{json} → {e:?}");
+        }
     }
 
     #[test]

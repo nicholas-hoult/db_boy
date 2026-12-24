@@ -451,7 +451,7 @@ impl Shell {
         })
         .detach();
         if let Some(e) = keymap_error {
-            app.toast = Some(trf(lang, "keymap.error", &[&e]));
+            app.toast = Some(trf(lang, "keymap.error", &[&app.loc(&e)]));
             app.toast_ok = false;
         }
         app
