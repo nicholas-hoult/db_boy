@@ -26,6 +26,16 @@ const KEYWORDS: &[&str] = &[
     "PRIMARY", "KEY", "DEFAULT", "TRUE", "FALSE", "WITH", "RETURNING", "TRUNCATE", "ADD", "COLUMN",
 ];
 
+/// 多字符运算符（长的在前）。拆成单个符号后中间会被插空格：`->>` 变成 `-> >`、`<<` 变成 `< <`，语义就变了。
+const MULTI_OPS: &[&str] = &[
+    "->>", "#>>", "<=>", "!~*", "<=", ">=", "<>", "!=", "||", "::", "->", "=>", "<<", ">>", "@>", "#>", ":=", "&&", "!~", "~*",
+];
+
+fn multi_op(ch: &[char], i: usize) -> Option<&'static str> {
+    let s: String = ch[i..(i + 3).min(ch.len())].iter().collect();
+    MULTI_OPS.iter().copied().find(|op| s.starts_with(*op))
+}
+
 fn tokenize(sql: &str) -> Vec<Tok> {
     let ch: Vec<char> = sql.chars().collect();
     let mut out = vec![];
@@ -82,20 +92,19 @@ fn tokenize(sql: &str) -> Vec<Tok> {
                 i += 1;
                 T::Sym("$".into())
             }
+        } else if let Some(op) = multi_op(&ch, i) {
+            // 要在词之前判断：`@>`、`#>>` 的首字符也是词字符
+            i += op.len();
+            T::Sym(op.to_string())
         } else if c.is_alphanumeric() || c == '_' || c == '$' || c == '@' || c == '#' {
-            while i < ch.len() && (ch[i].is_alphanumeric() || ch[i] == '_' || ch[i] == '$' || ch[i] == '@' || ch[i] == '#') {
+            // 词中间的 `@` / `#` 若是运算符开头（`j#>>'{a}'`、`tags@>'{x}'`），词到此为止
+            while i < ch.len() && (ch[i].is_alphanumeric() || ch[i] == '_' || ch[i] == '$' || (matches!(ch[i], '@' | '#') && multi_op(&ch, i).is_none())) {
                 i += 1;
             }
             T::Word(ch[start..i].iter().collect())
         } else {
-            let two: String = ch[i..(i + 2).min(ch.len())].iter().collect();
-            if ["<=", ">=", "<>", "!=", "||", "::", "->", "=>"].contains(&two.as_str()) {
-                i += 2;
-                T::Sym(two)
-            } else {
-                i += 1;
-                T::Sym(c.to_string())
-            }
+            i += 1;
+            T::Sym(c.to_string())
         };
         out.push(Tok { t, glued });
         glued = true;
@@ -213,7 +222,10 @@ fn format_one(sql: &str) -> String {
                     ")" => depth -= 1,
                     _ => {}
                 }
-                let spaced = matches!(s.as_str(), "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" | "||" | "+" | "/" | "->" | "=>");
+                let spaced = matches!(
+                    s.as_str(),
+                    "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" | "||" | "+" | "/" | "->" | "=>" | "->>" | "#>" | "#>>" | "@>" | "<=>" | "<<" | ">>" | ":=" | "&&" | "!~" | "~*" | "!~*"
+                );
                 if spaced && !out.ends_with(' ') && !out.ends_with('\n') {
                     out.push(' ');
                 }
@@ -326,6 +338,15 @@ mod tests {
         let tagged = format("do $b$ x $$ y $b$");
         assert_eq!(tagged, "do $b$ x $$ y $b$;\n");
         assert_eq!(format("select $z$ open"), "SELECT $z$ open;\n");
+    }
+
+    /// 为什么测：多字符运算符原来只认两字符的那几个，`->>` 被拆成 `->` 和 `>`、`<<` 拆成两个 `<`，
+    /// 中间被插空格。用户点「格式化」后 `data->>'name'` 变成 `data -> > 'name'`，再执行就报语法错。
+    #[test]
+    fn multi_char_operators_are_not_split_apart() {
+        assert_eq!(format("select data->>'name' from t where tags @> '{a}'"), "SELECT data ->> 'name'\nFROM t\nWHERE tags @> '{a}';\n");
+        assert_eq!(format("select a<<2, b<=>c"), "SELECT a << 2,\n  b <=> c;\n");
+        assert_eq!(format("select j#>>'{a,b}'"), "SELECT j #>> '{a,b}';\n");
     }
 
     #[test]
