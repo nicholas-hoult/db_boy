@@ -55,12 +55,11 @@ pub fn parse_csv(text: &str, delim: char) -> Result<CsvTable, String> {
     let mut chars = text.chars().peekable();
     let push_rec = |rec: &mut Vec<String>, field: &mut String, quoted: bool, records: &mut Vec<Vec<String>>| {
         rec.push(std::mem::take(field));
-        // 跳过空行（只有一个空字段且没引号）
-        if !(rec.len() == 1 && rec[0].is_empty() && !quoted) {
-            records.push(std::mem::take(rec));
-        } else {
+        // 空行（只有一个空字段且没引号）先记成空 Vec：它是不是数据行，要等知道表头宽度再定
+        if rec.len() == 1 && rec[0].is_empty() && !quoted {
             rec.clear();
         }
+        records.push(std::mem::take(rec));
     };
     while let Some(c) = chars.next() {
         if in_q {
@@ -105,11 +104,19 @@ pub fn parse_csv(text: &str, delim: char) -> Result<CsvTable, String> {
     if !field.is_empty() || !rec.is_empty() {
         push_rec(&mut rec, &mut field, was_quoted, &mut records);
     }
-    let mut it = records.into_iter();
+    // 表头前的空行跳过
+    let mut it = records.into_iter().skip_while(Vec::is_empty);
     // 和 Excel 导入一样规范化表头（#1，12-14 按推荐默认）：空白 / 重名表头原样拿去建表会报错
     let header = normalize_header(&it.next().ok_or_else(|| crate::errcode::coded("没有表头", "err.csv_no_header", &[]))?);
     let n = header.len();
-    let rows = it
+    // 多列表里的空行是分隔空行，跳过；单列表里空行就是「这一行的值为空」，和多列的 `,,` 一样保留成一行
+    let mut rows: Vec<Vec<String>> = it.filter(|r| n == 1 || !r.is_empty()).collect();
+    // 文件末尾的空行是多出来的换行，不算数据行
+    while rows.last().is_some_and(Vec::is_empty) {
+        rows.pop();
+    }
+    let rows = rows
+        .into_iter()
         .map(|mut r| {
             if r.len() < n {
                 r.resize(n, String::new());
@@ -414,6 +421,39 @@ mod tests {
 
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// 为什么测：单列 CSV 里某行的值为空，写出来就是一个空行；原来被当成空行整行跳过，
+    /// 用户导入后少一行（那条空值记录没了），和多列 CSV 里 `,,` 行会导入成一行 NULL 不一致
+    #[test]
+    fn single_column_blank_line_is_a_null_row() {
+        let t = parse_csv("n\n1\n\n2\n", ',').unwrap();
+        assert_eq!(t.rows, vec![v(&["1"]), v(&[""]), v(&["2"])]);
+        let t = parse_csv("n\r\n1\r\n\r\n2\r\n", ',').unwrap();
+        assert_eq!(t.rows, vec![v(&["1"]), v(&[""]), v(&["2"])]);
+        assert_eq!(infer_types(&t), [Inferred::Int]);
+        let m = vec![("n".to_string(), 0, Inferred::Int)];
+        assert_eq!(build_inserts(Dialect::Postgres, "t", &m, &t.rows, 10), vec!["INSERT INTO \"t\" (\"n\") VALUES (1), (NULL), (2);"]);
+    }
+
+    /// 为什么测：上面的修法不能让文件末尾的换行、表头前的空行、只有表头的文件多出空行
+    #[test]
+    fn single_column_trailing_and_leading_newlines_add_no_rows() {
+        assert_eq!(parse_csv("n\n1\n", ',').unwrap().rows, vec![v(&["1"])]);
+        assert_eq!(parse_csv("n\n1\n\n\n", ',').unwrap().rows, vec![v(&["1"])]);
+        assert_eq!(parse_csv("n\r\n1\r\n\r\n", ',').unwrap().rows, vec![v(&["1"])]);
+        assert!(parse_csv("n\n", ',').unwrap().rows.is_empty());
+        assert!(parse_csv("n\n\n", ',').unwrap().rows.is_empty());
+        let t = parse_csv("\n\nn\n1\n", ',').unwrap();
+        assert_eq!((t.header, t.rows), (v(&["n"]), vec![v(&["1"])]));
+        // 带引号的空值本来就是一行
+        assert_eq!(parse_csv("n\n\"\"\n", ',').unwrap().rows, vec![v(&[""])]);
+    }
+
+    #[test]
+    fn multi_column_blank_lines_are_still_skipped() {
+        let t = parse_csv("a,b\n1,2\n\n,\n3,4\n", ',').unwrap();
+        assert_eq!(t.rows, vec![v(&["1", "2"]), v(&["", ""]), v(&["3", "4"])]);
     }
 
     /// 为什么测：CSV 的表头原来原样返回，空白 / 重名表头拿去 CREATE TABLE 会报错（Excel 导入早就规范化了）。
